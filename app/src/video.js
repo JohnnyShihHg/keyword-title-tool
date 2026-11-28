@@ -1,8 +1,8 @@
 // 影片頁。
 //   單集：完整影片 ⚡ YT 影片（選填）｜ 45 秒 promo
-//   全集：第一段 ｜ 20 秒 promo ⚡ 第二段 ⚡ … ⚡ 第六段 ｜ 45 秒 promo
+//   全集：第一段 ｜ 20 秒 promo ⚡ 第二段 ⚡ … ⚡ 第六段（有第七段就到第七段）｜ 45 秒 promo
 // ⚡ = 閃白過場，｜ = 直接接。和 app.js 共用全域的 invoke、$、settings、lastRendered、
-// segments、changed、SEGMENT_NAMES、settingsForm、settingsFieldChanged。
+// segments、changed、segName、settingsForm、settingsFieldChanged。
 
 const { listen } = window.__TAURI__.event;
 const dialog = window.__TAURI__.dialog;
@@ -17,7 +17,7 @@ const TIMELINE_THUMBS = 36;
 
 /**
  * 所有素材，key → { path, info: ProbeInfo, start, end }。
- * 單集：main、yt；全集：s1～s6；兩邊共用：promo20、promo45（來自設定）。
+ * 單集：main、yt；全集：s1～s6（文稿頁多加段落就有 s7…）；兩邊共用：promo20、promo45（來自設定）。
  * start/end 只有 YT 影片會用（裁切）。
  */
 const store = {};
@@ -1270,7 +1270,7 @@ function refreshPartOptions() {
   const parts = lastRendered?.parts || [];
   select.replaceChildren(
     new Option(parts.length ? "選擇段落…" : "（文稿頁還沒有段落）", ""),
-    ...parts.map((p) => new Option(`第${SEGMENT_NAMES[p.number - 1]}段：${p.title_line}`, singleDefaultName(p.number))),
+    ...parts.map((p) => new Option(`第${segName(p.number)}段：${p.title_line}`, singleDefaultName(p.number))),
   );
   if (parts.some((p) => singleDefaultName(p.number) === current)) select.value = current;
 }
@@ -1304,10 +1304,10 @@ $("singleRenderBtn").addEventListener("click", () =>
 const full = createPanel(
   "full",
   () => {
-    const present = [1, 2, 3, 4, 5, 6].filter((n) => store[`s${n}`]);
+    const present = fullSegNums().filter((n) => store[`s${n}`]);
     const items = [];
     present.forEach((n, i) => {
-      items.push({ key: `s${n}`, label: `第${SEGMENT_NAMES[n - 1]}段`, kind: "main", join: "flash", segment: n });
+      items.push({ key: `s${n}`, label: `第${segName(n)}段`, kind: "main", join: "flash", segment: n });
       // 20 秒 promo 接在第一段（缺第一段時接在第一個有選的段落）後面
       if (i === 0) items.push({ key: "promo20", label: "Promo 20 秒", kind: "promo", join: "cut" });
     });
@@ -1366,8 +1366,11 @@ function fullDefaultName() {
 // 其他段有接 YT 時改選切在閃白。CUT_AT_SEGMENTS 只是預設值。
 const CUT_AT_SEGMENTS = new Set([3, 6]);
 const defaultSegMode = (n) => (CUT_AT_SEGMENTS.has(n) ? "cut" : "tail");
-const segTrim = Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [n, { on: true, text: "", ok: true, error: "", mode: defaultSegMode(n) }]));
+const newSegTrim = (n) => ({ on: true, text: "", ok: true, error: "", auto: null, manualEnd: null, mode: defaultSegMode(n) });
+const segTrim = {};
 const segRows = {};
+/** 全集有哪幾段（跟文稿頁的段數一樣：平常 1～6，多加段落就到 7） */
+const fullSegNums = () => Object.keys(segRows).map(Number).sort((a, b) => a - b);
 
 /** 第 n 段是不是用「從某時間點以後不要」（閃白或手動輸入），而不是只砍片尾。 */
 function usesCutAt(n) {
@@ -1440,7 +1443,7 @@ async function applySegTrim(n) {
 }
 
 async function applyAllSegTrims() {
-  for (const n of [1, 2, 3, 4, 5, 6]) await applySegTrim(n);
+  for (const n of fullSegNums()) await applySegTrim(n);
 }
 
 // 選「切在閃白」的段（預設第三、六段）自動抓閃白：完整單片是「帶子 ⚡ YT ｜ promo」，閃白之後都不要。
@@ -1498,20 +1501,21 @@ function useFlashCandidate(n, i) {
  * 還短就從頭）。next：接著目前這個往後找，找到的排在後面，可以用「上一個」退回。
  */
 /**
- * 放入影片後：六段都放好、選「切在閃白」的段都抓到閃白，才問要不要開始轉檔。
+ * 放入影片後：每段都放好（有第七段就要七段）、選「切在閃白」的段都抓到閃白，才問要不要開始轉檔。
  * 11/07：以前放了一段、抓到閃白就跳出來問，其他段還沒放
  */
 let flashAnnounce = false;
 
 async function announceFlashDone() {
   if (!flashAnnounce) return;
-  if ([1, 2, 3, 4, 5, 6].some((n) => !store[`s${n}`])) return;
-  const segs = [1, 2, 3, 4, 5, 6].filter((n) => segTrim[n].on && usesCutAt(n));
+  const all = fullSegNums();
+  if (all.some((n) => !store[`s${n}`])) return;
+  const segs = all.filter((n) => segTrim[n].on && usesCutAt(n));
   if (segs.some((n) => segFlash[n]?.state !== "found")) return;
   flashAnnounce = false;
-  const where = segs.map((n) => `第${SEGMENT_NAMES[n - 1]}段 ${fmtPrecise(segTrim[n].auto?.end ?? 0)}`).join("、");
+  const where = segs.map((n) => `第${segName(n)}段 ${fmtPrecise(segTrim[n].auto?.end ?? 0)}`).join("、");
   const go = await showNotice({
-    title: segs.length ? "六段都放好了，閃白判斷完成" : "六段都放好了",
+    title: segs.length ? `${segName(all.length)}段都放好了，閃白判斷完成` : `${segName(all.length)}段都放好了`,
     message: segs.length ? `${where}，請問開始轉檔嗎？` : "請問開始轉檔嗎？",
     okText: "開始轉檔",
     cancelText: "稍後",
@@ -1565,102 +1569,118 @@ async function loadSegment(n, path) {
   await applySegTrim(n);
   renderFlashUi(n);
   flashAnnounce = true;
-  // 只砍片尾的段不用抓閃白：放好就看看六段是不是到齊了
+  // 只砍片尾的段不用抓閃白：放好就看看每段是不是到齊了
   if (usesCutAt(n) && segTrim[n].on) detectSegFlash(n);
   else announceFlashDone();
 }
 
-$("fullSegments").replaceChildren(
-  ...SEGMENT_NAMES.map((name, i) => {
-    const n = i + 1;
-    const cutAt = defaultSegMode(n) === "cut";
-    const row = document.createElement("div");
-    row.className = "vrow seg-row";
-    row.innerHTML = `<span class="vlabel">第${name}段</span>
-      <button class="ghost">選擇檔案…</button>
-      <button class="ghost small">移除</button>
-      <label class="seg-trim" title="切在閃白：從閃白（或指定時間點）以後都不要（YT 與片尾 promo）；只砍片尾：砍掉檔案最後的片尾 promo，秒數在設定裡調整">
-        <input type="checkbox" class="seg-trim-on" checked /> 砍掉片尾
-      </label>
-      <span class="seg-mode" role="radiogroup" title="有接 YT（有閃白）選「切在閃白」，沒有就選「只砍片尾」">
-        <button type="button" class="seg-mode-btn${cutAt ? " active" : ""}" data-mode="cut">切在閃白／時間點</button>
-        <button type="button" class="seg-mode-btn${cutAt ? "" : " active"}" data-mode="tail">只砍片尾</button></span>
-      <span class="seg-cut-at${cutAt ? "" : " hidden"}">從 <input class="time seg-trim-time" placeholder="例 0456" title="自動抓閃白，也可手動輸入：0456＝4 分 56 秒、015620＝1 小時 56 分 20 秒；要更準可加小數，如 0456.43" /> 以後都不要
-        <button class="ghost small seg-use-pos" title="用「播放時間軸」播到要切的地方暫停，再按這顆">用目前播放位置</button></span>
-      <span class="vinfo muted seg-info">尚未選擇</span>
-      <span class="vinfo muted seg-trim-info"></span>
-      <span class="seg-flash"></span>`;
-    const [pick, clear] = row.querySelectorAll("button");
-    const info = row.querySelector(".seg-info");
-    const onBox = row.querySelector(".seg-trim-on");
-    const cutAtBox = row.querySelector(".seg-cut-at");
-    const timeInput = row.querySelector(".seg-trim-time");
-    const flashBox = row.querySelector(".seg-flash");
-    const modeBox = row.querySelector(".seg-mode");
-    segRows[n] = { el: row, info, timeInput, flashBox, trimInfo: row.querySelector(".seg-trim-info") };
+/** 全集第 n 段的那一列 */
+function makeFullSegRow(n) {
+  const name = segName(n);
+  segTrim[n] = newSegTrim(n);
+  const cutAt = defaultSegMode(n) === "cut";
+  const row = document.createElement("div");
+  row.className = "vrow seg-row";
+  row.innerHTML = `<span class="vlabel">第${name}段</span>
+    <button class="ghost">選擇檔案…</button>
+    <button class="ghost small">移除</button>
+    <label class="seg-trim" title="切在閃白：從閃白（或指定時間點）以後都不要（YT 與片尾 promo）；只砍片尾：砍掉檔案最後的片尾 promo，秒數在設定裡調整">
+      <input type="checkbox" class="seg-trim-on" checked /> 砍掉片尾
+    </label>
+    <span class="seg-mode" role="radiogroup" title="有接 YT（有閃白）選「切在閃白」，沒有就選「只砍片尾」">
+      <button type="button" class="seg-mode-btn${cutAt ? " active" : ""}" data-mode="cut">切在閃白／時間點</button>
+      <button type="button" class="seg-mode-btn${cutAt ? "" : " active"}" data-mode="tail">只砍片尾</button></span>
+    <span class="seg-cut-at${cutAt ? "" : " hidden"}">從 <input class="time seg-trim-time" placeholder="例 0456" title="自動抓閃白，也可手動輸入：0456＝4 分 56 秒、015620＝1 小時 56 分 20 秒；要更準可加小數，如 0456.43" /> 以後都不要
+      <button class="ghost small seg-use-pos" title="用「播放時間軸」播到要切的地方暫停，再按這顆">用目前播放位置</button></span>
+    <span class="vinfo muted seg-info">尚未選擇</span>
+    <span class="vinfo muted seg-trim-info"></span>
+    <span class="seg-flash"></span>`;
+  const [pick, clear] = row.querySelectorAll("button");
+  const info = row.querySelector(".seg-info");
+  const onBox = row.querySelector(".seg-trim-on");
+  const cutAtBox = row.querySelector(".seg-cut-at");
+  const timeInput = row.querySelector(".seg-trim-time");
+  const flashBox = row.querySelector(".seg-flash");
+  const modeBox = row.querySelector(".seg-mode");
+  segRows[n] = { el: row, info, timeInput, flashBox, trimInfo: row.querySelector(".seg-trim-info") };
 
-    pick.addEventListener("click", async () => {
-      const path = await pickVideo();
-      if (path) loadSegment(n, path);
-    });
-    clear.addEventListener("click", async () => {
-      info.textContent = "尚未選擇";
-      delete segFlash[n];
-      await setClip(`s${n}`, null);
-      await applySegTrim(n);
-      renderFlashUi(n);
-    });
-    onBox.addEventListener("change", () => {
-      segTrim[n].on = onBox.checked;
-      cutAtBox?.classList.toggle("hidden", !usesCutAt(n) || !onBox.checked);
-      modeBox?.classList.toggle("hidden", !onBox.checked);
-      applySegTrim(n);
-      if (usesCutAt(n) && onBox.checked && !segFlash[n] && !segTrim[n].text) detectSegFlash(n);
-      renderFlashUi(n);
-    });
-    modeBox?.addEventListener("click", (ev) => {
-      const mode = ev.target.dataset?.mode;
-      if (!mode || mode === segTrim[n].mode) return;
-      segTrim[n].mode = mode;
-      modeBox.querySelectorAll(".seg-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
-      cutAtBox.classList.toggle("hidden", !usesCutAt(n) || !segTrim[n].on);
-      applySegTrim(n);
-      if (usesCutAt(n) && segTrim[n].on && !segFlash[n] && !segTrim[n].text) detectSegFlash(n);
-      renderFlashUi(n);
-    });
-    timeInput?.addEventListener("input", () => {
-      segTrim[n].text = timeInput.value;
-      applySegTrim(n);
-    });
-    flashBox?.addEventListener("click", (ev) => {
-      const act = ev.target.dataset?.flash;
-      const f = segFlash[n];
-      if (act === "retry") detectSegFlash(n);
-      if (act === "start") detectSegFlash(n, { from: 0 });
-      if (act === "prev" && f) useFlashCandidate(n, f.state === "none" ? f.pick : f.pick - 1);
-      if (act === "next" && f) detectSegFlash(n, { from: f.list[f.pick].peak + 1, next: true });
-      if (act === "show" && f) full.openTrim(`s${n}`);
-    });
-    row.querySelector(".seg-use-pos")?.addEventListener("click", async () => {
-      const t = full.playerTimeIn(`s${n}`);
-      if (t == null) {
-        segRows[n].trimInfo.textContent = `⚠ 請先用「播放時間軸」或點時間軸，播到第${name}段要切的地方`;
-        return;
-      }
-      timeInput.value = fmtPrecise(t);
-      segTrim[n].text = timeInput.value;
-      await applySegTrim(n);
-    });
-    return row;
-  }),
-);
+  pick.addEventListener("click", async () => {
+    const path = await pickVideo();
+    if (path) loadSegment(n, path);
+  });
+  clear.addEventListener("click", async () => {
+    info.textContent = "尚未選擇";
+    delete segFlash[n];
+    await setClip(`s${n}`, null);
+    await applySegTrim(n);
+    renderFlashUi(n);
+  });
+  onBox.addEventListener("change", () => {
+    segTrim[n].on = onBox.checked;
+    cutAtBox?.classList.toggle("hidden", !usesCutAt(n) || !onBox.checked);
+    modeBox?.classList.toggle("hidden", !onBox.checked);
+    applySegTrim(n);
+    if (usesCutAt(n) && onBox.checked && !segFlash[n] && !segTrim[n].text) detectSegFlash(n);
+    renderFlashUi(n);
+  });
+  modeBox?.addEventListener("click", (ev) => {
+    const mode = ev.target.dataset?.mode;
+    if (!mode || mode === segTrim[n].mode) return;
+    segTrim[n].mode = mode;
+    modeBox.querySelectorAll(".seg-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+    cutAtBox.classList.toggle("hidden", !usesCutAt(n) || !segTrim[n].on);
+    applySegTrim(n);
+    if (usesCutAt(n) && segTrim[n].on && !segFlash[n] && !segTrim[n].text) detectSegFlash(n);
+    renderFlashUi(n);
+  });
+  timeInput?.addEventListener("input", () => {
+    segTrim[n].text = timeInput.value;
+    applySegTrim(n);
+  });
+  flashBox?.addEventListener("click", (ev) => {
+    const act = ev.target.dataset?.flash;
+    const f = segFlash[n];
+    if (act === "retry") detectSegFlash(n);
+    if (act === "start") detectSegFlash(n, { from: 0 });
+    if (act === "prev" && f) useFlashCandidate(n, f.state === "none" ? f.pick : f.pick - 1);
+    if (act === "next" && f) detectSegFlash(n, { from: f.list[f.pick].peak + 1, next: true });
+    if (act === "show" && f) full.openTrim(`s${n}`);
+  });
+  row.querySelector(".seg-use-pos")?.addEventListener("click", async () => {
+    const t = full.playerTimeIn(`s${n}`);
+    if (t == null) {
+      segRows[n].trimInfo.textContent = `⚠ 請先用「播放時間軸」或點時間軸，播到第${name}段要切的地方`;
+      return;
+    }
+    timeInput.value = fmtPrecise(t);
+    segTrim[n].text = timeInput.value;
+    await applySegTrim(n);
+  });
+  return row;
+}
 
-/** 全集六段全部清掉（含切點、閃白偵測結果），勾選回到預設。 */
+/** 全集的段數跟著文稿頁（app.js 的 segmentsChanged 呼叫）：多加段落就多一列，移除就拿掉那列和放進去的影片 */
+function syncFullSegRows(count, { refresh = true } = {}) {
+  const box = $("fullSegments");
+  for (let n = fullSegNums().length + 1; n <= count; n++) box.appendChild(makeFullSegRow(n));
+  for (const n of fullSegNums().filter((k) => k > count)) {
+    segRows[n].el.remove();
+    delete segRows[n];
+    delete segTrim[n];
+    delete segFlash[n];
+    delete store[`s${n}`];
+  }
+  if (refresh) full.refresh();
+}
+syncFullSegRows(segments.length, { refresh: false });
+window.onSegmentCountChanged = syncFullSegRows;
+
+/** 全集每段全部清掉（含切點、閃白偵測結果），勾選回到預設。 */
 async function clearFullSegments() {
-  for (const n of [1, 2, 3, 4, 5, 6]) {
+  for (const n of fullSegNums()) {
     delete store[`s${n}`];
     delete segFlash[n];
-    segTrim[n] = { on: true, text: "", ok: true, error: "", auto: null, manualEnd: null, mode: defaultSegMode(n) };
+    segTrim[n] = newSegTrim(n);
     const row = segRows[n];
     row.info.textContent = "尚未選擇";
     row.trimInfo.textContent = "";
@@ -1681,7 +1701,7 @@ async function clearFullSegments() {
 // 影片頁的「清空全部」：只清目前這邊（單集或全集）
 window.onClearVideo = async () => {
   const isFull = !!document.querySelector('.mode-btn[data-mode="full"].active');
-  const ok = await dialog.ask(isFull ? "確定要清空全集的六段影片嗎？" : "確定要移除單集的所有積木嗎？", {
+  const ok = await dialog.ask(isFull ? "確定要清空全集的各段影片嗎？" : "確定要移除單集的所有積木嗎？", {
     title: "清空全部",
     kind: "warning",
     okLabel: "清空",
@@ -1723,7 +1743,7 @@ window.onClearVideo = async () => {
 
 // --- 從檔案總管拖影片進來 ---
 //
-// 放進目前展開的那一邊：單集放一支，全集一次六支、依檔名「4 碼日期-段號」排進對應段落
+// 放進目前展開的那一邊：單集放一支，全集一次六支（有第七段就七支）、依檔名「4 碼日期-段號」排進對應段落
 // （例：1017-1、(new)1018-5、1017-3new）。
 
 const VIDEO_EXT_RE = new RegExp(`\\.(${VIDEO_EXTENSIONS.join("|")})$`, "i");
@@ -1731,9 +1751,9 @@ const VIDEO_EXT_RE = new RegExp(`\\.(${VIDEO_EXTENSIONS.join("|")})$`, "i");
 /** 從檔名判斷第幾段；判斷不出來回傳 null。 */
 function segmentFromName(path) {
   const name = baseName(path).replace(/\.[^.]+$/, "");
-  const m = [...name.matchAll(/(?:^|\D)(?:\d{4})?\d{4}[-－_](\d)(?!\d)/g)].pop();
+  const m = [...name.matchAll(/(?:^|\D)(?:\d{4})?\d{4}[-－_](\d{1,2})(?!\d)/g)].pop();
   const n = m ? Number(m[1]) : NaN;
-  return n >= 1 && n <= 6 ? n : null;
+  return segRows[n] ? n : null;
 }
 
 function openAccordion() {
@@ -1805,9 +1825,9 @@ async function dropIntoFull(paths, from) {
   clash.forEach((n) => bySeg.delete(n));
   const placed = [...bySeg.keys()].sort((a, b) => a - b);
   const msgs = [];
-  if (placed.length) msgs.push(`已放入：${placed.map((n) => `第${SEGMENT_NAMES[n - 1]}段 ${baseName(bySeg.get(n))}`).join("、")}`);
+  if (placed.length) msgs.push(`已放入：${placed.map((n) => `第${segName(n)}段 ${baseName(bySeg.get(n))}`).join("、")}`);
   if (unknown.length) msgs.push(`⚠ 看不出第幾段（檔名要有「日期-段號」，如 1017-3）：${unknown.join("、")}`);
-  if (clash.size) msgs.push(`⚠ 好幾支都是同一段，沒有放入：${[...clash].map((n) => `第${SEGMENT_NAMES[n - 1]}段`).join("、")}`);
+  if (clash.size) msgs.push(`⚠ 好幾支都是同一段，沒有放入：${[...clash].map((n) => `第${segName(n)}段`).join("、")}`);
   status.textContent = msgs.join("　");
   flyInto(placed.map((n) => ({ name: baseName(bySeg.get(n)), target: segRows[n].el })), from);
   await Promise.all(placed.map((n) => loadSegment(n, bySeg.get(n))));
@@ -1851,20 +1871,20 @@ $("fillChaptersBtn").addEventListener("click", async () => {
   if (!times.length) return ($("chapterInfo").textContent = "⚠ 還沒選任何段落");
   // 先讀共用資料夾最新的文稿再填（app.js 的 docAutoEdit），不會用工具裡舊的文稿蓋掉別人的修改
   const ok = await docAutoEdit("章節時間", () => {
-    for (const [n, t] of times) segments[n - 1].time.value = t;
+    for (const [n, t] of times) if (segments[n - 1]) segments[n - 1].time.value = t;
   });
-  const filled = times.map(([n, t]) => `第${SEGMENT_NAMES[n - 1]}段 ${t}`).join("、");
+  const filled = times.map(([n, t]) => `第${segName(n)}段 ${t}`).join("、");
   $("chapterInfo").textContent = ok ? `已填入：${filled}` : `⚠ 文稿和共用資料夾的版本不一樣，處理完衝突後會填入：${filled}`;
 });
 
 $("fullRenderBtn").addEventListener("click", () =>
   full.render($("fullName"), async () => {
-    if (![1, 2, 3, 4, 5, 6].some((n) => store[`s${n}`])) return "請至少選擇一段影片";
+    if (!fullSegNums().some((n) => store[`s${n}`])) return "請至少選擇一段影片";
     if (!store.promo20) return "請先在設定指定 20 秒 promo 檔案";
     if (!store.promo45) return "請先在設定指定 45 秒 promo 檔案";
-    for (const n of [1, 2, 3, 4, 5, 6]) {
+    for (const n of fullSegNums()) {
       const t = segTrim[n];
-      if (store[`s${n}`] && t.on && !t.ok) return `第${SEGMENT_NAMES[n - 1]}段砍掉片尾：${t.error}`;
+      if (store[`s${n}`] && t.on && !t.ok) return `第${segName(n)}段砍掉片尾：${t.error}`;
     }
     return null;
   }),

@@ -1,6 +1,17 @@
 const { invoke } = window.__TAURI__.core;
 
-const SEGMENT_NAMES = ["一", "二", "三", "四", "五", "六"];
+/** 平常一集的段數；有些天會多一段，用「新增段落」加到第七段（core/src/render.rs 的 SEGMENT_COUNT、MAX_SEGMENTS） */
+const BASE_SEGMENTS = 6;
+const MAX_SEGMENTS = 10;
+const SEG_COUNT_KIND = "docSegments"; // dayLoad／daySave：這天多加到第幾段
+
+/** 段號的中文：1 → 一、7 → 七、10 → 十、12 → 十二 */
+function segName(n) {
+  const d = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+  if (n < 10) return d[n] ?? String(n);
+  if (n < 100) return `${n < 20 ? "" : d[Math.floor(n / 10)]}十${d[n % 10]}`;
+  return String(n);
+}
 const DRAFT_KEY = "keyword-title-draft-v1";
 
 const $ = (id) => document.getElementById(id);
@@ -36,10 +47,33 @@ function daySave(kind, value) {
   }
 }
 
-/** 每段的 DOM 參照：{ root, text, time, warn } */
-const segments = SEGMENT_NAMES.map((name, i) => {
+// 全集的 YouTube 連結，放在各段最下面（新增的段落插在它前面）
+const fullLinkCard = document.createElement("div");
+const fullLinkInput = (() => {
+  const card = fullLinkCard;
+  card.className = "segment";
+  card.innerHTML = `<label class="field link-field"><strong>全集</strong> YT 連結
+    <input class="link" spellcheck="false" placeholder="全集上傳後貼上 YouTube 連結（會填在檔頭「全集」後面）" /></label>`;
+  segmentsEl.appendChild(card);
+  const input = card.querySelector("input");
+  input.addEventListener("input", changed);
+  return input;
+})();
+
+// 「新增段落」：有第七段的日子按一下多一段，放在最後一段和全集中間
+const addSegRow = document.createElement("div");
+addSegRow.className = "add-seg-row";
+addSegRow.innerHTML = `<button id="addSegBtn" class="ghost small"></button>
+  <span class="muted add-seg-hint">今天有第七段才要按</span>`;
+segmentsEl.insertBefore(addSegRow, fullLinkCard);
+
+/** 每段的 DOM 參照：{ root, text, time, warn }；平常六段，「新增段落」會再加 */
+const segments = [];
+
+function createSegment() {
+  const i = segments.length;
   const root = $("segmentTpl").content.firstElementChild.cloneNode(true);
-  root.querySelector(".segment-name").textContent = `第${name}段`;
+  root.querySelector(".segment-name").textContent = `第${segName(i + 1)}段`;
   const seg = {
     root,
     text: root.querySelector(".text"),
@@ -61,21 +95,93 @@ const segments = SEGMENT_NAMES.map((name, i) => {
   seg.link.addEventListener("input", changed);
   seg.producer.addEventListener("input", changed);
   seg.time.addEventListener("blur", () => normalizeTime(i));
-  segmentsEl.appendChild(root);
+  if (i >= BASE_SEGMENTS) {
+    // 多加的段落可以拿掉（只有最後一段有這顆，免得中間少一段）
+    const remove = document.createElement("button");
+    remove.className = "ghost small remove-seg";
+    remove.textContent = "移除這段";
+    remove.addEventListener("click", () => removeLastSegment());
+    root.querySelector(".clear-seg").after(remove);
+  }
+  segmentsEl.insertBefore(root, addSegRow);
+  segments.push(seg);
   return seg;
+}
+
+const segEmpty = (s) => !(s.text.value.trim() || s.time.value.trim() || s.link.value.trim() || s.producer.value.trim());
+
+/** 段數改了：按鈕文字、只有最後一段顯示「移除這段」、通知影片頁 */
+function segmentsChanged() {
+  const n = segments.length;
+  const btn = $("addSegBtn");
+  btn.textContent = `＋ 新增第${segName(n + 1)}段`;
+  btn.disabled = n >= MAX_SEGMENTS;
+  addSegRow.querySelector(".add-seg-hint").classList.toggle("hidden", n > BASE_SEGMENTS);
+  segments.forEach((s, i) => s.root.querySelector(".remove-seg")?.classList.toggle("hidden", i !== n - 1));
+  window.onSegmentCountChanged?.(n);
+}
+
+/** 段數至少 n 段（不夠就補） */
+function growSegments(n) {
+  const before = segments.length;
+  while (segments.length < Math.min(n, MAX_SEGMENTS)) createSegment();
+  if (segments.length !== before) segmentsChanged();
+}
+
+/** 拿掉後面空著的多加段落，留到 keep 段（有內容的不會拿掉） */
+function trimSegments(keep) {
+  const before = segments.length;
+  while (segments.length > Math.max(keep, BASE_SEGMENTS) && segEmpty(segments[segments.length - 1])) {
+    segments.pop().root.remove();
+  }
+  if (segments.length !== before) segmentsChanged();
+}
+
+/** 這天按「新增段落」加到第幾段（沒加過＝6） */
+const daySegmentCount = () => Number(dayLoad(SEG_COUNT_KIND, BASE_SEGMENTS)) || BASE_SEGMENTS;
+
+/** 存這天的段數；存失敗顯示在狀態列 */
+function saveSegmentCount() {
+  const err = daySave(SEG_COUNT_KIND, segments.length);
+  if (err) $("status").textContent = `⚠ 段數沒存起來（重開後第${segName(segments.length)}段可能不見）：${err}`;
+}
+
+/** 換日期後：段數照那天存的（多的空段拿掉，有內容的留著） */
+function applyDaySegmentCount() {
+  const want = daySegmentCount();
+  growSegments(want);
+  trimSegments(want);
+}
+
+async function removeLastSegment() {
+  const seg = segments[segments.length - 1];
+  if (segments.length <= BASE_SEGMENTS) return;
+  if (!segEmpty(seg)) {
+    const ok = await window.__TAURI__.dialog.ask(`第${segName(segments.length)}段有內容，確定要移除嗎？`, {
+      title: "移除段落",
+      kind: "warning",
+      okLabel: "移除",
+      cancelLabel: "取消",
+    });
+    if (!ok) return;
+  }
+  segments.pop().root.remove();
+  segmentsChanged();
+  saveSegmentCount();
+  changed();
+}
+
+$("addSegBtn").addEventListener("click", () => {
+  if (segments.length >= MAX_SEGMENTS) return;
+  const seg = createSegment();
+  segmentsChanged();
+  saveSegmentCount();
+  changed();
+  seg.text.focus();
 });
 
-// 全集的 YouTube 連結，放在六段下面
-const fullLinkInput = (() => {
-  const card = document.createElement("div");
-  card.className = "segment";
-  card.innerHTML = `<label class="field link-field"><strong>全集</strong> YT 連結
-    <input class="link" spellcheck="false" placeholder="全集上傳後貼上 YouTube 連結（會填在檔頭「全集」後面）" /></label>`;
-  segmentsEl.appendChild(card);
-  const input = card.querySelector("input");
-  input.addEventListener("input", changed);
-  return input;
-})();
+for (let i = 0; i < BASE_SEGMENTS; i++) createSegment();
+segmentsChanged();
 
 function today() {
   const d = new Date();
@@ -115,6 +221,7 @@ function loadDraft() {
     draft = null;
   }
   dateInput.value = draft?.date || today();
+  growSegments(draft?.segments?.length || 0);
   (draft?.segments || []).forEach((s, i) => {
     if (!segments[i]) return;
     segments[i].text.value = s.text || "";
@@ -123,15 +230,17 @@ function loadDraft() {
     segments[i].producer.value = s.producer || "";
   });
   fullLinkInput.value = draft?.full_link || "";
+  applyDaySegmentCount(); // 先填好內容再看：有內容的多加段落不會被拿掉
   Object.assign(sync, { path: null, mtime: null, text: null, dirty: false, detached: null }, draft?.sync);
 }
 
 function hasContent() {
-  return segments.some((s) => s.text.value.trim() || s.time.value.trim() || s.link.value.trim() || s.producer.value.trim()) || !!fullLinkInput.value.trim();
+  return segments.some((s) => !segEmpty(s)) || !!fullLinkInput.value.trim();
 }
 
-/** 把匯入／共用資料夾讀到的內容放進六段（空的就清空）。 */
+/** 把匯入／共用資料夾讀到的內容放進各段（空的就清空）；檔案裡有第七段就多一段。 */
 function applyDoc(doc) {
+  growSegments(doc.segments.length);
   segments.forEach((s, i) => {
     const seg = doc.segments[i] ?? { text: "", time: "", link: "" };
     s.text.value = seg.text;
@@ -140,6 +249,8 @@ function applyDoc(doc) {
     s.producer.value = seg.producer || "";
   });
   fullLinkInput.value = doc.full_link;
+  // 檔案沒有第七段、這天也沒按過新增段落：把空著的多加段落拿掉
+  trimSegments(Math.max(doc.segments.length, daySegmentCount()));
 }
 
 // --- 轉換 ---
@@ -179,7 +290,7 @@ function showWarnings(warnings) {
   list.replaceChildren(
     ...warnings.map((w) => {
       const li = document.createElement("li");
-      li.textContent = w.segment ? `第${SEGMENT_NAMES[w.segment - 1]}段：${w.message}` : w.message;
+      li.textContent = w.segment ? `第${segName(w.segment)}段：${w.message}` : w.message;
       return li;
     }),
   );
@@ -239,16 +350,18 @@ $("saveBtn").addEventListener("click", async () => {
 
 $("todayBtn").addEventListener("click", () => {
   dateInput.value = today();
+  applyDaySegmentCount();
   changed();
   syncOpenSoon();
 });
 
 dateInput.addEventListener("input", () => {
+  applyDaySegmentCount();
   changed();
   syncOpenSoon();
 });
 
-// 匯入之前匯出的 txt：日期、六段（由上往下 1–6）、時間、YT 連結；檔案裡空的就留空
+// 匯入之前匯出的 txt：日期、各段（由上往下 1–6，有第七段就到 7）、時間、YT 連結；檔案裡空的就留空
 $("importBtn").addEventListener("click", async () => {
   const path = await window.__TAURI__.dialog.open({ multiple: false, filters: [{ name: "文字檔", extensions: ["txt"] }] });
   if (!path) return;
@@ -260,7 +373,7 @@ $("importBtn").addEventListener("click", async () => {
     return;
   }
   if (hasContent()) {
-    const ok = await window.__TAURI__.dialog.ask("匯入會覆蓋目前六段的內容、時間和 YT 連結，確定嗎？", {
+    const ok = await window.__TAURI__.dialog.ask("匯入會覆蓋目前各段的內容、時間和 YT 連結，確定嗎？", {
       title: "匯入 txt",
       kind: "warning",
       okLabel: "匯入",
@@ -268,8 +381,8 @@ $("importBtn").addEventListener("click", async () => {
     });
     if (!ok) return;
   }
-  applyDoc(doc);
   if (doc.date) dateInput.value = doc.date;
+  applyDoc(doc);
   changed();
   const count = doc.segments.filter((s) => s.text).length;
   $("status").textContent = `已匯入 ${count} 段：${path.split(/[\\/]/).pop()}`;
@@ -280,7 +393,7 @@ $("clearAllBtn").addEventListener("click", async () => {
   // 在影片頁按：清空目前這邊（單集或全集）的影片，不動文稿
   if (!$("page-video").classList.contains("hidden") && window.onClearVideo) return window.onClearVideo();
   const shared = syncOn() ? "\n\n只清空這台電腦畫面上的卡片，共用資料夾的 txt 不會動；之後要按「載入」才會再同步。" : "";
-  const ok = await window.__TAURI__.dialog.ask(`確定要清空六段的內容、時間和 YT 連結嗎？${shared}`, {
+  const ok = await window.__TAURI__.dialog.ask(`確定要清空各段的內容、時間和 YT 連結嗎？${shared}`, {
     title: "清空全部",
     kind: "warning",
     okLabel: "清空",
@@ -295,6 +408,7 @@ $("clearAllBtn").addEventListener("click", async () => {
   });
   fullLinkInput.value = "";
   dateInput.value = today();
+  applyDaySegmentCount();
   changed();
   await syncDetach();
 });
@@ -332,16 +446,16 @@ async function applyBatch() {
   const empty = segments.map((s, i) => (s.text.value.trim() ? -1 : i)).filter((i) => i >= 0);
   if (!empty.length) {
     openBatch(false);
-    return showBatchResult("⚠ 六段都已經有內容，沒有空的段落可以放", false);
+    return showBatchResult("⚠ 每段都已經有內容，沒有空的段落可以放（今天有第七段就先按「新增段落」）", false);
   }
   batchUndo = segments.map((s) => s.text.value);
   const used = empty.slice(0, parts.length);
   used.forEach((seg, k) => (segments[seg].text.value = parts[k]));
   openBatch(false);
   changed();
-  const names = used.map((i) => SEGMENT_NAMES[i]).join("、");
+  const names = used.map((i) => segName(i + 1)).join("、");
   const extra = parts.length - used.length;
-  showBatchResult(`已帶入第${names}段` + (extra > 0 ? `，⚠ 還有 ${extra} 段沒有空位放` : ""), true);
+  showBatchResult(`已帶入第${names}段` + (extra > 0 ? `，⚠ 還有 ${extra} 段沒有空位放（今天有第七段就先按「新增段落」再貼一次）` : ""), true);
 }
 
 $("batchBtn").addEventListener("click", () => openBatch(batchPanel.classList.contains("hidden")));
@@ -355,7 +469,9 @@ batchText.addEventListener("keydown", (e) => {
 });
 $("batchUndoBtn").addEventListener("click", () => {
   if (!batchUndo) return;
-  batchUndo.forEach((text, i) => (segments[i].text.value = text));
+  batchUndo.forEach((text, i) => {
+    if (segments[i]) segments[i].text.value = text;
+  });
   batchUndo = null;
   changed();
   showBatchResult("已復原", false);
@@ -719,8 +835,8 @@ async function syncStartup() {
         return setSyncStatus(`⚠ ${dateInput.value} 的修改還沒寫回共用資料夾，先保留在這裡`, "bad");
       }
     }
-    applyDoc({ segments: [], full_link: "" });
     dateInput.value = today();
+    applyDoc({ segments: [], full_link: "" });
     sync.dirty = false;
     saveDraft();
     refresh();

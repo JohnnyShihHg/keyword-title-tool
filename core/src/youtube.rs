@@ -5,6 +5,7 @@
 //! 由使用者在自動切段頁每段自己填（見 [`parse_tags`]）。
 
 use crate::parse::{hashtags, is_keywords_heading, is_keywords_line, keywords_in_line};
+use crate::render::segment_label;
 use serde::Serialize;
 
 /// YouTube 標題上限 100 字
@@ -25,12 +26,6 @@ pub struct VideoMeta {
     pub warnings: Vec<String>,
 }
 
-/// 「第一段」「第1段」→ 1
-fn segment_label(line: &str) -> Option<usize> {
-    let t = line.trim().strip_prefix('第')?.strip_suffix('段')?;
-    "一二三四五六七八九".find(t).map(|i| i / 3 + 1).or_else(|| t.parse().ok())
-}
-
 /// YouTube 不收 `<` `>`，換成全形
 fn clean(s: &str) -> String {
     s.replace('<', "＜").replace('>', "＞")
@@ -41,7 +36,8 @@ pub fn video_meta(text: &str) -> Vec<VideoMeta> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut out: Vec<VideoMeta> = Vec::new();
     let mut cur: Option<(usize, Option<String>, Vec<String>)> = None;
-    let finish = |cur: &mut Option<(usize, Option<String>, Vec<String>)>, out: &mut Vec<VideoMeta>| {
+    let finish = |cur: &mut Option<(usize, Option<String>, Vec<String>)>,
+                  out: &mut Vec<VideoMeta>| {
         if let Some((number, Some(title), lines)) = cur.take() {
             out.push(build(number, &title, &lines));
         }
@@ -60,7 +56,9 @@ pub fn video_meta(text: &str) -> Vec<VideoMeta> {
             }
             continue;
         }
-        let Some((_, title, lines)) = cur.as_mut() else { continue };
+        let Some((_, title, lines)) = cur.as_mut() else {
+            continue;
+        };
         match title {
             None if !l.is_empty() => *title = Some(l.to_string()),
             None => {}
@@ -81,14 +79,24 @@ fn build(number: usize, title: &str, lines: &[String]) -> VideoMeta {
     // 「後臺關鍵字」區塊不進說明，裡面的關鍵字當標記
     let (lines, keywords) = match lines.iter().position(|l| is_keywords_heading(l)) {
         Some(h) => {
-            let kw = lines[h + 1..].iter().take_while(|l| is_keywords_line(l)).flat_map(|l| keywords_in_line(l)).collect();
+            let kw = lines[h + 1..]
+                .iter()
+                .take_while(|l| is_keywords_line(l))
+                .flat_map(|l| keywords_in_line(l))
+                .collect();
             (&lines[..h], kw)
         }
         None => (lines, lines.iter().flat_map(|l| hashtags(l)).collect()),
     };
     // 頭尾空行拿掉，中間的空行保留
-    let start = lines.iter().position(|l| !l.is_empty()).unwrap_or(lines.len());
-    let end = lines.iter().rposition(|l| !l.is_empty()).map_or(start, |e| e + 1);
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(start, |e| e + 1);
     let mut description = clean(&lines[start..end].join("\n"));
     if description.len() > DESCRIPTION_MAX_BYTES {
         warnings.push("說明超過 5000 位元組，已截掉後面".to_string());
@@ -98,7 +106,13 @@ fn build(number: usize, title: &str, lines: &[String]) -> VideoMeta {
         }
         description.truncate(cut);
     }
-    VideoMeta { number, title, description, keywords, warnings }
+    VideoMeta {
+        number,
+        title,
+        description,
+        keywords,
+        warnings,
+    }
 }
 
 /// 文稿最後的「全集」區塊（章節時間點那幾行）→ 全集影片的說明。標題由畫面決定（這裡留空），
@@ -108,9 +122,16 @@ pub fn full_meta(text: &str) -> Option<VideoMeta> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     // 檔頭也有一行「全集 （連結）」，所以取最後一個：全集區一定在文稿最後
     let at = lines.iter().rposition(|l| *l == "全集")?;
-    let body: Vec<String> = lines[at + 1..].iter().take_while(|l| **l != "=======").map(|l| l.to_string()).collect();
+    let body: Vec<String> = lines[at + 1..]
+        .iter()
+        .take_while(|l| **l != "=======")
+        .map(|l| l.to_string())
+        .collect();
     let start = body.iter().position(|l| !l.is_empty())?;
-    let end = body.iter().rposition(|l| !l.is_empty()).map_or(start, |e| e + 1);
+    let end = body
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(start, |e| e + 1);
     let mut warnings = Vec::new();
     let mut description = clean(&body[start..end].join("\n"));
     if description.len() > DESCRIPTION_MAX_BYTES {
@@ -121,7 +142,13 @@ pub fn full_meta(text: &str) -> Option<VideoMeta> {
         }
         description.truncate(cut);
     }
-    Some(VideoMeta { number: 0, title: String::new(), description, keywords: Vec::new(), warnings })
+    Some(VideoMeta {
+        number: 0,
+        title: String::new(),
+        description,
+        keywords: Vec::new(),
+        warnings,
+    })
 }
 
 /// 使用者填的「標記」（Studio 後台那欄；逗號、頓號或換行分隔）→ 標記清單。
@@ -134,7 +161,8 @@ pub fn parse_tags(input: &str) -> Vec<String> {
         if t.is_empty() || out.contains(&t) {
             continue;
         }
-        let len = t.chars().count() + if t.contains(' ') { 2 } else { 0 } + usize::from(!out.is_empty());
+        let len =
+            t.chars().count() + if t.contains(' ') { 2 } else { 0 } + usize::from(!out.is_empty());
         if total + len > TAGS_MAX {
             break;
         }
@@ -191,18 +219,51 @@ mod tests {
     fn full_section_becomes_full_description() {
         let m = full_meta(DOC).unwrap();
         assert_eq!(m.number, 0);
-        assert_eq!(m.description, "(00:00:00)Part1：標題一！【關鍵時刻】20261026-1張炤和");
+        assert_eq!(
+            m.description,
+            "(00:00:00)Part1：標題一！【關鍵時刻】20261026-1張炤和"
+        );
         assert!(m.keywords.is_empty());
         // 全集區還沒有內容（只有檔頭那行「全集 」）
-        assert_eq!(full_meta("全集 \n=======\n\n第一段\n\n標題\n\n=======\n全集\n"), None);
+        assert_eq!(
+            full_meta("全集 \n=======\n\n第一段\n\n標題\n\n=======\n全集\n"),
+            None
+        );
     }
 
     #[test]
     fn tags() {
-        assert_eq!(parse_tags("東森, #新聞直播，東森、 新聞 直播\n,"), vec!["東森", "#新聞直播", "新聞 直播"]);
-        let many = (0..200).map(|i| format!("標籤{i}")).collect::<Vec<_>>().join(",");
+        assert_eq!(
+            parse_tags("東森, #新聞直播，東森、 新聞 直播\n,"),
+            vec!["東森", "#新聞直播", "新聞 直播"]
+        );
+        let many = (0..200)
+            .map(|i| format!("標籤{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let t = parse_tags(&many);
         let total: usize = t.iter().map(|s| s.chars().count()).sum::<usize>() + t.len() - 1;
         assert!(total <= TAGS_MAX);
+    }
+
+    #[test]
+    fn seventh_segment_is_read() {
+        let doc = "第六段
+
+標題六【關鍵時刻】20261026-6張炤和
+
+標題六
+=======
+第七段
+
+標題七【關鍵時刻】20261026-7張炤和
+
+標題七
+=======
+全集
+";
+        let m = video_meta(doc);
+        assert_eq!(m.iter().map(|v| v.number).collect::<Vec<_>>(), [6, 7]);
+        assert_eq!(m[1].title, "標題七【關鍵時刻】20261026-7張炤和");
     }
 }

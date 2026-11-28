@@ -3,9 +3,76 @@ use crate::settings::Settings;
 use crate::timecode::{self, Timecode};
 use serde::{Deserialize, Serialize};
 
+/// 平常一集的段數：檔名和檔頭的「關鍵標題1-6」、檔頭至少列出串一～串六都照這個。
 pub const SEGMENT_COUNT: usize = 6;
+/// 最多幾段：有些天會多一段（第七段），留到十段（「一段」～「十段」都認得）；
+/// 匯入時檔案裡寫錯的大段號（Part99）也不會撐出一堆空段。
+pub const MAX_SEGMENTS: usize = 10;
 const DIVIDER: &str = "=======";
-const SEGMENT_NAMES: [&str; SEGMENT_COUNT] = ["一", "二", "三", "四", "五", "六"];
+
+/// 段號的中文：1 → 一、7 → 七、10 → 十、12 → 十二。
+pub fn segment_name(n: usize) -> String {
+    const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    match n {
+        1..=9 => DIGITS[n].to_string(),
+        10..=99 => format!(
+            "{}十{}",
+            if n < 20 { "" } else { DIGITS[n / 10] },
+            DIGITS[n % 10]
+        ),
+        _ => n.to_string(),
+    }
+}
+
+/// 「一～十」的中文數字（一、十、十一、二十、二十三）→ 數字。
+fn chinese_number(t: &str) -> Option<usize> {
+    let d = |c: char| {
+        "一二三四五六七八九"
+            .chars()
+            .position(|x| x == c)
+            .map(|i| i + 1)
+    };
+    match t.chars().collect::<Vec<_>>().as_slice() {
+        ['十'] => Some(10),
+        [a] => d(*a),
+        ['十', b] => Some(10 + d(*b)?),
+        [a, '十'] => Some(d(*a)? * 10),
+        [a, '十', b] => Some(d(*a)? * 10 + d(*b)?),
+        _ => None,
+    }
+}
+
+/// 開頭的段號（`7`、`７`、`七`、`十`）→ (段號, 後面剩下的字)。段號要在 1～[`MAX_SEGMENTS`]。
+pub fn parse_segment_number(s: &str) -> Option<(usize, &str)> {
+    let digit = |c: char| {
+        c.to_digit(10)
+            .or_else(|| ('０'..='９').contains(&c).then(|| c as u32 - '０' as u32))
+    };
+    let end_of = |keep: &dyn Fn(char) -> bool| {
+        s.char_indices()
+            .find(|(_, c)| !keep(*c))
+            .map_or(s.len(), |(i, _)| i)
+    };
+    let digits_end = end_of(&|c| digit(c).is_some());
+    let (n, end) = if digits_end > 0 {
+        let n = s[..digits_end].chars().try_fold(0usize, |acc, c| {
+            acc.checked_mul(10)?.checked_add(digit(c)? as usize)
+        })?;
+        (n, digits_end)
+    } else {
+        let end = end_of(&|c| "一二三四五六七八九十".contains(c));
+        (chinese_number(&s[..end])?, end)
+    };
+    (1..=MAX_SEGMENTS).contains(&n).then(|| (n, &s[end..]))
+}
+
+/// 「第七段」「第7段」→ 7（整行就是段號標註才算）
+pub fn segment_label(line: &str) -> Option<usize> {
+    let t = line.trim().strip_prefix('第')?.strip_suffix('段')?;
+    parse_segment_number(t)
+        .filter(|(_, rest)| rest.is_empty())
+        .map(|(n, _)| n)
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SegmentInput {
@@ -78,7 +145,8 @@ pub struct PartSummary {
     pub title_line: String,
 }
 
-/// 輸出檔名：`20261014關鍵標題1-6.txt`
+/// 輸出檔名：`20261014關鍵標題1-6.txt`。有第七段的日子也一樣：共用資料夾靠這個名字找當天的檔案，
+/// 名字跟著段數變的話，別台電腦就找不到了。
 pub fn file_name(date: &str) -> String {
     format!("{}關鍵標題1-{SEGMENT_COUNT}.txt", date.trim())
 }
@@ -112,7 +180,7 @@ pub fn render(doc: &DocumentInput) -> Rendered {
         });
     }
 
-    for (i, seg) in doc.segments.iter().take(SEGMENT_COUNT).enumerate() {
+    for (i, seg) in doc.segments.iter().take(MAX_SEGMENTS).enumerate() {
         let number = i + 1;
         let warn = |message: String| Warning {
             segment: Some(number),
@@ -188,21 +256,27 @@ pub fn render(doc: &DocumentInput) -> Rendered {
 }
 
 fn title_line(p: &Part, date: &str, settings: &Settings) -> String {
-    format!("{}{}{date}-{}{}", p.title, settings.program_tag, p.number, p.credits)
+    format!(
+        "{}{}{date}-{}{}",
+        p.title, settings.program_tag, p.number, p.credits
+    )
 }
 
 fn layout(date: &str, parts: &[Part], doc: &DocumentInput) -> String {
     let settings = &doc.settings;
-    let Settings { program_tag: tag, .. } = settings;
+    let Settings {
+        program_tag: tag, ..
+    } = settings;
     let mut out: Vec<String> = Vec::new();
 
-    // 檔頭：日期標題、串一～串六、全集，後面接各自的 YouTube 連結（範本留一個空格給連結）。
+    // 檔頭：日期標題、串一～串六（多加了第七段就列到串七）、全集，後面接各自的 YouTube 連結（範本留一個空格給連結）。
+    // 日期標題固定「1-6」，跟檔名一致（見 [`file_name`]）。
     if settings.show_header {
         out.push(format!("{date}關鍵標題1-{SEGMENT_COUNT}"));
         out.push(String::new());
-        for (i, name) in SEGMENT_NAMES.iter().enumerate() {
+        for i in 0..doc.segments.len().clamp(SEGMENT_COUNT, MAX_SEGMENTS) {
             let link = doc.segments.get(i).map_or("", |s| s.link.trim());
-            out.push(format!("串{name} {link}"));
+            out.push(format!("串{} {link}", segment_name(i + 1)));
         }
         out.push(String::new());
         out.push(format!("全集 {}", doc.full_link.trim()));
@@ -216,7 +290,7 @@ fn layout(date: &str, parts: &[Part], doc: &DocumentInput) -> String {
 
     for p in parts {
         if settings.label_segments {
-            out.push(format!("第{}段", SEGMENT_NAMES[p.number - 1]));
+            out.push(format!("第{}段", segment_name(p.number)));
         }
         out.push(String::new());
         out.push(title_line(p, date, settings));
@@ -231,7 +305,13 @@ fn layout(date: &str, parts: &[Part], doc: &DocumentInput) -> String {
         if !keywords.is_empty() {
             out.push(String::new());
             out.push(KEYWORDS_HEADING.to_string());
-            out.push(keywords.iter().map(|k| format!(",{k}")).collect::<Vec<_>>().join(" "));
+            out.push(
+                keywords
+                    .iter()
+                    .map(|k| format!(",{k}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
         }
         out.push(String::new());
         out.push(DIVIDER.to_string());
@@ -242,10 +322,16 @@ fn layout(date: &str, parts: &[Part], doc: &DocumentInput) -> String {
         // YouTube 只認半形時間（00:27:08）才能點擊跳轉；前面緊貼全形括號也可能認不出來，
         // 所以括號一起用半形。關掉設定就回到範本的全形寫法。
         let time_part = if settings.halfwidth_timestamps {
-            let time = p.time.map(Timecode::to_halfwidth).unwrap_or_else(|| "--:--:--".to_string());
+            let time = p
+                .time
+                .map(Timecode::to_halfwidth)
+                .unwrap_or_else(|| "--:--:--".to_string());
             format!("({time})")
         } else {
-            let time = p.time.map(Timecode::to_fullwidth).unwrap_or_else(|| "--：--：--".to_string());
+            let time = p
+                .time
+                .map(Timecode::to_fullwidth)
+                .unwrap_or_else(|| "--：--：--".to_string());
             format!("（{time}）")
         };
         out.push(String::new());
@@ -276,13 +362,25 @@ mod tests {
 
     #[test]
     fn producers_follow_host_in_title_and_full_lines() {
-        let mut d = doc(vec![seg("甲標題甲標題甲", ""), seg("乙標題乙標題乙", "1:00")]);
+        let mut d = doc(vec![
+            seg("甲標題甲標題甲", ""),
+            seg("乙標題乙標題乙", "1:00"),
+        ]);
         d.segments[1].producer = " 林廷輝，王小明、林廷輝,張炤和 ".into();
         let r = render(&d);
-        assert!(r.text.contains("甲標題甲標題甲【關鍵時刻】20261016-1張炤和\n"));
-        assert!(r.text.contains("乙標題乙標題乙【關鍵時刻】20261016-2張炤和 林廷輝 王小明\n"));
-        assert!(r.text.contains("(00:01:00)Part2：乙標題乙標題乙【關鍵時刻】20261016-2張炤和 林廷輝 王小明\n"));
-        assert_eq!(r.parts[1].title_line, "乙標題乙標題乙【關鍵時刻】20261016-2張炤和 林廷輝 王小明");
+        assert!(r
+            .text
+            .contains("甲標題甲標題甲【關鍵時刻】20261016-1張炤和\n"));
+        assert!(r
+            .text
+            .contains("乙標題乙標題乙【關鍵時刻】20261016-2張炤和 林廷輝 王小明\n"));
+        assert!(r.text.contains(
+            "(00:01:00)Part2：乙標題乙標題乙【關鍵時刻】20261016-2張炤和 林廷輝 王小明\n"
+        ));
+        assert_eq!(
+            r.parts[1].title_line,
+            "乙標題乙標題乙【關鍵時刻】20261016-2張炤和 林廷輝 王小明"
+        );
     }
 
     fn doc(segments: Vec<SegmentInput>) -> DocumentInput {
@@ -305,10 +403,16 @@ mod tests {
             seg("政峰\n第三段的標題很長很長", "0:44:59"),
         ]));
         assert!(r.text.contains("標題一！【關鍵時刻】20261016-1張炤和"));
-        assert!(r.text.contains("=======\n第三段\n\n第三段的標題很長很長【關鍵時刻】"));
+        assert!(r
+            .text
+            .contains("=======\n第三段\n\n第三段的標題很長很長【關鍵時刻】"));
         assert!(!r.text.contains("第二段"));
-        assert!(r.text.contains("(00:00:00)Part1：標題一！【關鍵時刻】20261016-1張炤和"));
-        assert!(r.text.contains("(00:44:59)Part3：第三段的標題很長很長【關鍵時刻】20261016-3張炤和"));
+        assert!(r
+            .text
+            .contains("(00:00:00)Part1：標題一！【關鍵時刻】20261016-1張炤和"));
+        assert!(r
+            .text
+            .contains("(00:44:59)Part3：第三段的標題很長很長【關鍵時刻】20261016-3張炤和"));
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
 
@@ -317,12 +421,18 @@ mod tests {
         let r = render(&doc(vec![seg("", ""), seg("乙標題乙標題乙", "1:00")]));
         assert_eq!(r.parts.len(), 1);
         assert_eq!(r.parts[0].number, 2);
-        assert_eq!(r.parts[0].title_line, "乙標題乙標題乙【關鍵時刻】20261016-2張炤和");
+        assert_eq!(
+            r.parts[0].title_line,
+            "乙標題乙標題乙【關鍵時刻】20261016-2張炤和"
+        );
     }
 
     #[test]
     fn missing_time_after_first_segment_warns_and_shows_placeholder() {
-        let r = render(&doc(vec![seg("甲標題甲標題甲", ""), seg("乙標題乙標題乙", "")]));
+        let r = render(&doc(vec![
+            seg("甲標題甲標題甲", ""),
+            seg("乙標題乙標題乙", ""),
+        ]));
         assert!(r.text.contains("(--:--:--)Part2："));
         assert_eq!(r.warnings.len(), 1);
         assert_eq!(r.warnings[0].segment, Some(2));
@@ -349,11 +459,16 @@ mod tests {
 
     #[test]
     fn default_output_labels_each_segment_at_its_start() {
-        let r = render(&doc(vec![seg("甲標題甲標題甲", ""), seg("乙標題乙標題乙", "1:00")]));
+        let r = render(&doc(vec![
+            seg("甲標題甲標題甲", ""),
+            seg("乙標題乙標題乙", "1:00"),
+        ]));
         assert!(r.text.starts_with(
             "第一段\n\n甲標題甲標題甲【關鍵時刻】20261016-1張炤和\n\n甲標題甲標題甲\n\n=======\n第二段\n\n乙標題"
         ));
-        assert!(r.text.contains("張炤和\n\n乙標題乙標題乙\n\n=======\n全集\n"));
+        assert!(r
+            .text
+            .contains("張炤和\n\n乙標題乙標題乙\n\n=======\n全集\n"));
         assert!(!r.text.contains("1."));
         assert!(!r.text.contains("open"));
     }
@@ -377,8 +492,12 @@ mod tests {
         };
         let r = render(&d);
         assert!(r.text.starts_with("20261016關鍵標題1-6\n"));
-        assert!(r.text.contains("甲標題甲標題甲【別的節目】20261016-1代班主持"));
-        assert!(r.text.contains("(00:00:00)Part1：甲標題甲標題甲【別的節目】20261016-1代班主持"));
+        assert!(r
+            .text
+            .contains("甲標題甲標題甲【別的節目】20261016-1代班主持"));
+        assert!(r
+            .text
+            .contains("(00:00:00)Part1：甲標題甲標題甲【別的節目】20261016-1代班主持"));
         assert!(!r.text.contains("第一段"));
         assert!(r.text.contains("\nopen\n\n甲標題"));
         assert!(r.text.contains("代班主持\n\n\n1.\n甲標題"));
@@ -393,7 +512,10 @@ mod tests {
 
     #[test]
     fn header_lists_youtube_links() {
-        let mut d = doc(vec![seg("甲標題甲標題甲", ""), seg("乙標題乙標題乙", "1:00")]);
+        let mut d = doc(vec![
+            seg("甲標題甲標題甲", ""),
+            seg("乙標題乙標題乙", "1:00"),
+        ]);
         d.settings.show_header = true;
         d.segments[0].link = " https://youtu.be/aaa ".into();
         d.full_link = "https://youtu.be/full".into();
@@ -411,5 +533,84 @@ mod tests {
     #[test]
     fn file_name_follows_template() {
         assert_eq!(file_name("20261014"), "20261014關鍵標題1-6.txt");
+    }
+
+    #[test]
+    fn segment_names_and_numbers() {
+        assert_eq!(segment_name(6), "六");
+        assert_eq!(segment_name(7), "七");
+        assert_eq!(segment_name(10), "十");
+        assert_eq!(segment_name(12), "十二");
+        assert_eq!(segment_name(23), "二十三");
+        assert_eq!(
+            parse_segment_number("七 https://x"),
+            Some((7, " https://x"))
+        );
+        assert_eq!(parse_segment_number("７："), Some((7, "：")));
+        assert_eq!(parse_segment_number("10張炤和"), Some((10, "張炤和")));
+        assert_eq!(parse_segment_number("十"), Some((10, "")));
+        assert_eq!(parse_segment_number("11"), None, "超過 MAX_SEGMENTS");
+        assert_eq!(parse_segment_number("0"), None);
+        assert_eq!(parse_segment_number("段"), None);
+        assert_eq!(segment_label("第七段"), Some(7));
+        assert_eq!(segment_label(" 第7段 "), Some(7));
+        assert_eq!(segment_label("第段"), None);
+        assert_eq!(segment_label("第七段落"), None);
+    }
+
+    /// 有些天有第七段：檔頭列到串七、段號標第七段、全集列 Part7；檔名和日期標題還是 1-6
+    #[test]
+    fn seventh_segment_follows_the_same_format() {
+        let mut segs: Vec<SegmentInput> = (1..=6)
+            .map(|n| seg(&format!("第{n}段的標題很長很長"), &format!("{n}0:00")))
+            .collect();
+        segs.push(seg("七段的標題很長很長", "1:10:00"));
+        segs[6].link = "https://youtu.be/seven".into();
+        let mut d = doc(segs);
+        d.settings.show_header = true;
+        let r = render(&d);
+        assert!(r.text.starts_with(
+            "20261016關鍵標題1-6
+"
+        ));
+        assert!(r.text.contains(
+            "串六 
+串七 https://youtu.be/seven
+
+全集 
+"
+        ));
+        assert!(r.text.contains(
+            "=======
+第七段
+
+七段的標題很長很長【關鍵時刻】20261016-7張炤和
+"
+        ));
+        assert!(r.text.contains(
+            "(01:10:00)Part7：七段的標題很長很長【關鍵時刻】20261016-7張炤和
+"
+        ));
+        assert_eq!(r.parts.last().unwrap().number, 7);
+        assert_eq!(r.times.len(), 7);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(file_name("20261016"), "20261016關鍵標題1-6.txt");
+    }
+
+    /// 多加的第七段還空著：檔頭照樣列串七（共用資料夾的別台電腦才知道有第七段），內文不出現
+    #[test]
+    fn empty_seventh_segment_only_in_header() {
+        let mut segs: Vec<SegmentInput> = (0..7).map(|_| seg("", "")).collect();
+        segs[0] = seg("甲標題甲標題甲", "");
+        let mut d = doc(segs);
+        d.settings.show_header = true;
+        let r = render(&d);
+        assert!(r.text.contains(
+            "串六 
+串七 
+
+全集"
+        ));
+        assert!(!r.text.contains("第七段") && !r.text.contains("Part7"));
     }
 }

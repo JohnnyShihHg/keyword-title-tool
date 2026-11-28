@@ -237,6 +237,8 @@ input.invalid { border-color: var(--warn); background: var(--warn-bg); }
 }
 .segment-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .segment-warn { color: var(--warn); font-size: 12px; }
+/* 「新增段落」：夾在最後一段和全集中間，平常不搶眼 */
+.add-seg-row { display: flex; align-items: center; gap: 10px; padding: 0 2px; }
 /* 文稿輸入框跟著內容長高：只有外面整欄捲動，不會兩層捲軸各自滾（11/07） */
 .segment .text {
   width: 100%;

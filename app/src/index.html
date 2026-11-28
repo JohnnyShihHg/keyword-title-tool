@@ -18,7 +18,7 @@
       <input id="date" inputmode="numeric" maxlength="8" placeholder="20261016" />
     </label>
     <button id="todayBtn" class="ghost" title="把日期設成今天">今天</button>
-    <button id="clearAllBtn" class="ghost danger" title="清空六段內容和時間">清空全部</button>
+    <button id="clearAllBtn" class="ghost danger" title="清空各段內容和時間">清空全部</button>
     <button id="updateBadge" class="update-badge hidden" title="前往設定頁更新"></button>
     <button class="tab" data-page="settings" title="設定">⚙ 設定</button>
   </header>
@@ -44,7 +44,7 @@
       <span class="spacer"></span>
       <span id="status" class="muted"></span>
       <button id="copyBtn">全部複製</button>
-      <button id="importBtn" class="ghost" title="匯入之前「存成 txt」的檔案，自動排回六段">匯入 txt</button>
+      <button id="importBtn" class="ghost" title="匯入之前「存成 txt」的檔案，自動排回各段">匯入 txt</button>
       <button id="saveBtn" class="ghost">存成 txt</button>
     </div>
 
@@ -186,7 +186,7 @@
     </details>
 
     <details class="acc" name="video-acc">
-      <summary>全集 <span class="muted acc-hint">第一段 ｜ 20 秒 promo ⚡ 第二段 ⚡ … ⚡ 第六段 ｜ 45 秒 promo</span></summary>
+      <summary>全集 <span class="muted acc-hint">第一段 ｜ 20 秒 promo ⚡ 第二段 ⚡ … ⚡ 最後一段 ｜ 45 秒 promo</span></summary>
       <div class="acc-body">
         <div class="v-src card">
         <div id="fullSegments" class="full-segments"></div>
@@ -662,7 +662,7 @@
         </label>
         <label class="check">
           <input type="checkbox" name="show_header" />
-          輸出檔頭（日期標題、串一～串六、全集，後面接 YT 連結）
+          輸出檔頭（日期標題、串一～串六（有第七段就到串七）、全集，後面接 YT 連結）
         </label>
       </fieldset>
 
