@@ -1,7 +1,9 @@
 //! 單格判斷：標題條、版型、來源字遮罩、相似度。輸入是 ffmpeg 拼好的分析畫布（見 `scan_filter`）。
 
 use super::stills::StillSet;
-use super::{FrameInfo, Layout, BAND, BAR, BOX, CW, LD, LF, ROI_DUAL, ROI_FULL, STRIP};
+use super::{
+    FrameInfo, Layout, BAND, BAR, BOX, CW, FULL_IN_BOX, LD, LF, ROI_DUAL, ROI_FULL, STRIP,
+};
 use image::{imageops, GrayImage, RgbImage};
 
 // ───────────────────────── 來源字 ─────────────────────────
@@ -217,6 +219,21 @@ pub fn box_gray(img320: &RgbImage) -> GrayImage {
     gray_of(img320, box_region())
 }
 
+/// 滿版畫面裡、雙框左框看得到的那塊（FULL_IN_BOX）字幕以上（..BAND.0）：小框靜圖的滿版版本只比這塊
+/// （下面是本節目的字幕和標題條，外圈小框裡看不到）
+pub fn full_top_region() -> (u32, u32, u32, u32) {
+    (
+        FULL_IN_BOX.0 / 6,
+        FULL_IN_BOX.1 / 6,
+        FULL_IN_BOX.2 / 6,
+        (BAND.0 - FULL_IN_BOX.1) / 6,
+    )
+}
+
+pub fn full_top_gray(img320: &RgbImage) -> GrayImage {
+    gray_of(img320, full_top_region())
+}
+
 fn gray_of(img320: &RgbImage, (x, y, w, h): (u32, u32, u32, u32)) -> GrayImage {
     let crop = imageops::crop_imm(img320, x, y, w, h).to_image();
     imageops::resize(
@@ -324,16 +341,19 @@ pub fn judge(buf: &[u8], set: &StillSet) -> (FrameInfo, GrayImage) {
         }
     }
     let g = small_gray(&s320, layout);
-    // 滿版靜圖的小框版本（from_full）只比左框字幕以上那塊
-    let g_box =
-        (layout == Layout::Dual && set.stills.iter().any(|s| s.from_full)).then(|| box_gray(&s320));
+    // 自動做出來的版本只比一部分：滿版圖的小框版本比左框字幕以上、小框圖的滿版版本比滿版字幕以上
+    let g_part = match layout {
+        Layout::Dual if set.stills.iter().any(|s| s.from_full) => Some(box_gray(&s320)),
+        Layout::Full if set.stills.iter().any(|s| s.from_box) => Some(full_top_gray(&s320)),
+        _ => None,
+    };
     let sims = set
         .stills
         .iter()
-        .map(|s| match (s.layout == layout, s.from_full, &g_box) {
-            (false, ..) => 0.0,
-            (true, true, Some(b)) => ncc(&s.small, b),
-            (true, ..) => ncc(&s.small, &g),
+        .map(|s| match (s.layout == layout, &g_part) {
+            (false, _) => 0.0,
+            (true, Some(p)) if s.derived() => ncc(&s.small, p),
+            _ => ncc(&s.small, &g),
         })
         .collect();
     let whole = imageops::resize(

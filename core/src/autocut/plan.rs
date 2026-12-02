@@ -660,9 +660,9 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
             };
             let mut still = best(&mut pool.iter().copied()).unwrap();
             // 真的小框截圖跟滿版圖的小框版本都比到時，用真的截圖蓋（小框版本只比字幕以上，總分會偏高）
-            if stills[still].from_full {
+            if stills[still].derived() {
                 if let Some(real) =
-                    best(&mut pool.iter().copied().filter(|&k| !stills[k].from_full))
+                    best(&mut pool.iter().copied().filter(|&k| !stills[k].derived()))
                         .filter(|&k| score[k] >= score[still] * REAL_STILL_PREFER)
                 {
                     still = real;
@@ -1542,8 +1542,8 @@ pub fn report_coverage(
             .filter(|(i, _)| own(*i))
             .max_by(|a, b| a.1.sims[k].total_cmp(&b.1.sims[k]))
         {
-            // 滿版圖的小框版本：素材沒在小框播過很正常，有比到（≥ SIM_NCC）才列
-            if s.from_full && f.sims[k] < SIM_NCC {
+            // 自動做出來的版本（滿版圖的小框版、小框圖的滿版版）：素材沒換版型播過很正常，有比到（≥ SIM_NCC）才列
+            if s.derived() && f.sims[k] < SIM_NCC {
                 continue;
             }
             let in_seg = segs
@@ -1636,6 +1636,7 @@ mod tests {
                     .clone(),
                 small: GrayImage::new(80, 45),
                 from_full: false,
+                from_box: false,
             }],
             templates: vec![Template {
                 layout: Layout::Full,
