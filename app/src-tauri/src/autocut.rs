@@ -2389,14 +2389,19 @@ impl Watcher {
             for spec in &specs {
                 let mut chosen = Vec::new();
                 for p in spec.paths() {
-                    match self
+                    // 同一張圖自動做的另一種版型（小框圖拉成滿版、滿版圖縮進小框）也算選了：
+                    // 12/02 第 4 段只有雙框截圖，滿版那幾秒要用拉大的版本
+                    let found: Vec<usize> = self
                         .stills
                         .stills
                         .iter()
-                        .position(|s| Path::new(&s.path) == Path::new(&p))
-                    {
-                        Some(k) => chosen.push(k),
-                        None => log.push_str(&format!(
+                        .enumerate()
+                        .filter(|(_, s)| Path::new(&s.path) == Path::new(&p))
+                        .map(|(k, _)| k)
+                        .collect();
+                    match found.is_empty() {
+                        false => chosen.extend(found),
+                        true => log.push_str(&format!(
                             "  ★ 第 {} 段手動遮罩：靜圖資料夾裡找不到 {p}，不用這張\n",
                             seg.n
                         )),
@@ -2448,8 +2453,8 @@ impl Watcher {
                     ranges = keep;
                 }
                 for (a, b) in ranges {
-                    let parts = plan::manual_plan(&frames, &self.stills, seg, a, b, &chosen);
-                    for &(s, e, k) in &parts {
+                    let parts = plan::manual_plan(&frames, &self.stills, seg, a, b, &chosen, masks);
+                    for &(s, e, k, _) in &parts {
                         if k.is_none() {
                             log.push_str(&format!(
                                 "  ★ 第 {} 段手動遮罩：成品 {} – {} 沒選這種版型的靜圖、畫面也沒有夠像的，不遮（請選靜圖）\n",
@@ -2457,13 +2462,29 @@ impl Watcher {
                                 tc(out_time(&seg.pieces, s)),
                                 tc(out_time(&seg.pieces, e))
                             ));
+                            // 名字空白＝這幾秒沒遮（畫面上提醒選圖）
+                            shown.push((
+                                out_time(&seg.pieces, s),
+                                out_time(&seg.pieces, e),
+                                String::new(),
+                            ));
                         }
                     }
-                    for (s, e, k) in parts.into_iter().filter_map(|(s, e, k)| Some((s, e, k?))) {
+                    for (s, e, k, guess) in parts
+                        .into_iter()
+                        .filter_map(|(s, e, k, g)| Some((s, e, k?, g)))
+                    {
                         let st = &self.stills.stills[k];
                         plan::apply_manual(masks, s, e, k, st.layout);
+                        // 沒有夠像、來源字也對不上、附近也沒遮罩：用最像的那張，提醒使用者確認
+                        let warn = if guess {
+                            "｜不太像，請確認"
+                        } else {
+                            ""
+                        };
                         log.push_str(&format!(
-                            "  第 {} 段手動遮罩：成品 {} – {}（側錄 {} – {}）{}用 {}\n",
+                            "  {}第 {} 段手動遮罩：成品 {} – {}（側錄 {} – {}）{}用 {}{warn}\n",
+                            if guess { "★ " } else { "" },
                             seg.n,
                             tc(out_time(&seg.pieces, s)),
                             tc(out_time(&seg.pieces, e)),
@@ -2475,7 +2496,7 @@ impl Watcher {
                         shown.push((
                             out_time(&seg.pieces, s),
                             out_time(&seg.pieces, e),
-                            st.name.clone(),
+                            format!("{}{warn}", st.name),
                         ));
                     }
                 }

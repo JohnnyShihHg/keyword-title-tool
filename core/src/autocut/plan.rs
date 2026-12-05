@@ -1213,11 +1213,26 @@ pub fn pick_still(
 /// 手動遮罩的時段照版型切開，每一截挑一張靜圖：(開始格, 結束格, 靜圖)。
 /// `chosen` 是使用者選的靜圖（可以好幾張、滿版雙框混著選）：每截用選的裡面同版型、畫面最像的；
 /// 選的裡面沒有這種版型（或都沒選）→ 從這段能用的靜圖挑同版型、畫面最像的（`pick_still`），但平均要 MANUAL_AUTO_MIN 以上；
-/// 挑不到 → 用選的裡面最像的；都沒選 → 這截不遮（靜圖是 None，報告請使用者選）。
-/// 11/07 第 1 段 16:01 歌劇：只打了時間還沒選圖，每張靜圖都只有 0.2 左右，挑到 BTS 演唱會的靜圖蓋上去
+/// 挑不到 → 來源字一樣的（`label_still`）→ 前後 MANUAL_NEAR_SECS 內自動遮罩用的同版型靜圖（通常是同一則新聞的素材）
+/// → 用選的裡面最像的 → 都沒有：同版型裡最像的那張（`guess`＝true，畫面上提醒使用者確認）。
+/// 手動指定的時段一定遮：12/02 第 4 段 29:50 沒選圖、每張都不到 0.5，整段沒遮，使用者要自己再選一次。
+/// （11/07 第 1 段 16:01 歌劇挑到 BTS 演唱會的圖，所以這種只當最後一招，而且要提醒）
 /// 版型抖一下（不到 1.5 秒）不切（`smooth_layouts`）。11/06 第 2 段 16:24 起女團混剪滿版、雙框交錯，
 /// 只能選一張圖時雙框那幾截也用滿版圖整個蓋掉
 pub const MANUAL_AUTO_MIN: f32 = 0.5;
+
+/// 手動遮罩挑圖：前後這麼多秒內有自動遮罩，就用它的靜圖（同一則新聞的素材通常連著播；12/02 第 4 段前一段遮罩就在 0 秒外）
+pub const MANUAL_NEAR_SECS: f64 = 30.0;
+
+/// 手動遮罩挑圖：時段裡至少這麼多秒跟某張靜圖像到 MANUAL_PEAK_SIM，就用那張。
+/// 12/02 第 6 段 0:26–0:40：Still024 在 01:59:28 前後 2 秒像到 0.8 以上（最高 1.00），但前後是別的鏡頭，
+/// 平均不到 0.5，挑成同新聞另一支影片的圖
+pub const MANUAL_PEAK_SECS: f64 = 1.0;
+/// 跟自動遮罩「命中靜圖」同一個門檻（SIM_NCC）
+pub const MANUAL_PEAK_SIM: f32 = SIM_NCC;
+
+/// 手動遮罩切出來的一截：(開始格, 結束格, 靜圖, 是不是不太像、只好挑最像的)
+pub type ManualPart = (usize, usize, Option<usize>, bool);
 
 pub fn manual_plan(
     frames: &[FrameInfo],
@@ -1226,7 +1241,10 @@ pub fn manual_plan(
     start: usize,
     end: usize,
     chosen: &[usize],
-) -> Vec<(usize, usize, Option<usize>)> {
+    near: &[MaskSeg],
+) -> Vec<ManualPart> {
+    let own = for_segment(frames, set, seg).map(|(_, s)| s);
+    let usable = |k: usize| own.as_ref().is_none_or(|o| !o.is_off(k));
     let (a, b) = (start.min(frames.len()), end.min(frames.len()));
     if b <= a {
         return Vec::new();
@@ -1242,7 +1260,36 @@ pub fn manual_plan(
     let best = |pool: &mut dyn Iterator<Item = usize>, s: usize, e: usize| {
         pool.max_by(|x, y| score(*x, s, e).total_cmp(&score(*y, s, e)))
     };
-    let mut out: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    // 時段裡有一截跟某張靜圖幾乎一樣：就是這支素材（整段平均被別的鏡頭拉低也一樣）
+    let peak_need = (MANUAL_PEAK_SECS * FPS) as usize;
+    let peak = |s: usize, e: usize, layout: Layout| {
+        (0..set.stills.len())
+            .filter(|&k| usable(k) && set.stills[k].layout == layout)
+            .map(|k| {
+                let n = frames[s..e]
+                    .iter()
+                    .filter(|f| f.sims.get(k).copied().unwrap_or(0.0) >= MANUAL_PEAK_SIM)
+                    .count();
+                (n, k)
+            })
+            .filter(|&(n, _)| n >= peak_need)
+            .max_by_key(|&(n, _)| n)
+            .map(|(_, k)| k)
+    };
+    let near_limit = (MANUAL_NEAR_SECS * FPS) as usize;
+    let neighbor = |s: usize, e: usize, layout: Layout| {
+        near.iter()
+            .filter(|m| set.stills[m.still].layout == layout && usable(m.still))
+            .map(|m| {
+                // 在前面＝離開頭多遠、在後面＝離結尾多遠、重疊＝0
+                let gap = s.saturating_sub(m.end).max(m.start.saturating_sub(e));
+                (gap, m.still)
+            })
+            .filter(|&(gap, _)| gap <= near_limit)
+            .min_by_key(|&(gap, _)| gap)
+            .map(|(_, k)| k)
+    };
+    let mut out: Vec<ManualPart> = Vec::new();
     let mut i = 0;
     while i < lay.len() {
         let mut j = i;
@@ -1263,14 +1310,76 @@ pub fn manual_plan(
                 set.stills[k].layout == layout && score(k, s, e) / (e - s) as f32 >= MANUAL_AUTO_MIN
             })
         })
+        .or_else(|| peak(s, e, layout))
+        .or_else(|| label_still(frames, set, seg, s, e, layout))
+        .or_else(|| neighbor(s, e, layout))
         .or_else(|| best(&mut chosen.iter().copied(), s, e));
+        let (still, guess) = match still {
+            Some(k) => (Some(k), false),
+            None => {
+                let k = best(
+                    &mut (0..set.stills.len())
+                        .filter(|&k| usable(k) && set.stills[k].layout == layout),
+                    s,
+                    e,
+                );
+                (k, k.is_some())
+            }
+        };
         match out.last_mut() {
-            Some(last) if last.1 == s && last.2 == still => last.1 = e,
-            _ => out.push((s, e, still)),
+            Some(last) if last.1 == s && last.2 == still && last.3 == guess => last.1 = e,
+            _ => out.push((s, e, still, guess)),
         }
         i = j;
     }
     out
+}
+
+/// 手動遮罩挑圖：畫面上讀到的來源字至少要連著這麼多秒，才拿來找同一個來源的靜圖（閃過一兩格的不算）
+pub const MANUAL_LABEL_MIN_SECS: f64 = 1.0;
+
+/// 手動遮罩沒有夠像的靜圖：畫面上讀得到來源字（不是只有「翻攝 X」那種分不出素材的），
+/// 就用來源字一樣、同版型的靜圖裡最像的那張（小框圖自動拉成的滿版版本也算，來源字看它原本那張）。
+/// 12/02 第 4 段 29:50–29:56 絕世戰神的滿版特寫：給的截圖都是雙框小框，跟每張都不到 0.5，手動指定了還是沒遮
+fn label_still(
+    frames: &[FrameInfo],
+    set: &StillSet,
+    seg: &Segment,
+    start: usize,
+    end: usize,
+    layout: Layout,
+) -> Option<usize> {
+    let own = for_segment(frames, set, seg).map(|(_, s)| s);
+    let set = own.as_ref().unwrap_or(set);
+    let g = &frames[start.min(frames.len())..end.min(frames.len())];
+    let mut votes: BTreeMap<usize, usize> = BTreeMap::new();
+    for f in g {
+        if f.tmpl >= 0 && f.iou >= LABEL_IOU {
+            *votes.entry(f.tmpl as usize).or_default() += 1;
+        }
+    }
+    let (&t, &n) = votes.iter().max_by_key(|(_, n)| **n)?;
+    if (n as f64) < MANUAL_LABEL_MIN_SECS * FPS || set.templates.get(t).is_none_or(|x| x.generic) {
+        return None;
+    }
+    let label_of = |k: usize| {
+        let s = &set.stills[k];
+        s.template.or_else(|| {
+            set.stills
+                .iter()
+                .find(|o| !o.derived() && o.path == s.path)
+                .and_then(|o| o.template)
+        })
+    };
+    let score = |k: usize| {
+        g.iter()
+            .map(|f| f.sims.get(k).copied().unwrap_or(0.0))
+            .sum::<f32>()
+    };
+    (0..set.stills.len())
+        .filter(|&k| !set.is_off(k) && set.stills[k].layout == layout)
+        .filter(|&k| label_of(k).is_some_and(|l| set.same_label(l, t)))
+        .max_by(|x, y| score(*x).total_cmp(&score(*y)))
 }
 
 /// 手動遮罩「跳過棚內」：把時段切成一個一個鏡頭（換鏡頭、換版型就切），每個鏡頭再交給 AI 判斷是不是本節目的棚內／圖卡。
@@ -2820,43 +2929,166 @@ mod tests {
             end_ok: true,
         };
         let got: Vec<(usize, usize, Option<usize>)> =
-            manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0, 1])
+            manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0, 1], &[])
                 .iter()
-                .map(|&(s, e, k)| (s / fps, e / fps, k))
+                .map(|&(s, e, k, _)| (s / fps, e / fps, k))
                 .collect();
         assert_eq!(
             got,
             vec![(5, 10, Some(0)), (10, 20, Some(1)), (20, 25, Some(0))]
         );
         // 只選了滿版圖：雙框那截的雙框靜圖畫面不像（0.1）→ 不自動挑，改用選的滿版圖
-        let got: Vec<Option<usize>> = manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0])
-            .iter()
-            .map(|p| p.2)
-            .collect();
+        let got: Vec<Option<usize>> =
+            manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0], &[])
+                .iter()
+                .map(|p| p.2)
+                .collect();
         assert_eq!(got, vec![Some(0)]);
         // 雙框靜圖夠像（0.7）→ 雙框那截自動挑它
         for f in &mut frames[10 * fps..20 * fps] {
             f.sims = vec![0.1, 0.7];
         }
-        let got: Vec<Option<usize>> = manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0])
-            .iter()
-            .map(|p| p.2)
-            .collect();
+        let got: Vec<Option<usize>> =
+            manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0], &[])
+                .iter()
+                .map(|p| p.2)
+                .collect();
         assert_eq!(got, vec![Some(0), Some(1), Some(0)]);
-        // 都沒選、畫面也不像：不遮（不要亂挑一張蓋上去）
-        let got: Vec<Option<usize>> = manual_plan(&frames, &set, &seg, 0, 5 * fps, &[])
-            .iter()
-            .map(|p| p.2)
-            .collect();
-        assert_eq!(got, vec![None]);
+        // 都沒選、畫面也不像、附近沒有遮罩：手動指定的一定遮，用同版型最像的，標成「不太像」提醒確認
+        let got: Vec<(Option<usize>, bool)> =
+            manual_plan(&frames, &set, &seg, 0, 5 * fps, &[], &[])
+                .iter()
+                .map(|p| (p.2, p.3))
+                .collect();
+        assert_eq!(got, vec![(Some(0), true)]);
+        // 12/02 第 4 段 29:50：前面 3 秒有自動遮罩（用滿版圖 0）→ 用它，不算「不太像」
+        let near = [MaskSeg {
+            start: 0,
+            end: 2 * fps,
+            layout: Layout::Full,
+            still: 0,
+            by_label: false,
+            iou: 0.0,
+            ai: false,
+            note: None,
+        }];
+        let got: Vec<(Option<usize>, bool)> =
+            manual_plan(&frames, &set, &seg, 5 * fps, 8 * fps, &[], &near)
+                .iter()
+                .map(|p| (p.2, p.3))
+                .collect();
+        assert_eq!(got, vec![(Some(0), false)]);
         // 都沒有雙框靜圖：雙框那截也用選的滿版圖（手動指定的時段一定遮）
         set.stills.truncate(1);
         let got: Vec<(usize, usize, Option<usize>)> =
-            manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0])
+            manual_plan(&frames, &set, &seg, 5 * fps, 25 * fps, &[0], &[])
                 .iter()
-                .map(|&(s, e, k)| (s / fps, e / fps, k))
+                .map(|&(s, e, k, _)| (s / fps, e / fps, k))
                 .collect();
         assert_eq!(got, vec![(5, 25, Some(0))]);
+    }
+
+    /// 12/02 第 6 段 0:26–0:40：Still024 只在其中 2 秒像到 1.00（平均不到 0.5），另一張平均比較高但哪裡都不像 → 用 024
+    #[test]
+    fn manual_mask_prefers_still_that_matches_somewhere() {
+        let fps = FPS as usize;
+        let mut set = one_still_set();
+        let mut other = set.stills[0].clone();
+        other.path = "/other.jpg".into();
+        set.stills.push(other);
+        let mut frames: Vec<FrameInfo> = (0..20 * fps)
+            .map(|_| {
+                let mut f = frame(true);
+                f.sims = vec![0.45, 0.1];
+                f
+            })
+            .collect();
+        for f in &mut frames[8 * fps..10 * fps] {
+            f.sims = vec![0.45, 0.98];
+        }
+        let seg = Segment {
+            n: 1,
+            pieces: vec![(0, frames.len())],
+            start_ok: true,
+            end_ok: true,
+        };
+        let got: Vec<(Option<usize>, bool)> =
+            manual_plan(&frames, &set, &seg, 5 * fps, 15 * fps, &[], &[])
+                .iter()
+                .map(|p| (p.2, p.3))
+                .collect();
+        assert_eq!(got, vec![(Some(1), false)]);
+        // 只像半秒：不算，照舊挑平均最像的（標成不太像）
+        for f in &mut frames[8 * fps..10 * fps - fps / 2] {
+            f.sims = vec![0.45, 0.1];
+        }
+        let got: Vec<(Option<usize>, bool)> =
+            manual_plan(&frames, &set, &seg, 5 * fps, 15 * fps, &[], &[])
+                .iter()
+                .map(|p| (p.2, p.3))
+                .collect();
+        assert_eq!(got, vec![(Some(0), true)]);
+    }
+
+    /// 12/02 第 4 段 29:50–29:56 絕世戰神滿版特寫：截圖只有雙框小框，跟每張都不到 0.5，手動指定了還是沒遮。
+    /// 畫面讀得到同一個來源字 → 用那張小框圖拉成的滿版版本
+    #[test]
+    fn manual_mask_uses_still_with_same_label() {
+        let fps = FPS as usize;
+        let mut set = one_still_set();
+        // 0：雙框小框圖（來源字樣板 0）；1：它自動拉成的滿版版本（自己沒有樣板）；2：別的素材的滿版圖（樣板 1）
+        set.stills[0].layout = Layout::Dual;
+        set.templates[0].layout = Layout::Dual;
+        let mut big = set.stills[0].clone();
+        big.layout = Layout::Full;
+        big.template = None;
+        big.from_box = true;
+        let mut other = set.stills[0].clone();
+        other.path = "/other.jpg".into();
+        other.layout = Layout::Full;
+        other.template = Some(1);
+        set.stills.extend([big, other]);
+        let mut t1 = set.templates[0].clone();
+        t1.layout = Layout::Full;
+        t1.stills = vec![2];
+        set.templates.push(t1);
+        let mut frames: Vec<FrameInfo> = (0..20 * fps)
+            .map(|_| {
+                let mut f = frame(true);
+                f.sims = vec![0.0, 0.2, 0.3];
+                f.tmpl = 0;
+                f.iou = 0.8;
+                f
+            })
+            .collect();
+        let seg = Segment {
+            n: 1,
+            pieces: vec![(0, frames.len())],
+            start_ok: true,
+            end_ok: true,
+        };
+        let plan = |frames: &[FrameInfo],
+                    set: &StillSet,
+                    chosen: &[usize]|
+         -> Vec<(Option<usize>, bool)> {
+            manual_plan(frames, set, &seg, 5 * fps, 15 * fps, chosen, &[])
+                .iter()
+                .map(|p| (p.2, p.3))
+                .collect()
+        };
+        // 沒選圖：別的素材比較像（0.3），但來源字一樣的是小框圖 → 用它拉大的版本
+        assert_eq!(plan(&frames, &set, &[]), vec![(Some(1), false)]);
+        // 選了小框圖（程式會連它拉大的版本一起選）：滿版這截用拉大的版本
+        assert_eq!(plan(&frames, &set, &[0, 1]), vec![(Some(1), false)]);
+        // 只有「翻攝 X」一行、分不出素材：來源字不算數，只好用最像的（標成不太像）
+        set.templates[0].generic = true;
+        assert_eq!(plan(&frames, &set, &[]), vec![(Some(2), true)]);
+        set.templates[0].generic = false;
+        // 讀不到來源字：同上
+        for f in &mut frames {
+            f.tmpl = -1;
+        }
+        assert_eq!(plan(&frames, &set, &[]), vec![(Some(2), true)]);
     }
 
     /// 11/06 第 1 段 12:47：AI 接上後面一個鏡頭後，再後面那個鏡頭要變成新的題目（呼叫端一輪一輪問到不再變）

@@ -28,7 +28,8 @@ function acParseTime(s) {
 }
 
 function acFmtTime(t) {
-  const s = Math.max(0, t);
+  // 先四捨五入到 0.1 秒再拆分：1799.98 秒要顯示 30:00.0，不是 29:60.0
+  const s = Math.round(Math.max(0, t) * 10) / 10;
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = (s % 60).toFixed(1).padStart(4, "0");

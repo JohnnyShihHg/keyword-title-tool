@@ -211,7 +211,17 @@ function acUpdateMaskChips() {
         if (!acStatus?.running) text = `會遮 ${want}（開始監看後套用）`;
         else if (!got) text = `會遮 ${want}（這段還沒錄完，完整後套用）`;
         else if (!got.length) text = "時段不在這段裡（超過這段長度？）";
-        else text = `遮 ${got.map(([a, z, name]) => `${acFmtTime(a)}–${acFmtTime(z)}（${name.split(/[\\/]/).pop()}）`).join("、")}`;
+        else {
+          const span = ([a, z]) => `${acFmtTime(a)}–${acFmtTime(z)}`;
+          const done = got.filter(([, , name]) => name);
+          const miss = got.filter(([, , name]) => !name);
+          text = [
+            done.length ? `遮 ${done.map((g) => `${span(g)}（${g[2].split(/[\\/]/).pop()}）`).join("、")}` : "",
+            miss.length ? `⚠ ${miss.map(span).join("、")} 沒遮：找不到合適的圖，請選圖` : "",
+          ]
+            .filter(Boolean)
+            .join("；");
+        }
       }
       it.chips.textContent = text;
     }
