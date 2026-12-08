@@ -189,6 +189,13 @@ $("acAutoRender").addEventListener("change", () => {
   persistSettings();
   invoke("autocut_set_options", { autoRender: $("acAutoRender").checked }).catch((e) => acMessage(`⚠ 監看中的設定沒改到：${e}`));
 });
+$("acAllStop").addEventListener("click", () => {
+  invoke("autocut_stop_all").catch((e) => acMessage(`⚠ 停不下來：${e}`));
+});
+$("acAllResume").addEventListener("click", () => {
+  invoke("autocut_resume_all").catch((e) => acMessage(`⚠ 沒辦法開始合成全集：${e}`));
+});
+
 // 監看中取消勾選也要馬上生效（以前只在開始監看時讀一次，取消了照樣合成全集）
 $("acMakeAll").addEventListener("change", () => {
   settings.autocut_make_all = $("acMakeAll").checked;
@@ -421,7 +428,16 @@ function acShow(st) {
   acLabelCells($("acSegments"));
   acCopyToShare(st);
   $("acAll").textContent =
-    st.all_progress != null ? `全集合成中 ${Math.round(st.all_progress * 100)}%` : st.all ? `全集：${st.all}` : "";
+    st.all_progress != null
+      ? `全集合成中 ${Math.round(st.all_progress * 100)}%`
+      : st.all_held && st.running
+        ? "全集：已停止（監看照常）"
+        : st.all
+          ? `全集：${st.all}`
+          : "";
+  // 只停全集，不用停掉整個監看
+  $("acAllStop").hidden = !(st.running && st.all_progress != null);
+  $("acAllResume").hidden = !(st.running && st.all_held && st.all_progress == null);
 
   $("acFiles").replaceChildren(
     ...st.files.map((f) => {

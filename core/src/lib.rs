@@ -10,6 +10,7 @@ pub mod import;
 pub mod parse;
 pub mod render;
 pub mod settings;
+pub mod smart_render;
 pub mod sync;
 pub mod timecode;
 pub mod video;

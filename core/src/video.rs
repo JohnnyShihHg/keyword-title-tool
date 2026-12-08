@@ -34,7 +34,12 @@ pub struct Clip {
 /// level=false 關掉 alimiter 的自動音量，不然它會再把整體推到上限；
 /// latency=1 補償限幅器預看造成的延遲，不然每段聲音會晚幾毫秒、尾巴被吃掉一點。
 fn gain_filter(gain_db: f64) -> Option<String> {
-    (gain_db != 0.0).then(|| format!("volume={}dB,alimiter=limit=0.95:level=false:latency=1", secs(gain_db)))
+    (gain_db != 0.0).then(|| {
+        format!(
+            "volume={}dB,alimiter=limit=0.95:level=false:latency=1",
+            secs(gain_db)
+        )
+    })
 }
 
 /// 兩段之間的接法。
@@ -62,7 +67,7 @@ impl Clip {
         (self.trim_end() - self.trim_start()).max(0.0)
     }
 
-    fn is_trimmed(&self) -> bool {
+    pub(crate) fn is_trimmed(&self) -> bool {
         self.trim_start() > 0.0 || self.trim_end() < self.duration
     }
 }
@@ -122,7 +127,9 @@ impl Encoder {
             Encoder::X264 => &["-preset", "veryfast", "-crf", "20"],
             Encoder::Nvenc => &["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
             Encoder::Qsv => &["-preset", "medium", "-global_quality", "21"],
-            Encoder::Amf => &["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22"],
+            Encoder::Amf => &[
+                "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22",
+            ],
             // hw_encoding=1：只接受硬體編碼，沒有就失敗（不要默默退回 Windows 的軟體編碼）
             Encoder::Mf => &["-hw_encoding", "1", "-b:v", "12M"],
         }
@@ -132,8 +139,16 @@ impl Encoder {
     /// ffmpeg 結束碼為 0 就是可以。失敗原因在 stderr（`-v error` 只留錯誤）。
     pub fn probe_args(self) -> Vec<String> {
         let mut args = strings(&[
-            "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=30000/1001:d=0.5",
-            "-frames:v", "10", "-pix_fmt",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1920x1080:r=30000/1001:d=0.5",
+            "-frames:v",
+            "10",
+            "-pix_fmt",
         ]);
         args.push(self.pix_fmt().to_string());
         args.extend(["-c:v".into(), self.codec().to_string()]);
@@ -181,11 +196,20 @@ pub fn plan(spec: &RenderSpec) -> (Vec<Placement>, f64) {
     for (i, clip) in spec.clips.iter().enumerate() {
         let d = clip.used_duration();
         if i == 0 {
-            placements.push(Placement { transition_at: None, visible_at: 0.0 });
+            placements.push(Placement {
+                transition_at: None,
+                visible_at: 0.0,
+            });
         } else if clip.join == Join::Flash {
-            placements.push(Placement { transition_at: Some(length - half), visible_at: length + half });
+            placements.push(Placement {
+                transition_at: Some(length - half),
+                visible_at: length + half,
+            });
         } else {
-            placements.push(Placement { transition_at: None, visible_at: length });
+            placements.push(Placement {
+                transition_at: None,
+                visible_at: length,
+            });
         }
         length += d;
     }
@@ -202,6 +226,58 @@ pub fn output_duration(spec: &RenderSpec) -> f64 {
 /// 每段先統一成相同解析度、幀率、像素格式、聲音格式，再用 `xfade=fadewhite`
 /// 和 `acrossfade` 串起來。沒有聲音的素材補一段等長靜音，避免 acrossfade 斷掉。
 pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
+    let ats: Vec<Option<String>> = plan(spec)
+        .0
+        .iter()
+        .map(|p| p.transition_at.map(secs))
+        .collect();
+    let mut enc = vec!["-c:v".to_string(), spec.encoder.codec().to_string()];
+    enc.extend(strings(spec.encoder.quality_args()));
+    enc.extend(["-pix_fmt".to_string(), spec.encoder.pix_fmt().to_string()]);
+    render_args(spec, &ats, true, &enc)
+}
+
+/// 每段聲音統一成 48k 立體聲（有增益就加上）；沒聲音的補等長靜音。`input` 是第幾個 `-i`
+pub(crate) fn audio_chain(clip: &Clip, input: usize, label: &str) -> String {
+    if clip.has_audio {
+        let gain = gain_filter(clip.gain_db)
+            .map(|g| format!(",{g}"))
+            .unwrap_or_default();
+        format!(
+            "[{input}:a]asetpts=PTS-STARTPTS,aresample=48000,\
+             aformat=sample_fmts=fltp:channel_layouts=stereo{gain}[{label}]"
+        )
+    } else {
+        format!(
+            "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{},aformat=sample_fmts=fltp[{label}]",
+            secs(clip.used_duration())
+        )
+    }
+}
+
+/// 裁切過的素材在 `-i` 前面加 `-ss`／`-t`
+pub(crate) fn input_args(clip: &Clip) -> Vec<String> {
+    let mut args = Vec::new();
+    if clip.is_trimmed() {
+        args.extend([
+            "-ss".into(),
+            secs(clip.trim_start()),
+            "-t".into(),
+            secs(clip.used_duration()),
+        ]);
+    }
+    args.extend(["-i".into(), clip.path.clone()]);
+    args
+}
+
+/// [`build_render_args`] 的本體。`ats`：每段的閃白從成品第幾秒開始（寫好的字串，第一段不看）；
+/// `with_audio` 關掉時只出畫面（聰明輸出的閃白小段，聲音最後整條另外做）；`enc` 是畫面編碼參數
+pub(crate) fn render_args(
+    spec: &RenderSpec,
+    ats: &[Option<String>],
+    with_audio: bool,
+    enc: &[String],
+) -> Result<Vec<String>, String> {
     if spec.clips.is_empty() {
         return Err("沒有任何影片".to_string());
     }
@@ -222,10 +298,7 @@ pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
 
     let mut args = strings(&["-hide_banner", "-y"]);
     for clip in &spec.clips {
-        if clip.is_trimmed() {
-            args.extend(["-ss".into(), secs(clip.trim_start()), "-t".into(), secs(clip.used_duration())]);
-        }
-        args.extend(["-i".into(), clip.path.clone()]);
+        args.extend(input_args(clip));
     }
 
     let (w, h, fps) = (spec.width, spec.height, &spec.fps);
@@ -237,17 +310,8 @@ pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
             "[{i}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,\
              pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,settb=AVTB[v{i}]"
         ));
-        if clip.has_audio {
-            let gain = gain_filter(clip.gain_db).map(|g| format!(",{g}")).unwrap_or_default();
-            graph.push(format!(
-                "[{i}:a]asetpts=PTS-STARTPTS,aresample=48000,\
-                 aformat=sample_fmts=fltp:channel_layouts=stereo{gain}[a{i}]"
-            ));
-        } else {
-            graph.push(format!(
-                "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{},aformat=sample_fmts=fltp[a{i}]",
-                secs(clip.used_duration())
-            ));
+        if with_audio {
+            graph.push(audio_chain(clip, i, &format!("a{i}")));
         }
     }
 
@@ -257,26 +321,28 @@ pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
     // xfade 的 offset 是相對於「目前已接好的那條」的長度，所以邊接邊累計。
     // xfade 輸出後要再過 fps＋settb 把時間戳整理回固定幀率：不然下一個閃白的 tpad 接在
     // xfade 後面時，補出來的定格時間戳會往回跳而被丟掉，連續閃白從第二個起每個都斷 7 格。
-    let (placements, _) = plan(spec);
     let (mut v_last, mut a_last) = ("v0".to_string(), "a0".to_string());
-    for (k, (clip, place)) in spec.clips.iter().zip(&placements).enumerate().skip(1) {
+    for (k, clip) in spec.clips.iter().enumerate().skip(1) {
         let (v_out, a_out) = (format!("vx{k}"), format!("ax{k}"));
-        match (clip.join, place.transition_at) {
+        match (clip.join, ats.get(k).cloned().flatten()) {
             (Join::Flash, Some(at)) => {
                 let hs = secs(t / 2.0);
-                graph.push(format!("[{v_last}]tpad=stop_mode=clone:stop_duration={hs}[vt{k}]"));
-                graph.push(format!("[v{k}]tpad=start_mode=clone:start_duration={hs}[vh{k}]"));
+                graph.push(format!(
+                    "[{v_last}]tpad=stop_mode=clone:stop_duration={hs}[vt{k}]"
+                ));
+                graph.push(format!(
+                    "[v{k}]tpad=start_mode=clone:start_duration={hs}[vh{k}]"
+                ));
                 graph.push(format!(
                     "[vt{k}][vh{k}]xfade=transition=fadewhite:duration={}:offset={},fps={fps},settb=AVTB[{v_out}]",
                     secs(t),
-                    secs(at)
+                    at
                 ));
-                graph.push(format!("[{a_last}][a{k}]concat=n=2:v=0:a=1[{a_out}]"));
             }
-            _ => {
-                graph.push(format!("[{v_last}][v{k}]concat=n=2:v=1:a=0[{v_out}]"));
-                graph.push(format!("[{a_last}][a{k}]concat=n=2:v=0:a=1[{a_out}]"));
-            }
+            _ => graph.push(format!("[{v_last}][v{k}]concat=n=2:v=1:a=0[{v_out}]")),
+        }
+        if with_audio {
+            graph.push(format!("[{a_last}][a{k}]concat=n=2:v=0:a=1[{a_out}]"));
         }
         v_last = v_out;
         a_last = a_out;
@@ -284,13 +350,22 @@ pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
 
     args.push("-filter_complex".into());
     args.push(graph.join(";"));
-    args.extend(["-map".into(), format!("[{v_last}]"), "-map".into(), format!("[{a_last}]")]);
-    args.extend(["-c:v".into(), spec.encoder.codec().into()]);
-    args.extend(strings(spec.encoder.quality_args()));
-    args.extend(["-pix_fmt".into(), spec.encoder.pix_fmt().into()]);
+    args.extend(["-map".into(), format!("[{v_last}]")]);
+    if with_audio {
+        args.extend(["-map".into(), format!("[{a_last}]")]);
+    }
+    args.extend(enc.iter().cloned());
+    if with_audio {
+        args.extend(strings(&["-c:a", "aac", "-b:a", "192k"]));
+    } else {
+        args.push("-an".into());
+    }
     args.extend(strings(&[
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-        "-progress", "pipe:1", "-nostats",
+        "-movflags",
+        "+faststart",
+        "-progress",
+        "pipe:1",
+        "-nostats",
     ]));
     args.push(spec.output.clone());
     Ok(args)
@@ -305,7 +380,11 @@ pub fn can_copy_video(spec: &RenderSpec) -> bool {
 
 /// 不能走快速模式的原因（白話），空的就是可以。
 pub fn copy_blockers(spec: &RenderSpec) -> Vec<String> {
-    let name = |i: usize, c: &Clip| c.label.clone().unwrap_or_else(|| format!("第 {} 段", i + 1));
+    let name = |i: usize, c: &Clip| {
+        c.label
+            .clone()
+            .unwrap_or_else(|| format!("第 {} 段", i + 1))
+    };
     let mut reasons = Vec::new();
     if spec.clips.iter().skip(1).any(|c| c.join == Join::Flash) {
         reasons.push("有閃白過場（閃白一定要重新編碼畫面）".to_string());
@@ -351,17 +430,41 @@ pub fn copy_blockers(spec: &RenderSpec) -> Vec<String> {
             .map(|(k, field)| {
                 let show = |v: Option<&String>| {
                     let v = v.cloned().unwrap_or_default();
-                    if k == 4 { pretty_fps(&v) } else if v.is_empty() { "無".to_string() } else { v }
+                    if k == 4 {
+                        pretty_fps(&v)
+                    } else if v.is_empty() {
+                        "無".to_string()
+                    } else {
+                        v
+                    }
                 };
-                format!("{field} {} ≠ {}", show(fields.get(k)), show(first_fields.get(k)))
+                format!(
+                    "{field} {} ≠ {}",
+                    show(fields.get(k)),
+                    show(first_fields.get(k))
+                )
             })
             .collect();
-        reasons.push(format!("「{}」和「{}」規格不同：{}", name(i, c), name(0, first), diffs.join("、")));
+        reasons.push(format!(
+            "「{}」和「{}」規格不同：{}",
+            name(i, c),
+            name(0, first),
+            diffs.join("、")
+        ));
     }
     reasons
 }
 
-const SIGNATURE_NAMES: [&str; 8] = ["編碼", "profile", "解析度", "像素格式", "幀率", "聲音編碼", "聲音取樣率", "聲道數"];
+const SIGNATURE_NAMES: [&str; 8] = [
+    "編碼",
+    "profile",
+    "解析度",
+    "像素格式",
+    "幀率",
+    "聲音編碼",
+    "聲音取樣率",
+    "聲道數",
+];
 
 fn signature_fields(sig: &str) -> Vec<String> {
     let mut f: Vec<String> = sig.split('|').map(str::to_string).collect();
@@ -400,22 +503,40 @@ pub fn build_copy_args(spec: &RenderSpec, list_path: &str) -> Vec<String> {
     let mut args = strings(&["-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i"]);
     args.push(list_path.to_string());
     if spec.clips.iter().all(|c| c.gain_db == 0.0) {
-        args.extend(strings(&["-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "copy"]));
+        args.extend(strings(&[
+            "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "copy",
+        ]));
     } else {
         let mut graph = Vec::new();
         for (i, clip) in spec.clips.iter().enumerate() {
             args.extend(["-i".into(), clip.path.clone()]);
-            let gain = gain_filter(clip.gain_db).map(|g| format!("{g},")).unwrap_or_default();
+            let gain = gain_filter(clip.gain_db)
+                .map(|g| format!("{g},"))
+                .unwrap_or_default();
             let d = secs(clip.duration);
-            graph.push(format!("[{}:a:0]{gain}apad=whole_dur={d},atrim=end={d}[a{i}]", i + 1));
+            graph.push(format!(
+                "[{}:a:0]{gain}apad=whole_dur={d},atrim=end={d}[a{i}]",
+                i + 1
+            ));
         }
         let inputs: String = (0..spec.clips.len()).map(|i| format!("[a{i}]")).collect();
-        graph.push(format!("{inputs}concat=n={}:v=0:a=1[aout]", spec.clips.len()));
+        graph.push(format!(
+            "{inputs}concat=n={}:v=0:a=1[aout]",
+            spec.clips.len()
+        ));
         args.push("-filter_complex".into());
         args.push(graph.join(";"));
-        args.extend(strings(&["-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]));
+        args.extend(strings(&[
+            "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        ]));
     }
-    args.extend(strings(&["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]));
+    args.extend(strings(&[
+        "-movflags",
+        "+faststart",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+    ]));
     args.push(spec.output.clone());
     args
 }
@@ -445,7 +566,14 @@ pub struct ProbeInfo {
 }
 
 pub fn probe_args(path: &str) -> Vec<String> {
-    let mut args = strings(&["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]);
+    let mut args = strings(&[
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ]);
     args.push(path.to_string());
     args
 }
@@ -483,7 +611,8 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
         duration: Option<String>,
     }
 
-    let root: Root = serde_json::from_str(json).map_err(|e| format!("讀不懂 ffprobe 的輸出：{e}"))?;
+    let root: Root =
+        serde_json::from_str(json).map_err(|e| format!("讀不懂 ffprobe 的輸出：{e}"))?;
     // 封面圖（attached_pic）也被當成 video stream，要跳過
     let video = root
         .streams
@@ -493,7 +622,10 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
                 && s.disposition.as_ref().map_or(0, |d| d.attached_pic) == 0
         })
         .ok_or("這個檔案裡沒有影像")?;
-    let has_audio = root.streams.iter().any(|s| s.codec_type.as_deref() == Some("audio"));
+    let has_audio = root
+        .streams
+        .iter()
+        .any(|s| s.codec_type.as_deref() == Some("audio"));
 
     let duration = root
         .format
@@ -509,7 +641,10 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
         .find_map(|r| parse_rational(r))
         .unwrap_or(0.0);
 
-    let audio = root.streams.iter().find(|s| s.codec_type.as_deref() == Some("audio"));
+    let audio = root
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("audio"));
     let opt = |v: &Option<String>| v.clone().unwrap_or_default();
     let copy_signature = format!(
         "{}|{}|{}x{}|{}|{}|{}",
@@ -537,7 +672,7 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
     })
 }
 
-fn parse_rational(s: &str) -> Option<f64> {
+pub(crate) fn parse_rational(s: &str) -> Option<f64> {
     let (n, d) = s.split_once('/').unwrap_or((s, "1"));
     let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
     (d > 0.0 && n > 0.0).then(|| n / d)
@@ -559,7 +694,9 @@ pub fn thumbnail_args(path: &str, at: f64, height: u32) -> Vec<String> {
     args.extend(["-i".into(), path.to_string()]);
     args.extend(strings(&["-frames:v", "1", "-vf"]));
     args.push(format!("scale=-2:{height}"));
-    args.extend(strings(&["-q:v", "6", "-f", "image2", "-c:v", "mjpeg", "pipe:1"]));
+    args.extend(strings(&[
+        "-q:v", "6", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
+    ]));
     args
 }
 
@@ -607,7 +744,8 @@ pub fn parse_ytdlp_line(line: &str) -> Option<YtdlpLine> {
     if let Some(id) = line.strip_prefix("ID ") {
         return Some(YtdlpLine::Id(id.trim().to_string()));
     }
-    line.strip_prefix("FILEPATH ").map(|p| YtdlpLine::FilePath(p.trim().to_string()))
+    line.strip_prefix("FILEPATH ")
+        .map(|p| YtdlpLine::FilePath(p.trim().to_string()))
 }
 
 /// 拿掉 Windows 檔名不允許的字元（全形標點可以用，不用換）。
@@ -624,13 +762,17 @@ pub fn sanitize_file_name(name: &str) -> String {
     cleaned.trim().trim_end_matches(['.', ' ']).to_string()
 }
 
-fn secs(v: f64) -> String {
+pub(crate) fn secs(v: f64) -> String {
     let s = format!("{v:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() { "0".to_string() } else { s.to_string() }
+    if s.is_empty() {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
 }
 
-fn strings(items: &[&str]) -> Vec<String> {
+pub(crate) fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
@@ -667,7 +809,13 @@ mod tests {
     #[test]
     fn plan_places_flash_and_cut_joins() {
         // 全集：第一段 ｜ promo20 ⚡ 第二段 ⚡ 第三段 ｜ promo45
-        let mut clips = vec![clip("s1", 600.0), clip("p20", 20.0), clip("s2", 300.0), clip("s3", 400.0), clip("p45", 45.0)];
+        let mut clips = vec![
+            clip("s1", 600.0),
+            clip("p20", 20.0),
+            clip("s2", 300.0),
+            clip("s3", 400.0),
+            clip("p45", 45.0),
+        ];
         clips[1].join = Join::Cut;
         clips[4].join = Join::Cut;
         let (places, total) = plan(&spec(clips));
@@ -687,7 +835,11 @@ mod tests {
 
     #[test]
     fn three_clip_graph_chains_xfade_and_acrossfade() {
-        let s = spec(vec![clip("main.mp4", 60.0), clip("yt.mp4", 20.0), clip("promo.mp4", 45.0)]);
+        let s = spec(vec![
+            clip("main.mp4", 60.0),
+            clip("yt.mp4", 20.0),
+            clip("promo.mp4", 45.0),
+        ]);
         let args = build_render_args(&s).unwrap();
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(graph.contains("[v0]tpad=stop_mode=clone:stop_duration=0.25[vt1]"));
@@ -698,7 +850,10 @@ mod tests {
         assert!(graph.contains("[vt2][vh2]xfade=transition=fadewhite:duration=0.5:offset=79.75,fps=30000/1001,settb=AVTB[vx2]"));
         assert!(graph.contains("[a0][a1]concat=n=2:v=0:a=1[ax1]"));
         assert!(graph.contains("[ax1][a2]concat=n=2:v=0:a=1[ax2]"));
-        assert!(!graph.contains("acrossfade"), "audio is not faded at a flash");
+        assert!(
+            !graph.contains("acrossfade"),
+            "audio is not faded at a flash"
+        );
         assert!(graph.contains("fps=30000/1001"));
         assert!(args.windows(2).any(|w| w == ["-map", "[vx2]"]));
         assert!(args.windows(2).any(|w| w == ["-map", "[ax2]"]));
@@ -739,7 +894,10 @@ mod tests {
         let s = spec(vec![main, clip("yt.mp4", 20.0), promo]);
         let args = build_render_args(&s).unwrap();
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
-        assert!(graph.contains("stereo,volume=6dB,alimiter=limit=0.95:level=false:latency=1[a0]"), "{graph}");
+        assert!(
+            graph.contains("stereo,volume=6dB,alimiter=limit=0.95:level=false:latency=1[a0]"),
+            "{graph}"
+        );
         assert!(graph.contains("channel_layouts=stereo[a1]"));
         assert!(graph.contains("channel_layouts=stereo[a2]"));
         assert_eq!(graph.matches("volume=").count(), 1);
@@ -747,7 +905,10 @@ mod tests {
 
         // 全集：都不加就完全沒有音量濾鏡
         let s = spec(vec![clip("a", 60.0), clip("b", 20.0)]);
-        assert!(!build_render_args(&s).unwrap().iter().any(|a| a.contains("volume=")));
+        assert!(!build_render_args(&s)
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("volume=")));
     }
 
     #[test]
@@ -760,7 +921,10 @@ mod tests {
         let i = args.iter().position(|a| a == "yt.mp4").unwrap();
         assert_eq!(&args[i - 5..i], ["-ss", "30", "-t", "60", "-i"]);
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
-        assert!(graph.contains("offset=119.75,fps=30000/1001,settb=AVTB[vx2]"), "{graph}"); // 切點在 60 + 60，過場置中
+        assert!(
+            graph.contains("offset=119.75,fps=30000/1001,settb=AVTB[vx2]"),
+            "{graph}"
+        ); // 切點在 60 + 60，過場置中
     }
 
     #[test]
@@ -815,13 +979,20 @@ mod tests {
         assert!(can_copy_video(&s));
 
         // 有閃白（接 YT）就不行
-        let s2 = spec(vec![clip("main.mp4", 1800.0), clip("yt.mp4", 60.0), promo.clone()]);
+        let s2 = spec(vec![
+            clip("main.mp4", 1800.0),
+            clip("yt.mp4", 60.0),
+            promo.clone(),
+        ]);
         assert!(!can_copy_video(&s2));
 
         // 規格不同就不行
         let mut other = promo.clone();
         other.signature = Some("h264|Main|1920x1080|yuv420p|30/1|aac|44100|2".into());
-        assert!(!can_copy_video(&spec(vec![clip("main.mp4", 1800.0), other])));
+        assert!(!can_copy_video(&spec(vec![
+            clip("main.mp4", 1800.0),
+            other
+        ])));
 
         // 不是 1080p 就不行（輸出規格要 1920×1080）
         let mut small = clip("main.mp4", 1800.0);
@@ -833,10 +1004,16 @@ mod tests {
         // 沒有聲音、或有裁切就不行
         let mut silent = promo.clone();
         silent.has_audio = false;
-        assert!(!can_copy_video(&spec(vec![clip("main.mp4", 1800.0), silent])));
+        assert!(!can_copy_video(&spec(vec![
+            clip("main.mp4", 1800.0),
+            silent
+        ])));
         let mut trimmed = promo;
         trimmed.end = Some(10.0);
-        assert!(!can_copy_video(&spec(vec![clip("main.mp4", 1800.0), trimmed])));
+        assert!(!can_copy_video(&spec(vec![
+            clip("main.mp4", 1800.0),
+            trimmed
+        ])));
     }
 
     #[test]
@@ -848,7 +1025,10 @@ mod tests {
         let mut main = clip("main.mp4", 300.0);
         main.label = Some("測試3".into());
         let r = copy_blockers(&spec(vec![main.clone(), promo.clone()]));
-        assert_eq!(r, vec!["「Promo 45 秒」和「測試3」規格不同：幀率 30 ≠ 29.97"]);
+        assert_eq!(
+            r,
+            vec!["「Promo 45 秒」和「測試3」規格不同：幀率 30 ≠ 29.97"]
+        );
 
         let r = copy_blockers(&spec(vec![main.clone(), clip("yt.mp4", 60.0)]));
         assert_eq!(r, vec!["有閃白過場（閃白一定要重新編碼畫面）"]);
@@ -915,12 +1095,18 @@ mod tests {
         assert!((p.fps - 29.97).abs() < 0.01);
         assert!(p.has_audio);
         assert!((p.duration - 1935.402).abs() < 1e-6);
-        assert_eq!(p.copy_signature, "h264|High|1920x1080|yuv420p|30000/1001|aac|48000|2");
+        assert_eq!(
+            p.copy_signature,
+            "h264|High|1920x1080|yuv420p|30000/1001|aac|48000|2"
+        );
     }
 
     #[test]
     fn probe_json_without_video_fails() {
-        assert!(parse_probe_json(r#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"3"}}"#).is_err());
+        assert!(parse_probe_json(
+            r#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"3"}}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -931,21 +1117,32 @@ mod tests {
 
     #[test]
     fn ytdlp_lines() {
-        assert!(matches!(parse_ytdlp_line("PROGRESS  42.3%"), Some(YtdlpLine::Progress(p)) if (p - 42.3).abs() < 1e-9));
-        assert!(matches!(parse_ytdlp_line("FILEPATH C:\\x\\abc.mp4"), Some(YtdlpLine::FilePath(p)) if p == "C:\\x\\abc.mp4"));
-        assert!(matches!(parse_ytdlp_line("ID dQw4w9WgXcQ"), Some(YtdlpLine::Id(i)) if i == "dQw4w9WgXcQ"));
+        assert!(
+            matches!(parse_ytdlp_line("PROGRESS  42.3%"), Some(YtdlpLine::Progress(p)) if (p - 42.3).abs() < 1e-9)
+        );
+        assert!(
+            matches!(parse_ytdlp_line("FILEPATH C:\\x\\abc.mp4"), Some(YtdlpLine::FilePath(p)) if p == "C:\\x\\abc.mp4")
+        );
+        assert!(
+            matches!(parse_ytdlp_line("ID dQw4w9WgXcQ"), Some(YtdlpLine::Id(i)) if i == "dQw4w9WgXcQ")
+        );
         assert!(parse_ytdlp_line("[youtube] abc: Downloading webpage").is_none());
         let args = ytdlp_args("https://youtu.be/x", "/tmp/%(id)s.%(ext)s", "/tools");
         assert!(args.contains(&"--no-simulate".to_string()));
         let format = &args[args.iter().position(|a| a == "-f").unwrap() + 1];
-        assert!(format.starts_with("bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]"), "{format}");
+        assert!(
+            format.starts_with("bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]"),
+            "{format}"
+        );
         assert_eq!(args.last().unwrap(), "https://youtu.be/x");
     }
 
     #[test]
     fn file_names() {
         assert_eq!(
-            sanitize_file_name("Intel「逆轉王牌」爆炸！？ 魏哲家嗆：食物【關鍵時刻】20261016-1張炤和"),
+            sanitize_file_name(
+                "Intel「逆轉王牌」爆炸！？ 魏哲家嗆：食物【關鍵時刻】20261016-1張炤和"
+            ),
             "Intel「逆轉王牌」爆炸！？ 魏哲家嗆：食物【關鍵時刻】20261016-1張炤和"
         );
         assert_eq!(sanitize_file_name("a/b:c?. "), "a_b_c_");

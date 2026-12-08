@@ -15,6 +15,7 @@ use keyword_title_core::autocut::{
     cache, frame, secs, tc, FrameInfo, Layout, BAND, BOX, CANVAS_BYTES, FPS, FULL_IN_BOX, H,
     LOGO_H, LOGO_W, START_DELAY, W,
 };
+use keyword_title_core::smart_render;
 use keyword_title_core::video::{self, Clip, Encoder, Join, RenderSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -317,6 +318,8 @@ pub struct AutocutStatus {
     all: Option<String>,
     /// 全集合成進度 0–1（合成中才有）
     all_progress: Option<f64>,
+    /// 使用者按了「停止合成全集」：監看照常，全集先不自動合成（按「合成全集」再開始）
+    all_held: bool,
     message: String,
 }
 
@@ -401,6 +404,10 @@ struct Shared {
     /// 監看中可以改的開關（畫面勾選馬上生效，不用重開監看）：完整一段就自動出片、六段都好了自動合成全集
     auto_render: AtomicBool,
     make_all: AtomicBool,
+    /// 使用者停掉全集：不自動合成，直到按「合成全集」或重新勾選（只影響這次監看）
+    all_held: AtomicBool,
+    /// 正在合成的全集是使用者按停止砍掉的（不是失敗）
+    all_cancel: AtomicBool,
     /// 畫面送來、Watcher 還沒套用的設定（下一輪輪詢套用、重新規劃）
     live: Mutex<Option<LiveOptions>>,
     running: AtomicBool,
@@ -497,6 +504,7 @@ impl Shared {
             stages: self.stages.lock().unwrap().clone(),
             all: self.all.lock().unwrap().clone(),
             all_progress: *self.all_progress.lock().unwrap(),
+            all_held: self.all_held.load(Ordering::SeqCst),
             message: self.message.lock().unwrap().clone(),
         }
     }
@@ -989,10 +997,50 @@ pub fn autocut_set_options(
     if let Some(v) = make_all {
         shared.make_all.store(v, Ordering::SeqCst);
         if v {
+            // 重新勾選＝要合成：解除「停止合成全集」
+            shared.all_held.store(false, Ordering::SeqCst);
+        } else if shared.all_progress.lock().unwrap().is_some() {
+            // 合成中取消勾選＝不要了：跟「停止合成全集」一樣砍掉
+            shared.all_cancel.store(true, Ordering::SeqCst);
+            if let Some(c) = shared.render_child.lock().unwrap().as_mut() {
+                let _ = c.kill();
+            }
+        }
+        if v {
             if let Some(tx) = shared.jobs.lock().unwrap().as_ref() {
                 let _ = tx.send(Job::CheckAll);
             }
         }
+    }
+    shared.publish(&app);
+}
+
+/// 只停全集：砍掉正在合成的全集 ffmpeg，這次監看先不自動合成（監看、各段出片、串接照常，不用整個停掉重來）
+#[tauri::command]
+pub fn autocut_stop_all(app: AppHandle, state: State<'_, AutocutState>) {
+    let Some(shared) = state.shared.lock().unwrap().clone() else {
+        return;
+    };
+    shared.all_held.store(true, Ordering::SeqCst);
+    // 全集合成中（有進度）時，出片的 ffmpeg 就是全集那支（出片佇列一次只跑一個）
+    if shared.all_progress.lock().unwrap().is_some() {
+        shared.all_cancel.store(true, Ordering::SeqCst);
+        if let Some(c) = shared.render_child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+    }
+    shared.publish(&app);
+}
+
+/// 停了全集之後要合成：解除暫停，讓出片佇列再看一次（各段都好了就開始）
+#[tauri::command]
+pub fn autocut_resume_all(app: AppHandle, state: State<'_, AutocutState>) {
+    let Some(shared) = state.shared.lock().unwrap().clone() else {
+        return;
+    };
+    shared.all_held.store(false, Ordering::SeqCst);
+    if let Some(tx) = shared.jobs.lock().unwrap().as_ref() {
+        let _ = tx.send(Job::CheckAll);
     }
     shared.publish(&app);
 }
@@ -4394,6 +4442,7 @@ fn render_loop(
         // 11/07：以前只看開始監看時的設定，監看中取消勾選「合成全集」照樣合成
         if pending.is_empty()
             && shared.make_all.load(Ordering::SeqCst)
+            && !shared.all_held.load(Ordering::SeqCst)
             && cfg.only.is_none()
             && !shared.stopped()
         {
@@ -4824,7 +4873,7 @@ fn render_chain(
     let list = Path::new(&cfg.output_dir)
         .join(".autocut")
         .join(format!("第{n}段.chain.txt"));
-    let r = render_spec(app, shared, ffmpeg, spec, &list, &mut |p| {
+    let r = render_spec(app, shared, ffmpeg, ffprobe, spec, &list, &mut |p| {
         shared
             .chain_renders
             .lock()
@@ -4843,6 +4892,7 @@ fn render_spec(
     app: &AppHandle,
     shared: &Arc<Shared>,
     ffmpeg: &Path,
+    ffprobe: &Path,
     mut spec: RenderSpec,
     list: &Path,
     on_progress: &mut dyn FnMut(f64),
@@ -4864,6 +4914,34 @@ fn render_spec(
         let _ = std::fs::remove_file(list);
         return r;
     }
+    // 有閃白：先試只重編閃白附近、其他直接複製；不適用或失敗就照原本整支重編
+    let work = list.with_extension("smart");
+    let smart = smart_render(
+        &|m| shared.log(app, m),
+        shared,
+        ffmpeg,
+        ffprobe,
+        &spec,
+        &work,
+        &mut progress,
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    match smart {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) if shared.stopped() || shared.all_cancel.load(Ordering::SeqCst) => return Err(e),
+        Err(e) => {
+            let _ = std::fs::remove_file(&spec.output);
+            shared.log(
+                app,
+                format!(
+                    "只重編閃白附近的做法失敗，改成整支重新編碼（比較慢）：{}",
+                    e.lines().last().unwrap_or("")
+                ),
+            );
+            progress(0.0);
+        }
+    }
     match run_ffmpeg(
         shared,
         ffmpeg,
@@ -4871,7 +4949,12 @@ fn render_spec(
         total,
         &mut progress,
     ) {
-        Err(e) if spec.encoder != Encoder::X264 && !shared.stopped() => {
+        // 使用者按停止（整個停、只停全集）砍掉的不是編碼失敗，不要改用 CPU 重跑
+        Err(e)
+            if spec.encoder != Encoder::X264
+                && !shared.stopped()
+                && !shared.all_cancel.load(Ordering::SeqCst) =>
+        {
             shared.log(
                 app,
                 format!(
@@ -4932,6 +5015,342 @@ fn run_ffmpeg(
     }
 }
 
+/// 各段成品的顯示卡編碼參數。聰明輸出重編的小段也用這組，檔頭（SPS／PPS）才會一模一樣、接得起來
+const SEG_NVENC: [&str; 10] = [
+    "-c:v",
+    "h264_nvenc",
+    "-preset",
+    "p5",
+    "-b:v",
+    "12M",
+    "-pix_fmt",
+    "yuv420p",
+    "-r",
+    "30000/1001",
+];
+
+/// 估進度用：最後合成（畫面、聲音都直接複製，一小時多的全集約 20 秒）佔整個的比例；
+/// 前面主要在等聲音編碼（約 5 分鐘）
+const SMART_MUX_SHARE: f64 = 0.1;
+
+fn probe_stream(ffprobe: &Path, path: &str) -> Result<smart_render::StreamInfo, String> {
+    let out = command(ffprobe)
+        .args(smart_render::stream_probe_args(path))
+        .output()
+        .map_err(|e| format!("無法執行 ffprobe：{e}"))?;
+    smart_render::parse_stream_probe(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|e| format!("{path}：{e}"))
+}
+
+/// 只重編閃白附近、其他畫面直接複製（見 core 的 smart_render）。
+/// Ok(false)＝不適用（例如各段不是顯示卡編的），照原本整支重編；Err＝做到一半失敗
+fn smart_render(
+    log: &dyn Fn(String),
+    shared: &Shared,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    spec: &RenderSpec,
+    work: &Path,
+    progress: &mut dyn FnMut(f64),
+) -> Result<bool, String> {
+    let Some(fd) = smart_render::frame_secs(&spec.fps) else {
+        return Ok(false);
+    };
+    let Some(first) = spec.clips.first() else {
+        return Ok(false);
+    };
+    // 重編的小段用 SEG_NVENC：第一支（段落成品）也要是顯示卡編的，檔頭才對得上
+    let reference = probe_stream(ffprobe, &first.path)?;
+    if !reference.encoder.ends_with("h264_nvenc") {
+        return Ok(false);
+    }
+    let mut media = Vec::with_capacity(spec.clips.len());
+    for clip in &spec.clips {
+        let info = probe_stream(ffprobe, &clip.path)?;
+        let mut m = smart_render::Media {
+            frames: info.frames,
+            ..Default::default()
+        };
+        if smart_render::is_copyable(clip, &info, &reference, spec) {
+            let out = command(ffprobe)
+                .args(smart_render::keyframe_probe_args(&clip.path, clip.duration))
+                .output()
+                .map_err(|e| format!("無法執行 ffprobe：{e}"))?;
+            if let Some(k) = smart_render::parse_keyframes(
+                &String::from_utf8_lossy(&out.stdout),
+                &info.time_base,
+                &spec.fps,
+            ) {
+                m.keyframes = k;
+                m.copyable = true;
+            }
+        }
+        media.push(m);
+    }
+    let Some(parts) = smart_render::plan(spec, &media) else {
+        return Ok(false);
+    };
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).map_err(|e| format!("無法建立 {}：{e}", work.display()))?;
+
+    let run_secs = |run: &[smart_render::RunPart]| -> f64 {
+        run.iter()
+            .map(|p| {
+                let c = &spec.clips[p.clip];
+                let a = p.from.map_or(0.0, |f| f as f64 * fd);
+                let b = p.to.map_or(c.used_duration(), |t| t as f64 * fd);
+                (b - a).max(0.0)
+            })
+            .sum()
+    };
+    let total_secs = video::output_duration(spec);
+
+    // 聲音最慢（AAC 只能用一顆 CPU），一開始就另外跑，跟下面切開、重編同時做
+    let t_start = Instant::now();
+    let audio_path = work.join("audio.m4a");
+    let mut audio = KillOnDrop(Some(
+        command(ffmpeg)
+            .args(smart_render::audio_args(
+                spec,
+                &audio_path.display().to_string(),
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("無法執行 ffmpeg：{e}"))?,
+    ));
+    let (audio_err, audio_at) = {
+        let child = audio.0.as_mut().ok_or("聲音沒有開始做")?;
+        let err = collect_stderr(child.stderr.take().ok_or("讀不到 ffmpeg 輸出")?);
+        let out = child.stdout.take().ok_or("讀不到 ffmpeg 輸出")?;
+        let at = Arc::new(Mutex::new(0.0f64));
+        let at2 = at.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(t) = video::parse_progress_line(&line) {
+                    *at2.lock().unwrap() = t;
+                }
+            }
+        });
+        (err, at)
+    };
+    // 進度跟著聲音走（最久的那一步），最後合成佔 SMART_MUX_SHARE
+    let audio_progress = || {
+        (*audio_at.lock().unwrap() / total_secs.max(1.0)).clamp(0.0, 1.0) * (1.0 - SMART_MUX_SHARE)
+    };
+
+    let mut files: Vec<smart_render::ListEntry> = Vec::new();
+    // 各步驟花的時間（切開、重編、等聲音、合成），記在 log 裡
+    let (mut t_split, mut t_enc) = (0.0, 0.0);
+    let mut pos: u64 = 0;
+    let mut copied: u64 = 0;
+    // 閃白接進來的素材，整支重編時最後被吃掉幾格（從開頭的試做量到）：後面再閃白的，
+    // 少那一格閃白會早一格結束；後面直接接的，後面的畫面會早一格
+    let mut drops: HashMap<usize, u64> = HashMap::new();
+    for (k, part) in parts.iter().enumerate() {
+        match part {
+            smart_render::Part::Copy { clip, from, to } => {
+                let m = &media[*clip];
+                let path = &spec.clips[*clip].path;
+                let piece = if *from == 0 && *to == m.frames {
+                    (path.clone(), probe_stream(ffprobe, path)?.start)
+                } else {
+                    let cuts: Vec<u64> = [*from, *to]
+                        .into_iter()
+                        .filter(|&f| f > 0 && f < m.frames)
+                        .collect();
+                    let pattern = work.join(format!("c{clip}_%d.mp4"));
+                    let t = Instant::now();
+                    run_ffmpeg(
+                        shared,
+                        ffmpeg,
+                        &smart_render::split_args(path, &cuts, &pattern.display().to_string()),
+                        m.frames as f64 * fd,
+                        &mut |_| progress(audio_progress()),
+                    )?;
+                    t_split += t.elapsed().as_secs_f64();
+                    let idx = usize::from(*from > 0);
+                    let piece = work.join(format!("c{clip}_{idx}.mp4"));
+                    let got = probe_stream(ffprobe, &piece.display().to_string())?;
+                    if got.frames != to - from || got.extradata_hash != reference.extradata_hash {
+                        return Err(format!(
+                            "{path} 切出來的畫面不對（{} 格，應該 {} 格）",
+                            got.frames,
+                            to - from
+                        ));
+                    }
+                    (piece.display().to_string(), got.start)
+                };
+                files.push(smart_render::ListEntry {
+                    path: piece.0,
+                    frames: to - from,
+                    start: piece.1,
+                });
+                pos += to - from;
+                copied += to - from;
+            }
+            smart_render::Part::Run(_) => {
+                let out = work.join(format!("r{k}.mp4"));
+                let run_start = pos as f64 * fd;
+                let (mut run, target) = smart_render::with_lookahead(spec, &parts, k);
+                for p in run.iter_mut() {
+                    if let (Some(_), None, Some(&d)) = (p.from, p.to, drops.get(&p.clip)) {
+                        p.to = Some(media[p.clip].frames - d);
+                    }
+                }
+                let mut enc: Vec<String> = SEG_NVENC.iter().map(|s| s.to_string()).collect();
+                let t = Instant::now();
+                // 後面接直接複製的：先試做一次（不編碼）找出切點，小段只留到切點前一格
+                let want = match &target {
+                    Some(tg) => {
+                        let hashes = |args: Vec<String>| -> Result<Vec<String>, String> {
+                            let o = command(ffmpeg)
+                                .args(args)
+                                .stdin(Stdio::null())
+                                .output()
+                                .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
+                            if !o.status.success() {
+                                return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+                            }
+                            Ok(smart_render::parse_framemd5(&String::from_utf8_lossy(
+                                &o.stdout,
+                            )))
+                        };
+                        let got = hashes(smart_render::run_hash_args(spec, &run, run_start)?)?;
+                        let src = hashes(smart_render::source_hash_args(
+                            &spec.clips[tg.clip].path,
+                            tg.frame,
+                            tg.frames,
+                            &spec.fps,
+                        ))?;
+                        let n = smart_render::find_cut(&got, &src).ok_or_else(|| {
+                            format!(
+                                "找不到閃白小段跟直接複製的畫面從哪一格接（畫面靜止或對不上）：\
+                                 試做 {} 格、比對 {} 格，第一格出現在 {:?}",
+                                got.len(),
+                                src.len(),
+                                src.first().and_then(|h| got.iter().position(|g| g == h))
+                            )
+                        })?;
+                        // 試做到最後吃掉幾格：多做的 tg.frames 格應該全部在，少的就是被吃掉的
+                        let tail = (got.len() as u64).checked_sub(n as u64);
+                        let d = tail
+                            .and_then(|t| tg.frames.checked_sub(t))
+                            .filter(|&d| d <= 1);
+                        let Some(d) = d else {
+                            return Err(format!(
+                                "閃白小段試做的格數不對（{} 格，切點在第 {n} 格，多做 {} 格）",
+                                got.len(),
+                                tg.frames
+                            ));
+                        };
+                        drops.insert(tg.clip, d);
+                        enc.extend(["-frames:v".to_string(), n.to_string()]);
+                        Some(n as u64)
+                    }
+                    None => None,
+                };
+                let args = smart_render::run_args(
+                    spec,
+                    &run,
+                    run_start,
+                    &enc,
+                    &out.display().to_string(),
+                )?;
+                run_ffmpeg(shared, ffmpeg, &args, run_secs(&run), &mut |_| {
+                    progress(audio_progress())
+                })?;
+                t_enc += t.elapsed().as_secs_f64();
+                let got = probe_stream(ffprobe, &out.display().to_string())?;
+                if got.extradata_hash != reference.extradata_hash || got.frames == 0 {
+                    return Err("重編的小段跟各段成品的編碼規格不同，接不起來".into());
+                }
+                if want.is_some_and(|n| n != got.frames) {
+                    return Err(format!(
+                        "重編的小段 {} 格，應該 {} 格",
+                        got.frames,
+                        want.unwrap_or(0)
+                    ));
+                }
+                files.push(smart_render::ListEntry {
+                    path: out.display().to_string(),
+                    frames: got.frames,
+                    start: got.start,
+                });
+                pos += got.frames;
+            }
+        }
+    }
+
+    // 等聲音做完：放進 render_child，停止鍵砍得到
+    let t = Instant::now();
+    *shared.render_child.lock().unwrap() = audio.0.take();
+    let status = loop {
+        let st = match shared.render_child.lock().unwrap().as_mut() {
+            Some(c) => c.try_wait().map_err(|e| e.to_string())?,
+            None => return Err("聲音被中斷了".into()),
+        };
+        if let Some(s) = st {
+            shared.render_child.lock().unwrap().take();
+            break s;
+        }
+        progress(audio_progress());
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    if !status.success() {
+        return Err(audio_err.join().unwrap_or_default());
+    }
+    let t_audio = t.elapsed().as_secs_f64();
+
+    let list = work.join("list.txt");
+    std::fs::write(&list, smart_render::concat_list(&files, &spec.fps))
+        .map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    run_ffmpeg(
+        shared,
+        ffmpeg,
+        &smart_render::mux_args(
+            &list.display().to_string(),
+            &audio_path.display().to_string(),
+            &spec.output,
+        ),
+        total_secs,
+        &mut |p| progress(1.0 - SMART_MUX_SHARE + SMART_MUX_SHARE * p),
+    )?;
+    let t_mux = t.elapsed().as_secs_f64();
+    // 成品畫格數要剛好是各部分相加，長度跟整支重編算的差不到 1 秒
+    let got = probe_stream(ffprobe, &spec.output)?;
+    let len = pos as f64 * fd;
+    if got.frames != pos || (len - total_secs).abs() > 1.0 {
+        return Err(format!(
+            "合成出來 {} 格（應該 {pos} 格）、{len:.2} 秒（應該 {total_secs:.2} 秒）",
+            got.frames
+        ));
+    }
+    log(format!(
+        "只重編閃白附近：直接複製 {:.1} 分鐘、重新編碼 {:.0} 秒，共 {:.0} 秒\
+         （切開 {t_split:.0} 秒、重編 {t_enc:.0} 秒、再等聲音 {t_audio:.0} 秒、合成 {t_mux:.0} 秒）",
+        copied as f64 * fd / 60.0,
+        (pos - copied) as f64 * fd,
+        t_start.elapsed().as_secs_f64()
+    ));
+    progress(1.0);
+    Ok(true)
+}
+
+/// 做到一半出錯（或按停止）時，另外跑的聲音也要一起停
+struct KillOnDrop(Option<Child>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 /// 文稿的每一段都出好（而且不是舊的）→ 合成全集。
 /// 有設定 promo：跟影片頁全集一樣（第一段 → promo 20 → 閃白接各段 → promo 45，重新編碼）；
 /// 沒設定 promo（整批測試）：直接接，不重新編碼
@@ -4980,6 +5399,8 @@ fn maybe_concat_all(
         *shared.all.lock().unwrap() = Some(out.display().to_string());
         return;
     }
+    // 上一次按停止時全集剛好做完：旗子沒被用掉，這次重新開始
+    shared.all_cancel.store(false, Ordering::SeqCst);
     let ok = if with_promo {
         shared.stage(
             app,
@@ -5011,6 +5432,13 @@ fn maybe_concat_all(
                     chain: false,
                     chapters,
                 },
+            );
+        }
+        Err(_) if shared.all_cancel.swap(false, Ordering::SeqCst) => {
+            let _ = std::fs::remove_file(out.with_extension("part.mp4"));
+            shared.log(
+                app,
+                "已停止合成全集（監看、出片照常；要合成時按「合成全集」）",
             );
         }
         Err(e) => {
@@ -5090,7 +5518,7 @@ fn render_all(
     let list = Path::new(&cfg.output_dir)
         .join(".autocut")
         .join("全集.list.txt");
-    let r = render_spec(app, shared, ffmpeg, spec, &list, &mut |p| {
+    let r = render_spec(app, shared, ffmpeg, ffprobe, spec, &list, &mut |p| {
         *shared.all_progress.lock().unwrap() = Some(p);
     });
     if let Err(e) = r {
@@ -5334,19 +5762,7 @@ fn render_segment(
             _ => Err(err_tail.join().unwrap_or_default()),
         }
     };
-    let r = run(&[
-        "-c:v",
-        "h264_nvenc",
-        "-preset",
-        "p5",
-        "-b:v",
-        "12M",
-        "-pix_fmt",
-        "yuv420p",
-        "-r",
-        "30000/1001",
-    ])
-    .or_else(|e| {
+    let r = run(&SEG_NVENC).or_else(|e| {
         if shared.stopped() {
             return Err(e);
         }
@@ -5583,5 +5999,63 @@ mod tests {
         .unwrap();
         assert!(matches!(c.titles, TitlesSource::Sync(ref d) if d == "20261022"));
         assert!(c.auto_render && c.make_all && c.only.is_none());
+    }
+}
+
+#[cfg(test)]
+mod smart_render_tests {
+    use super::*;
+
+    /// 拿真的各段成品合成全集（只重編閃白附近），跟整支重編的全集比對用。很慢、要有素材，預設不跑：
+    ///   KTT_SMART_DIR=<有第1段…第6段.mp4 的資料夾> KTT_PROMO20=… KTT_PROMO45=… KTT_TOOLS_DIR=<ffmpeg 資料夾>
+    ///   KTT_SMART_OUT=<輸出檔> cargo test -p keyword-title-tool smart_render_real -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn smart_render_real_full_episode() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let dir = PathBuf::from(env("KTT_SMART_DIR"));
+        let tools = PathBuf::from(env("KTT_TOOLS_DIR"));
+        let (ffmpeg, ffprobe) = (tools.join("ffmpeg.exe"), tools.join("ffprobe.exe"));
+        let out = env("KTT_SMART_OUT");
+        let mut clips = Vec::new();
+        for n in 1..=6 {
+            let p = dir.join(format!("第{n}段.mp4")).display().to_string();
+            clips.push(
+                clip_of(&ffprobe, &p, &format!("第 {n} 段"), Join::Flash, None, None).unwrap(),
+            );
+            if n == 1 {
+                let p20 = env("KTT_PROMO20");
+                clips.push(clip_of(&ffprobe, &p20, "Promo 20 秒", Join::Cut, None, None).unwrap());
+            }
+        }
+        let p45 = env("KTT_PROMO45");
+        clips.push(clip_of(&ffprobe, &p45, "Promo 45 秒", Join::Cut, None, None).unwrap());
+        let spec = RenderSpec {
+            clips,
+            transition: 0.5,
+            width: W,
+            height: H,
+            fps: "30000/1001".into(),
+            encoder: Encoder::Nvenc,
+            output: out.clone(),
+        };
+        let work = PathBuf::from(&out).with_extension("smart");
+        let shared = Shared::default();
+        let t = Instant::now();
+        let r = smart_render(
+            &|m| println!("{m}"),
+            &shared,
+            &ffmpeg,
+            &ffprobe,
+            &spec,
+            &work,
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&work);
+        println!("smart_render: {r:?} in {:.1}s", t.elapsed().as_secs_f64());
+        assert_eq!(r, Ok(true));
+        // 12/08：畫面整條晚了 21 毫秒（清單第一個檔的聲音前置被當成起點）
+        let got = probe_stream(&ffprobe, &out).unwrap();
+        assert_eq!(got.start, 0.0, "畫面要從 0 開始");
     }
 }
