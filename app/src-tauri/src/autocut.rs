@@ -1786,6 +1786,24 @@ impl Watcher {
                 self.shared.publish(&self.app);
                 match self.scan(name, path, *size) {
                     Ok(s) => self.scanned.push(s),
+                    // 最後一個檔其實還在錄（資料夾裡的大小沒即時更新，看起來像停了）：
+                    // 不算錯，重新等它大小穩定再掃
+                    Err(e)
+                        if k + 1 == files.len()
+                            && !self.cfg.batch
+                            && !self.shared.stopped()
+                            && still_recording_error(&e) =>
+                    {
+                        self.sizes.remove(name);
+                        statuses.push(FileStatus {
+                            name: name.clone(),
+                            state: "recording",
+                            frames: 0,
+                        });
+                        *self.shared.files.lock().unwrap() = statuses;
+                        self.shared.publish(&self.app);
+                        return Ok(false);
+                    }
                     Err(e) => {
                         if !self.shared.stopped() {
                             self.failed.insert(name.clone(), *size);
@@ -3473,6 +3491,11 @@ fn clip_to_pieces(pieces: &[(usize, usize)], ranges: &[(usize, usize)]) -> Vec<(
         }
     }
     out
+}
+
+/// ffmpeg 讀不到 mp4 的索引（moov）：錄影中的檔要錄完才會寫索引
+fn still_recording_error(err: &str) -> bool {
+    err.contains("moov atom not found")
 }
 
 fn is_output_name(name: &str) -> bool {
@@ -5989,6 +6012,18 @@ mod tests {
         assert!(is_output_name("全集.mp4"));
         assert!(!is_output_name("第一段.mp4"));
         assert!(!is_output_name("1022-1NEW.mp4"));
+    }
+
+    #[test]
+    fn unfinished_recording_is_not_a_scan_error() {
+        // 12/09 22:03 split001 還在錄就被掃到（實際 ffmpeg 訊息，路徑換掉）
+        let err = "掃描失敗：[mov,mp4,m4a,3gp,3g2,mj2 @ 000001e0d3e60940] moov atom not found\n\
+                   [in#0 @ 000001e0d3e610c0] Error opening input: Invalid data found when processing input\n\
+                   Error opening input file \\\\server\\share\\split001.mp4.";
+        assert!(still_recording_error(err));
+        assert!(!still_recording_error(
+            "掃描失敗：No such file or directory"
+        ));
     }
 
     #[test]
