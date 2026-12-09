@@ -36,14 +36,15 @@ function acFmtTime(t) {
   return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
 }
 
-/** 手動時段「29:55-31:18, 32:00-32:10」→ [[秒, 秒], …]；有一段看不懂就回傳 null */
+/** 手動時段「29:55-31:18, 00;05;10;23-00;05;14;28」→ [[秒, 秒], …]；有一段看不懂就回傳 null。
+ *  剪輯時間碼跟手動遮罩一樣看得懂（acParseMaskTime 在 masks.js） */
 function acParseRanges(text) {
   const out = [];
   for (const part of text.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean)) {
-    const [a, b] = part.split(/\s*[-~～–]\s*/);
-    const s = acParseTime(a || "");
-    const e = acParseTime(b || "");
-    if (s == null || e == null || e <= s) return null;
+    const [a, b, extra] = part.split(/\s*[-~～–]\s*/);
+    const s = acParseMaskTime(a || "");
+    const e = acParseMaskTime(b || "");
+    if (extra != null || s == null || e == null || e <= s) return null;
     out.push([s, e]);
   }
   return out;
@@ -140,10 +141,10 @@ function acBuildBarItems(n) {
       const manual = q(".ac-bar-manual");
       manual.value = b.manual || "";
       manual.onchange = () => {
-        manual.value = acDigitsRanges(manual.value, "pos");
+        manual.value = acDigitsRanges(manual.value, "tc");
         const ok = acParseRanges(manual.value) != null;
         manual.classList.toggle("bad", !ok);
-        manual.title = ok ? "" : "看不懂：每段寫「開始-結束」，用逗號分開，例如 29:55-31:18, 32:00-32:10";
+        manual.title = ok ? "" : "看不懂：每段寫「開始-結束」，用逗號分開，例如 29:55-31:18 或 00;05;10;23-00;05;14;28";
         if (!ok) return;
         b.manual = manual.value;
         acPushBars(n);
