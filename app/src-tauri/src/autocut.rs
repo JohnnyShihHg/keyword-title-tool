@@ -34,6 +34,8 @@ const POLL: Duration = Duration::from_secs(15);
 const STABLE: Duration = Duration::from_secs(60);
 /// 同時跑幾個 OCR
 const OCR_THREADS: usize = 6;
+/// 手動遮罩狀態裡的圖名：這幾秒勾了「跳過棚內」、AI 看是棚內或不確定，沒遮（masks.js 認這個字）
+const MANUAL_SKIPPED_STUDIO: &str = "#棚內";
 
 // ───────────────────────── 對外型別 ─────────────────────────
 
@@ -2513,6 +2515,19 @@ impl Watcher {
                                     Some(k) if k.1 == *s => k.1 = *e,
                                     _ => keep.push((*s, *e)),
                                 }
+                            } else {
+                                // 畫面上要寫「AI 看是棚內，沒遮」，不是「時段不在這段裡」
+                                let at = (out_time(&seg.pieces, *s), out_time(&seg.pieces, *e));
+                                match shown.last_mut() {
+                                    Some((_, b, name))
+                                        if name == MANUAL_SKIPPED_STUDIO && *b == at.0 =>
+                                    {
+                                        *b = at.1
+                                    }
+                                    _ => {
+                                        shown.push((at.0, at.1, MANUAL_SKIPPED_STUDIO.to_string()))
+                                    }
+                                }
                             }
                         }
                     }
@@ -3084,14 +3099,7 @@ bar {} {mtime} {at_ranges:?}",
                 let hit = prior.iter().find(|(a, b, pl, _, _)| {
                     *pl == lay && (*b).min(e).saturating_sub((*a).max(s)) * 2 >= e - s
                 })?;
-                let ours = hit.4.contains("本節目") && hit.4.contains("不接");
-                if hit.3 {
-                    Some((Some(true), format!("沿用相鄰鏡頭的判斷：{}", hit.4)))
-                } else if ours && refs.is_empty() {
-                    Some((Some(false), format!("沿用相鄰鏡頭的判斷：{}", hit.4)))
-                } else {
-                    None
-                }
+                neighbour_verdict(hit.3, &hit.4)
             })
             .collect();
         let todo: Vec<usize> = (0..shots.len()).filter(|&i| out[i].is_none()).collect();
@@ -3491,6 +3499,13 @@ fn clip_to_pieces(pieces: &[(usize, usize)], ranges: &[(usize, usize)]) -> Vec<(
         }
     }
     out
+}
+
+/// 手動遮罩（跳過棚內）的鏡頭跟之前問過的相鄰鏡頭重疊：能不能沿用那次的答案。
+/// 只沿用「同一場、要遮」的。「看得到本節目的攝影棚，不接」是在問相鄰鏡頭接不接，
+/// 不能拿來當成這個鏡頭是棚內（12/09 第 1 段 5:10–5:14 倉庫影片被這樣判成棚內、手動遮罩沒遮）；交給 AI 重問
+fn neighbour_verdict(same: bool, note: &str) -> Option<(Option<bool>, String)> {
+    same.then(|| (Some(true), format!("沿用相鄰鏡頭的判斷：{note}")))
 }
 
 /// ffmpeg 讀不到 mp4 的索引（moov）：錄影中的檔要錄完才會寫索引
@@ -6012,6 +6027,17 @@ mod tests {
         assert!(is_output_name("全集.mp4"));
         assert!(!is_output_name("第一段.mp4"));
         assert!(!is_output_name("1022-1NEW.mp4"));
+    }
+
+    #[test]
+    fn manual_mask_does_not_reuse_neighbour_studio_answer() {
+        // 12/09 ai.tsv 18823|18932|Scene 的實際答案：倉庫影片被說成看得到本節目的攝影棚
+        let ours = "參考「穿著粉色洋裝的女子在堆滿包裝貨物的倉庫中展示 B300 機頭」、讀到 「政論節目畫面播出女子在倉庫展示貨物的影片」（看得到本節目的攝影棚，不接）";
+        assert_eq!(neighbour_verdict(false, ours), None);
+        assert_eq!(
+            neighbour_verdict(true, "同一場").map(|v| v.0),
+            Some(Some(true))
+        );
     }
 
     #[test]

@@ -213,11 +213,14 @@ function acUpdateMaskChips() {
         else if (!got.length) text = "時段不在這段裡（超過這段長度？）";
         else {
           const span = ([a, z]) => `${acFmtTime(a)}–${acFmtTime(z)}`;
-          const done = got.filter(([, , name]) => name);
+          // "#棚內"＝勾了跳過棚內、AI 看是棚內或不確定（Rust 的 MANUAL_SKIPPED_STUDIO）
+          const studio = got.filter(([, , name]) => name === "#棚內");
+          const done = got.filter(([, , name]) => name && name !== "#棚內");
           const miss = got.filter(([, , name]) => !name);
           text = [
             done.length ? `遮 ${done.map((g) => `${span(g)}（${g[2].split(/[\\/]/).pop()}）`).join("、")}` : "",
             miss.length ? `⚠ ${miss.map(span).join("、")} 沒遮：找不到合適的圖，請選圖` : "",
+            studio.length ? `⚠ ${studio.map(span).join("、")} 沒遮：AI 看是棚內或不確定（要遮就取消勾「跳過棚內」）` : "",
           ]
             .filter(Boolean)
             .join("；");
