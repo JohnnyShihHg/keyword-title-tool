@@ -198,7 +198,10 @@ function acBuildMaskItems(n) {
 /** 每個手動遮罩實際要遮的時段（監看狀態送來的；填好的依序對到 manual[j]） */
 function acUpdateMaskChips() {
   for (const [n, el] of Object.entries(acMaskEls)) {
-    const found = acStatus?.segments?.find((s) => s.n === Number(n))?.manual || [];
+    const seg = acStatus?.segments?.find((s) => s.n === Number(n));
+    const found = seg?.manual || [];
+    // 段落已經完整（出過片也算）：剛填的時段還沒輪到規劃，不是「還沒錄完」（12/11 第 2 段出好後加遮罩，被這句嚇到刪掉）
+    const complete = ["complete", "queued", "rendering", "done", "failed"].includes(seg?.state);
     let j = 0;
     for (const it of el.items) {
       const m = it.spec;
@@ -209,6 +212,7 @@ function acUpdateMaskChips() {
         const got = found[j++];
         const want = parsed.map(([a, z]) => `${acFmtTime(a)}–${acFmtTime(z)}`).join("、");
         if (!acStatus?.running) text = `會遮 ${want}（開始監看後套用）`;
+        else if (!got && complete) text = `會遮 ${want}（套用中，工具忙完手上的事就重新出片）`;
         else if (!got) text = `會遮 ${want}（這段還沒錄完，完整後套用）`;
         else if (!got.length) text = "時段不在這段裡（超過這段長度？）";
         else {
