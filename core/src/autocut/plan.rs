@@ -146,6 +146,18 @@ pub fn plan_segments(
     titles: &Titles,
     log: &mut String,
 ) -> Vec<Segment> {
+    plan_segments_with(frames, ocr, titles, false, log)
+}
+
+/// `master`：時間軸全是播出母帶。母帶沒有重播、預告，同一段被片頭隔開（一段拆成兩個檔匯出），
+/// 前後兩塊一定是同一段，不管是不是最後一段都接起來
+pub fn plan_segments_with(
+    frames: &[FrameInfo],
+    ocr: &BTreeMap<usize, String>,
+    titles: &Titles,
+    master: bool,
+    log: &mut String,
+) -> Vec<Segment> {
     let n = frames.len();
     let fps = FPS as usize;
     let blocks = runs(
@@ -261,13 +273,19 @@ pub fn plan_segments(
         match list.last_mut() {
             Some(grp) if grp.last().is_some_and(|p| p.1 == s) => grp.push((s, e)),
             Some(grp)
-                if Some(g) == last
+                if (master || Some(g) == last)
                     && k > 0
                     && pieces[k - 1].0 == g
                     && grp.last().is_some_and(|p| secs(s - p.1) <= LAST_GAP_SECS) =>
             {
+                let tag = if Some(g) == last {
+                    "（最後一段）"
+                } else {
+                    ""
+                };
+                let what = if master { "片頭" } else { "廣告" };
                 log.push_str(&format!(
-                    "    → 第 {g} 段（最後一段）廣告後在 {} 繼續，接在後面\n",
+                    "    → 第 {g} 段{tag}{what}後在 {} 繼續，接在後面\n",
                     tc(secs(s))
                 ));
                 grp.push((s, e));
@@ -2086,6 +2104,69 @@ mod tests {
             .find(|s| s.n == 3)
             .unwrap()
             .complete());
+    }
+
+    /// 播出母帶：中間的段落拆成兩個檔匯出（12/10 第 7 段就是 03＋04，這裡換成不是最後一段的第 1 段），
+    /// 中間隔著片頭。母帶模式要接成一段；側錄模式照舊只取一塊（廣告後再出現的可能是重播）
+    #[test]
+    fn master_joins_middle_segment_across_files() {
+        let titles =
+            parse_titles("第一段\n美國紐約地鐵站爆發槍擊案警方全面封鎖\n帝國之盾特遣隊巡邏兩百個車站\n北美洲聖嬰現象引發末日洪災\n=======\n第二段\n黛安娜王妃復仇戰袍拍出兩億\n");
+        fn add(
+            frames: &mut Vec<FrameInfo>,
+            ocr: &mut BTreeMap<usize, String>,
+            sec: usize,
+            texts: &[&str],
+        ) {
+            let fps = FPS as usize;
+            let start = frames.len();
+            for i in 0..sec * fps {
+                let mut f = frame(!texts.is_empty());
+                if i == 0 {
+                    f.cut_diff = 50.0;
+                }
+                frames.push(f);
+            }
+            for (j, k) in (start..frames.len()).step_by(2 * fps).enumerate() {
+                if !texts.is_empty() {
+                    ocr.insert(k, texts[j * texts.len() / (sec / 2)].to_string());
+                }
+            }
+        }
+        let fps = FPS as usize;
+        let (mut frames, mut ocr) = (Vec::new(), BTreeMap::new());
+        add(&mut frames, &mut ocr, 12, &[]); // 01 片頭
+        add(
+            &mut frames,
+            &mut ocr,
+            120,
+            &[
+                "美國紐約地鐵站爆發槍擊案警方全面封鎖",
+                "帝國之盾特遣隊巡邏兩百個車站",
+            ],
+        );
+        add(&mut frames, &mut ocr, 24, &[]); // 01 片尾＋02 片頭
+        add(
+            &mut frames,
+            &mut ocr,
+            60,
+            &["帝國之盾特遣隊巡邏兩百個車站", "北美洲聖嬰現象引發末日洪災"],
+        );
+        add(&mut frames, &mut ocr, 24, &[]);
+        add(&mut frames, &mut ocr, 60, &["黛安娜王妃復仇戰袍拍出兩億"]);
+        add(&mut frames, &mut ocr, 12, &[]);
+
+        let mut log = String::new();
+        let segs = plan_segments_with(&frames, &ocr, &titles, true, &mut log);
+        let one = segs.iter().find(|s| s.n == 1).unwrap();
+        assert_eq!(one.pieces.len(), 2, "母帶：前後兩個檔接成一段：{log}");
+        assert_eq!(one.pieces[1].0, 156 * fps);
+        assert!(one.complete() && piece_after_break(one, 1), "{log}");
+        assert!(log.contains("第 1 段片頭後在"), "{log}");
+
+        // 側錄模式不變：只取一塊
+        let segs = plan_segments(&frames, &ocr, &titles, &mut String::new());
+        assert_eq!(segs.iter().find(|s| s.n == 1).unwrap().pieces.len(), 1);
     }
 
     /// 11/09：21:51 開場提要念第 1 段第一條標題 14 秒 → 廣告 → 21:55 正式第 1 段（標題一條一條換到最後）。

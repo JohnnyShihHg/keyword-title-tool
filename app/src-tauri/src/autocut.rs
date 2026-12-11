@@ -34,6 +34,8 @@ const POLL: Duration = Duration::from_secs(15);
 const STABLE: Duration = Duration::from_secs(60);
 /// 同時跑幾個 OCR
 const OCR_THREADS: usize = 6;
+/// 母帶單聲道放到左右兩聲道時每邊的倍數（-3 dB）：兩聲道一樣大響度會多 3 dB，這樣跟原本一樣大
+const MASTER_PAN: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// 手動遮罩狀態裡的圖名：這幾秒勾了「跳過棚內」、AI 看是棚內或不確定，沒遮（masks.js 認這個字）
 const MANUAL_SKIPPED_STUDIO: &str = "#棚內";
 
@@ -1867,6 +1869,13 @@ impl Watcher {
 
     /// 側錄檔清單（依檔名裡的時間排序）：(檔名, 路徑, 大小)
     fn list_files(&mut self) -> Result<Vec<(String, PathBuf, u64)>, String> {
+        // 播出母帶：關鍵22／關鍵23 和底下的日期資料夾裡、檔名有當天日期的 .mxf（舊的不會混進來）
+        let masters = master_files(Path::new(&self.cfg.watch_dir), self.cfg.date_tag.trim());
+        if !masters.is_empty() {
+            self.lookback_avail = 0;
+            self.lookback_listed = 0;
+            return Ok(masters);
+        }
         let rd =
             std::fs::read_dir(&self.cfg.watch_dir).map_err(|e| format!("讀不到側錄資料夾：{e}"))?;
         let mut all: Vec<(String, PathBuf, u64)> = rd
@@ -1874,9 +1883,10 @@ impl Watcher {
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
-                let ok = Path::new(&name)
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("mp4"));
+                // .mxf：播出母帶（關鍵22／關鍵23 資料夾，一個檔一段、沒有廣告）
+                let ok = Path::new(&name).extension().is_some_and(|x| {
+                    x.eq_ignore_ascii_case("mp4") || x.eq_ignore_ascii_case("mxf")
+                });
                 ok.then(|| (name, e.path(), e.metadata().map_or(0, |m| m.len())))
             })
             .collect();
@@ -2269,7 +2279,8 @@ impl Watcher {
             }
         }
         log.push_str(&self.seam_report(&seams));
-        let mut segs = plan::plan_segments(&frames, &ocr, &self.titles, &mut log);
+        let masters = !self.scanned.is_empty() && self.scanned.iter().all(|s| is_master(&s.path));
+        let mut segs = plan::plan_segments_with(&frames, &ocr, &self.titles, masters, &mut log);
         // 有一段在讀到的範圍一開頭就已經在播（開頭在更早的檔）：往前多讀一個檔，下一輪再規劃
         // 這段在畫面上顯示「往前找開頭」，不是「不完整」（還有救，只是要多等一輪）
         let mut seeking: Option<usize> = None;
@@ -2318,6 +2329,51 @@ impl Watcher {
 ",
                         self.cfg.end_cutoff.as_deref().unwrap_or("").trim()
                     ));
+                }
+            }
+        }
+        // 母帶的最後一段：母帶播完不會收黑、後面也不會再錄 8 分鐘。結尾接著 5 秒以上片尾（非節目）、
+        // 而且已經 MASTER_SETTLE 沒有新的母帶進來，就算結束。要等：12/10 第 7 段拆成兩個檔，
+        // 前半那個檔結尾也有片尾（文稿最後的標題也不一定會上標題條，不能靠標題判斷）
+        let masters = !self.scanned.is_empty() && self.scanned.iter().all(|s| is_master(&s.path));
+        if let (true, Some(last)) = (masters, self.titles.keys().max().copied()) {
+            let need = (5.0 * FPS) as usize;
+            // 資料夾裡這天所有的母帶都掃好了（整批模式也是一個一個掃、掃一個規劃一次：12/10 只掃到 03
+            // 就把半段第 7 段送去出片），而且都超過 MASTER_SETTLE 沒動（整批模式不用等）
+            let all = master_files(Path::new(&self.cfg.watch_dir), self.cfg.date_tag.trim());
+            let settled = all
+                .iter()
+                .all(|(name, _, _)| self.scanned.iter().any(|s| &s.name == name))
+                && (self.cfg.batch
+                    || all.iter().all(|(_, p, _)| {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age >= MASTER_SETTLE)
+                    }));
+            if let Some(seg) = segs
+                .iter_mut()
+                .find(|s| s.n == last && s.start_ok && !s.end_ok)
+            {
+                let e = seg.end();
+                let tail = frames.get(e..e + need).unwrap_or(&[]);
+                let nonprog = tail.iter().filter(|f| !f.program).count() as f32;
+                if tail.len() == need && nonprog >= need as f32 * plan::EDGE_NONPROGRAM {
+                    if settled {
+                        seg.end_ok = true;
+                        log.push_str(&format!(
+                            "    → 第 {last} 段（最後一段）：母帶結尾接著片尾、{} 分鐘沒有新的母帶，算結束\n",
+                            MASTER_SETTLE.as_secs() / 60
+                        ));
+                    } else {
+                        // 沒有新檔也要再規劃一次，時間到了才會變完整
+                        self.dirty = true;
+                        log.push_str(&format!(
+                            "    → 第 {last} 段（最後一段）：母帶結尾接著片尾，再等 {} 分鐘看還有沒有後半段\n",
+                            MASTER_SETTLE.as_secs() / 60
+                        ));
+                    }
                 }
             }
         }
@@ -3506,6 +3562,43 @@ fn clip_to_pieces(pieces: &[(usize, usize)], ranges: &[(usize, usize)]) -> Vec<(
 /// 不能拿來當成這個鏡頭是棚內（12/09 第 1 段 5:10–5:14 倉庫影片被這樣判成棚內、手動遮罩沒遮）；交給 AI 重問
 fn neighbour_verdict(same: bool, note: &str) -> Option<(Option<bool>, String)> {
     same.then(|| (Some(true), format!("沿用相鄰鏡頭的判斷：{note}")))
+}
+
+/// 播出母帶（.mxf，關鍵22／關鍵23 資料夾）；其他是頻道側錄（.mp4）
+fn is_master(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mxf"))
+}
+
+/// 母帶最後一段：最後一個母帶寫完後等這麼久沒有新的才算播完（12/10 第 7 段拆成兩個檔，前後隔 45 秒寫完）
+const MASTER_SETTLE: Duration = Duration::from_secs(5 * 60);
+
+/// 往下找母帶的層數：關鍵時刻\關鍵23\1210\*.MXF（監看資料夾可以指到其中任何一層）
+const MASTER_DEPTH: usize = 2;
+
+/// 母帶檔名有沒有這天：`CM23OK-1210-4971-01.MXF` 的 `-1210-`；沒給日期＝都算
+fn master_of_day(name: &str, date: &str) -> bool {
+    date.is_empty() || name.contains(&format!("-{date}-"))
+}
+
+/// 監看資料夾（和往下 MASTER_DEPTH 層）裡這天的母帶，依檔名排序（CM22… 在 CM23… 前面、-01 在 -02 前面）
+fn master_files(dir: &Path, date: &str) -> Vec<(String, PathBuf, u64)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![(dir.to_path_buf(), 0)];
+    while let Some((d, depth)) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth < MASTER_DEPTH => dirs.push((p, depth + 1)),
+                Ok(t) if t.is_file() && is_master(&p) && master_of_day(&name, date) => {
+                    out.push((name, p, e.metadata().map_or(0, |m| m.len())));
+                }
+                _ => {}
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// ffmpeg 讀不到 mp4 的索引（moov）：錄影中的檔要錄完才會寫索引
@@ -5582,6 +5675,7 @@ fn render_segment(
     ];
     let mut n_in = 0usize;
     let mut cat = String::new();
+    let mut pre: Vec<String> = Vec::new();
     // 成品時間軸：每個片段接在前一個後面
     let mut offsets: Vec<(usize, usize, f64)> = Vec::new();
     let mut acc = 0.0;
@@ -5600,7 +5694,16 @@ fn render_segment(
                 "-i".into(),
                 p.display().to_string(),
             ]);
-            cat.push_str(&format!("[{n_in}:v:0][{n_in}:a:0]"));
+            if is_master(p) {
+                // 母帶的聲音是 8 軌單聲道（1～4 軌同一份節目聲音、5～8 軌靜音）：取第 1 軌放到左右兩聲道，
+                // 各 -3 dB（兩聲道一樣大時響度會多 3 dB）；12/10 實測這樣＋正片增益跟同事人工剪的一樣 -16.2 LUFS
+                pre.push(format!(
+                    "[{n_in}:a:0]pan=stereo|c0={MASTER_PAN}*c0|c1={MASTER_PAN}*c0[am{n_in}]"
+                ));
+                cat.push_str(&format!("[{n_in}:v:0][am{n_in}]"));
+            } else {
+                cat.push_str(&format!("[{n_in}:v:0][{n_in}:a:0]"));
+            }
             n_in += 1;
         }
         offsets.push((s, e, acc));
@@ -5617,10 +5720,11 @@ fn render_segment(
         }
         0.0
     };
-    let mut g = vec![
+    let mut g = pre;
+    g.extend([
         format!("{cat}concat=n={n_in}:v=1:a=1[vc][ac]"),
         "[vc]bwdif=mode=send_frame:parity=tff,setsar=1[v0]".to_string(),
-    ];
+    ]);
     let mut cur = "v0".to_string();
     // 同一張圖、同一種遮法的時段併成一個 overlay（輪播時一張圖會出現很多次，不用每次都開一個輸入）
     let mut still_groups: Vec<(&String, Layout, Layout, Vec<&MaskSeg>)> = Vec::new();
@@ -6027,6 +6131,39 @@ mod tests {
         assert!(is_output_name("全集.mp4"));
         assert!(!is_output_name("第一段.mp4"));
         assert!(!is_output_name("1022-1NEW.mp4"));
+    }
+
+    #[test]
+    fn master_files_of_the_day_across_folders() {
+        // 12/10 實際的擺法：關鍵22 直接放、關鍵23 多一層日期資料夾；前一天的不能混進來
+        let root = std::env::temp_dir().join(format!("ktt-master-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, name) in [
+            ("關鍵22", "CM22OK-1210-4967-2.MXF"),
+            ("關鍵22", "CM22OK-1210-4967-1.MXF"),
+            ("關鍵22", "CM22OK-1209-4960-1.MXF"),
+            ("關鍵22", "notes.txt"),
+            ("關鍵23/1210", "CM23OK-1210-4971-02.MXF"),
+            ("關鍵23/1210", "CM23OK-1210-4971-01.MXF"),
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), b"x").unwrap();
+        }
+        let names = |d: &Path, date: &str| -> Vec<String> {
+            master_files(d, date).into_iter().map(|f| f.0).collect()
+        };
+        assert_eq!(
+            names(&root, "1210"),
+            [
+                "CM22OK-1210-4967-1.MXF",
+                "CM22OK-1210-4967-2.MXF",
+                "CM23OK-1210-4971-01.MXF",
+                "CM23OK-1210-4971-02.MXF"
+            ]
+        );
+        assert_eq!(names(&root.join("關鍵23"), "1210").len(), 2);
+        assert!(names(&root, "1211").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
