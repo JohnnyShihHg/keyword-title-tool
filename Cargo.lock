@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "keyword-title-tool"
-version = "0.6.47"
+version = "0.6.48"
 dependencies = [
  "base64 0.22.1",
  "keyword-title-core",
