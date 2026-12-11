@@ -631,6 +631,8 @@ async function ytUpload(m, path, again, auto = false) {
     return;
   }
   await ytRefreshMeta();
+  // 必選清單可能是登入後才開的：上傳前再讀一次，才加得進去
+  if (ytLoggedIn && ytRequired().missing.length) await ytLoadPlaylists();
   m = ytMeta.find((x) => x.number === n);
   if (!m) return ytMessage(`最新的文稿裡沒有${ytName(n)}的標題，沒有上傳`);
   if (auto && ytLinkId(ytDocLink(n))) return ytMessage(`最新的文稿裡${ytName(n)}已經有 YT 連結（別台電腦傳過），不自動上傳`);
@@ -727,9 +729,12 @@ async function ytAutoUpload() {
 // 有段在等資料時，每分鐘看一次：當天的播放清單建了沒、共用資料夾的文稿有沒有人改過（沒在編輯就載入，
 // 跟點進文稿時一樣）、縮圖到了沒
 setInterval(async () => {
+  // 必選清單還沒找到就每分鐘重讀，不管有沒有開自動上傳：12/11 同事開了「關鍵時刻20261211全集」，
+  // 但沒開自動上傳時只有登入那一刻讀過清單，手動上傳的各段都沒加進去
+  const listMissing = ytLoggedIn && !ytExpired && ytRequired().missing.length > 0;
+  if (listMissing) await ytLoadPlaylists();
   const waiting = ytMeta.map((m) => ytWaitingFor(m)).filter(Boolean);
   if (!waiting.length) return;
-  if (ytLoggedIn && waiting.some((miss) => miss.some((x) => x.startsWith("播放清單")))) await ytLoadPlaylists();
   if (syncLoads() && sync.path && !sync.busy && !sync.conflict && !sync.dirty && !syncPaused()) {
     try {
       const mtime = await invoke("sync_stat", { path: sync.path });
