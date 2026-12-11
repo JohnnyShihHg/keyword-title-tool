@@ -1752,7 +1752,11 @@ impl Watcher {
             if self.shared.stopped() {
                 return Ok(false);
             }
-            let finished = k + 1 < files.len() || self.cfg.batch || self.stable(name, *size);
+            // 側錄照時間順序錄，前面的檔一定錄完了；母帶不照順序匯出（12/11 的 -1 比 -2、-3 晚 3 分鐘寫完，
+            // 被當成錄完拿去掃而失敗），每個都要等大小穩定
+            let finished = self.cfg.batch
+                || !wait_stable(k + 1 == files.len(), path)
+                || self.stable(name, *size);
             if !ready || !finished {
                 ready = false;
                 statuses.push(FileStatus {
@@ -3599,6 +3603,11 @@ fn master_files(dir: &Path, date: &str) -> Vec<(String, PathBuf, u64)> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// 這個檔要不要等大小穩定才掃：側錄只有最後一個（前面的一定錄完了）；母帶每個都要（不照順序匯出）
+fn wait_stable(last: bool, path: &Path) -> bool {
+    last || is_master(path)
 }
 
 /// ffmpeg 讀不到 mp4 的索引（moov）：錄影中的檔要錄完才會寫索引
@@ -6131,6 +6140,18 @@ mod tests {
         assert!(is_output_name("全集.mp4"));
         assert!(!is_output_name("第一段.mp4"));
         assert!(!is_output_name("1022-1NEW.mp4"));
+    }
+
+    /// 12/11：-2、-3 先寫完，-1 晚 3 分鐘才寫完。以前只有清單最後一個檔要等大小穩定，
+    /// 還在寫的 -1 排第一個被當成錄完拿去掃 → 掃描失敗
+    #[test]
+    fn masters_wait_until_written_whatever_the_order() {
+        let mxf = Path::new(r"\\server\share\關鍵22\CM22OK-1211-4968-1.MXF");
+        let mp4 = Path::new(r"\\server\share\2026_12_11\錄影_20261211215000.mp4");
+        assert!(wait_stable(false, mxf), "母帶排前面也要等");
+        assert!(wait_stable(true, mxf));
+        assert!(!wait_stable(false, mp4), "側錄前面的檔一定錄完了");
+        assert!(wait_stable(true, mp4));
     }
 
     #[test]
