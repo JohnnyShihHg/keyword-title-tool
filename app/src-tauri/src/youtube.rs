@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -21,9 +21,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const UPLOAD_URL: &str = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status";
-/// 每次送 16 MB（必須是 256 KB 的倍數）
-const CHUNK: u64 = 16 * 1024 * 1024;
+const UPLOAD_URL: &str =
+    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status";
+/// 每次送 8 MB（必須是 256 KB 的倍數；比 16 MB 進度更即時，也減少長連線被防火牆／NAT 切斷的機率）
+const CHUNK: u64 = 8 * 1024 * 1024;
+/// 單塊上傳讀寫逾時（60 秒）：原本 300 秒遇網路閃斷會乾等 5 分鐘看起來像卡死，縮短到 60 秒並重建連線重試
+const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// 最多同時幾支影片在上傳（避免多段同時自動上傳互搶上行頻寬造成逾時）
+const MAX_CONCURRENT_UPLOADS: usize = 2;
 /// 「新聞與政治」
 const CATEGORY_NEWS: &str = "25";
 
@@ -33,6 +38,10 @@ pub struct YoutubeState {
     cancels: Mutex<HashMap<usize, Arc<AtomicBool>>>,
     /// 等瀏覽器登入中的那一次；再按登入就取消它重開（Google 擋下時不會回呼，不然要等 5 分鐘）
     login_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// 保護 youtube_token.json 與 youtube_uploads.json 避免多條上傳執行緒同時讀寫互相覆蓋
+    file_lock: Mutex<()>,
+    /// 同時上傳名額限制（最多 MAX_CONCURRENT_UPLOADS 支並行，其餘排隊等候且可隨時取消）
+    upload_slots: (Mutex<usize>, Condvar),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -64,7 +73,9 @@ struct UploadEvent {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn config_file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
@@ -75,7 +86,9 @@ fn config_file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
 
 fn load_token(app: &AppHandle) -> Option<Token> {
     let s = std::fs::read_to_string(config_file(app, "youtube_token.json").ok()?).ok()?;
-    serde_json::from_str::<Token>(&s).ok().filter(|t| !t.refresh_token.is_empty())
+    serde_json::from_str::<Token>(&s)
+        .ok()
+        .filter(|t| !t.refresh_token.is_empty())
 }
 
 fn save_token(app: &AppHandle, t: &Token) -> Result<(), String> {
@@ -99,7 +112,13 @@ fn upload_key(path: &str) -> Option<String> {
 
 fn enc(s: &str) -> String {
     s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
         .collect()
 }
 
@@ -109,7 +128,10 @@ fn dec(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 Some(v) => {
                     out.push(v);
                     i += 3;
@@ -127,7 +149,11 @@ fn dec(s: &str) -> String {
 
 fn random_state() -> String {
     let mut h = RandomState::new().build_hasher();
-    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
     format!("{:016x}", h.finish())
 }
 
@@ -145,7 +171,11 @@ fn http_err(e: ureq::Error) -> String {
             let msg = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| {
-                    v["error"]["message"].as_str().or(v["error_description"].as_str()).or(v["error"].as_str()).map(str::to_string)
+                    v["error"]["message"]
+                        .as_str()
+                        .or(v["error_description"].as_str())
+                        .or(v["error"].as_str())
+                        .map(str::to_string)
                 })
                 .unwrap_or(body);
             format!("HTTP {code}：{msg}")
@@ -160,7 +190,12 @@ fn json(r: ureq::Response) -> Result<serde_json::Value, String> {
 }
 
 fn token_request(form: &[(&str, &str)]) -> Result<serde_json::Value, String> {
-    json(ureq::post(TOKEN_URL).timeout(Duration::from_secs(30)).send_form(form).map_err(http_err)?)
+    json(
+        ureq::post(TOKEN_URL)
+            .timeout(Duration::from_secs(30))
+            .send_form(form)
+            .map_err(http_err)?,
+    )
 }
 
 /// access token 剩不到這麼久就先換新的（傳完影片後設縮圖、等 YouTube 查得到影片、加好幾個播放清單，前後可能要好幾分鐘）
@@ -170,6 +205,8 @@ const TOKEN_MARGIN_SECS: u64 = 600;
 /// force＝不管存的還剩多久，直接換一張新的（Google 回 401 說存的那張不能用時）。
 /// 呼叫 API 請用 `with_token`，不要自己拿一張一直用。
 fn fresh_token(app: &AppHandle, settings: &Settings, force: bool) -> Result<String, String> {
+    let st = app.state::<YoutubeState>();
+    let _guard = st.file_lock.lock().unwrap();
     let mut t = load_token(app).ok_or("還沒登入 YouTube")?;
     if t.expired {
         return Err(format!("{EXPIRED}，請按「重新登入」"));
@@ -201,11 +238,18 @@ fn fresh_token(app: &AppHandle, settings: &Settings, force: bool) -> Result<Stri
 
 /// 呼叫 YouTube API：每次都拿目前有效的 token；回 401（token 過期或失效）就換一張新的再試一次。
 /// 11/20 第三段：傳完影片後設縮圖等了一陣子，接著加播放清單時 token 剛好過期，三個清單都 401。
-fn with_token<T>(app: &AppHandle, settings: &Settings, call: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
+fn with_token<T>(
+    app: &AppHandle,
+    settings: &Settings,
+    call: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
     retry_on_401(|force| fresh_token(app, settings, force), call)
 }
 
-fn retry_on_401<T>(mut token: impl FnMut(bool) -> Result<String, String>, mut call: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
+fn retry_on_401<T>(
+    mut token: impl FnMut(bool) -> Result<String, String>,
+    mut call: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
     match call(&token(false)?) {
         Err(e) if e.starts_with("HTTP 401") => call(&token(true)?),
         r => r,
@@ -220,14 +264,20 @@ fn channel_title(token: &str) -> Result<String, String> {
             .call()
             .map_err(http_err)?,
     )?;
-    Ok(v["items"][0]["snippet"]["title"].as_str().unwrap_or("（這個帳號沒有頻道）").to_string())
+    Ok(v["items"][0]["snippet"]["title"]
+        .as_str()
+        .unwrap_or("（這個帳號沒有頻道）")
+        .to_string())
 }
 
 /// 開瀏覽器登入 Google，等本機回呼拿到授權碼，換成 refresh token 存起來。回傳頻道名稱。
 fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<String, String> {
     check_client(settings)?;
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let redirect = format!("http://127.0.0.1:{}", listener.local_addr().map_err(|e| e.to_string())?.port());
+    let redirect = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().map_err(|e| e.to_string())?.port()
+    );
     let state = random_state();
     let url = format!(
         // select_account：每次都讓使用者選帳號，品牌帳戶（例如「關鍵時刻」頻道）才選得到、也能換帳號
@@ -236,7 +286,10 @@ fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<St
         enc(&redirect),
         enc(SCOPE)
     );
-    std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(|e| format!("開不了瀏覽器：{e}"))?;
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn()
+        .map_err(|e| format!("開不了瀏覽器：{e}"))?;
 
     // 等瀏覽器回來（最多 5 分鐘）；其他請求（favicon 之類）略過
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -261,13 +314,23 @@ fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<St
         let _ = BufReader::new(&stream).read_line(&mut line);
         let target = line.split_whitespace().nth(1).unwrap_or("");
         let query = target.split_once('?').map_or("", |q| q.1);
-        let params: HashMap<String, String> = query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), dec(v))).collect();
+        let params: HashMap<String, String> = query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), dec(v)))
+            .collect();
         if !params.contains_key("code") && !params.contains_key("error") {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
             continue;
         }
         let ok = params.contains_key("code") && params.get("state") == Some(&state);
-        let body = if ok { "授權完成，可以關掉這個分頁回到關鍵標題工具。" } else { "授權沒有完成，請回到關鍵標題工具再試一次。" };
+        let body = if ok {
+            "授權完成，可以關掉這個分頁回到關鍵標題工具。"
+        } else {
+            "授權沒有完成，請回到關鍵標題工具再試一次。"
+        };
         let page = format!("<!doctype html><meta charset=\"utf-8\"><title>關鍵標題工具</title><p style=\"font:18px sans-serif;margin:40px\">{body}</p>");
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
         break params;
@@ -288,13 +351,21 @@ fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<St
     ])?;
     let refresh = v["refresh_token"].as_str().unwrap_or_default().to_string();
     if refresh.is_empty() {
-        return Err("Google 沒有給 refresh token，請到 Google 帳號的第三方存取移除本工具後再登入".into());
+        return Err(
+            "Google 沒有給 refresh token，請到 Google 帳號的第三方存取移除本工具後再登入".into(),
+        );
     }
     let access = v["access_token"].as_str().unwrap_or_default().to_string();
     let channel = channel_title(&access)?;
     save_token(
         app,
-        &Token { refresh_token: refresh, access_token: access, expires_at: now() + v["expires_in"].as_u64().unwrap_or(3600), channel: channel.clone(), expired: false },
+        &Token {
+            refresh_token: refresh,
+            access_token: access,
+            expires_at: now() + v["expires_in"].as_u64().unwrap_or(3600),
+            channel: channel.clone(),
+            expired: false,
+        },
     )?;
     Ok(channel)
 }
@@ -310,18 +381,34 @@ pub struct AccountStatus {
 #[tauri::command]
 pub fn yt_account(app: AppHandle) -> AccountStatus {
     match load_token(&app) {
-        Some(t) => AccountStatus { logged_in: !t.expired, channel: t.channel, expired: t.expired },
-        None => AccountStatus { logged_in: false, channel: String::new(), expired: false },
+        Some(t) => AccountStatus {
+            logged_in: !t.expired,
+            channel: t.channel,
+            expired: t.expired,
+        },
+        None => AccountStatus {
+            logged_in: false,
+            channel: String::new(),
+            expired: false,
+        },
     }
 }
 
 #[tauri::command]
 pub async fn yt_login(app: AppHandle, settings: Settings) -> Result<String, String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Some(prev) = app.state::<YoutubeState>().login_cancel.lock().unwrap().replace(cancel.clone()) {
+    if let Some(prev) = app
+        .state::<YoutubeState>()
+        .login_cancel
+        .lock()
+        .unwrap()
+        .replace(cancel.clone())
+    {
         prev.store(true, Ordering::SeqCst);
     }
-    tauri::async_runtime::spawn_blocking(move || login(&app, &settings, &cancel)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || login(&app, &settings, &cancel))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -349,7 +436,10 @@ pub fn yt_full_meta(text: String) -> Option<VideoMeta> {
 #[tauri::command]
 pub fn yt_uploaded(app: AppHandle, paths: Vec<String>) -> HashMap<String, String> {
     let done = load_uploads(&app);
-    paths.into_iter().filter_map(|p| Some((p.clone(), done.get(&upload_key(&p)?)?.clone()))).collect()
+    paths
+        .into_iter()
+        .filter_map(|p| Some((p.clone(), done.get(&upload_key(&p)?)?.clone())))
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -362,17 +452,35 @@ pub struct VideoState {
 
 /// 這些影片在 YouTube 上現在的狀態（每 50 支一次查詢，1 個配額單位）
 #[tauri::command]
-pub async fn yt_video_states(app: AppHandle, settings: Settings, ids: Vec<String>) -> Result<HashMap<String, VideoState>, String> {
+pub async fn yt_video_states(
+    app: AppHandle,
+    settings: Settings,
+    ids: Vec<String>,
+) -> Result<HashMap<String, VideoState>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut out: HashMap<String, VideoState> = ids.iter().map(|id| (id.clone(), VideoState { privacy: None, publish_at: None })).collect();
+        let mut out: HashMap<String, VideoState> = ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    VideoState {
+                        privacy: None,
+                        publish_at: None,
+                    },
+                )
+            })
+            .collect();
         for chunk in ids.chunks(50) {
             let v = with_token(&app, &settings, |token| {
                 json(
-                    ureq::get(&format!("https://www.googleapis.com/youtube/v3/videos?part=status&id={}", enc(&chunk.join(","))))
-                        .set("Authorization", &format!("Bearer {token}"))
-                        .timeout(Duration::from_secs(30))
-                        .call()
-                        .map_err(http_err)?,
+                    ureq::get(&format!(
+                        "https://www.googleapis.com/youtube/v3/videos?part=status&id={}",
+                        enc(&chunk.join(","))
+                    ))
+                    .set("Authorization", &format!("Bearer {token}"))
+                    .timeout(Duration::from_secs(30))
+                    .call()
+                    .map_err(http_err)?,
                 )
             })?;
             for item in v["items"].as_array().into_iter().flatten() {
@@ -395,11 +503,18 @@ pub async fn yt_video_states(app: AppHandle, settings: Settings, ids: Vec<String
 /// 在瀏覽器開 Studio 的影片編輯頁（補片尾、中插、確認版權、發布）
 #[tauri::command]
 pub fn yt_open(video_id: String) -> Result<(), String> {
-    if !video_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !video_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err("影片 ID 不對".into());
     }
     let url = format!("https://studio.youtube.com/video/{video_id}/edit");
-    std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map(|_| ()).map_err(|e| format!("開不了瀏覽器：{e}"))
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("開不了瀏覽器：{e}"))
 }
 
 #[tauri::command]
@@ -430,9 +545,16 @@ const THUMB_MAX: u64 = 2 * 1024 * 1024;
 fn set_thumbnail(token: &str, video_id: &str, path: &str) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("讀不到縮圖：{e}"))?;
     if bytes.len() as u64 > THUMB_MAX {
-        return Err(format!("縮圖 {:.1} MB，超過 YouTube 的 2 MB 上限", bytes.len() as f64 / 1048576.0));
+        return Err(format!(
+            "縮圖 {:.1} MB，超過 YouTube 的 2 MB 上限",
+            bytes.len() as f64 / 1048576.0
+        ));
     }
-    let mime = if path.to_lowercase().ends_with(".png") { "image/png" } else { "image/jpeg" };
+    let mime = if path.to_lowercase().ends_with(".png") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
     ureq::post(&format!("https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={video_id}&uploadType=media"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", mime)
@@ -454,7 +576,13 @@ fn add_to_playlist(token: &str, video_id: &str, playlist_id: &str) -> Result<(),
 }
 
 /// 影片傳好後：設縮圖、加播放清單。失敗不算上傳失敗，回傳要提醒的事
-fn finish(app: &AppHandle, settings: &Settings, video_id: &str, thumbnail: Option<&str>, playlist_ids: &[String]) -> Vec<String> {
+fn finish(
+    app: &AppHandle,
+    settings: &Settings,
+    video_id: &str,
+    thumbnail: Option<&str>,
+    playlist_ids: &[String],
+) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(t) = thumbnail.filter(|t| !t.is_empty()) {
         // 剛傳完的影片偶爾還查不到（404），等一下再試
@@ -519,7 +647,12 @@ pub async fn yt_playlists(app: AppHandle, settings: Settings) -> Result<Vec<Play
 }
 
 #[tauri::command]
-pub fn yt_upload(app: AppHandle, state: State<YoutubeState>, settings: Settings, req: UploadRequest) -> Result<(), String> {
+pub fn yt_upload(
+    app: AppHandle,
+    state: State<YoutubeState>,
+    settings: Settings,
+    req: UploadRequest,
+) -> Result<(), String> {
     check_client(&settings)?;
     if load_token(&app).ok_or("還沒登入 YouTube")?.expired {
         return Err(format!("{EXPIRED}，請按「重新登入」"));
@@ -541,32 +674,136 @@ pub fn yt_upload(app: AppHandle, state: State<YoutubeState>, settings: Settings,
     let app2 = app.clone();
     std::thread::spawn(move || {
         let (n, path) = (req.n, req.path.clone());
-        let emit = |state: &'static str, progress: f64, video_id: Option<String>, error: Option<String>, warning: Option<String>| {
-            let _ = app2.emit("yt-upload", UploadEvent { n, path: path.clone(), state, progress, video_id, error, warning });
+        // 無論正常結束或 panic 都一定釋放段號與上傳名額，不會永久卡在「已經在上傳」
+        struct CancelGuard {
+            app: AppHandle,
+            n: usize,
+            has_slot: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                let st = self.app.state::<YoutubeState>();
+                if self.has_slot {
+                    let (lock, cv) = &st.upload_slots;
+                    let mut active = lock.lock().unwrap();
+                    *active = active.saturating_sub(1);
+                    cv.notify_one();
+                }
+                st.cancels.lock().unwrap().remove(&self.n);
+            }
+        }
+        let mut guard = CancelGuard {
+            app: app2.clone(),
+            n,
+            has_slot: false,
+        };
+        let emit = |state: &'static str,
+                    progress: f64,
+                    video_id: Option<String>,
+                    error: Option<String>,
+                    warning: Option<String>| {
+            let _ = app2.emit(
+                "yt-upload",
+                UploadEvent {
+                    n,
+                    path: path.clone(),
+                    state,
+                    progress,
+                    video_id,
+                    error,
+                    warning,
+                },
+            );
         };
         emit("uploading", 0.0, None, None, None);
-        match upload(&app2, &settings, &req, &cancel, &|p| emit("uploading", p, None, None, None)) {
+        // 排隊取得上傳名額（最多同時 2 支，等候期間每 250ms 檢查取消）
+        {
+            let st = app2.state::<YoutubeState>();
+            let (lock, cv) = &st.upload_slots;
+            let mut active = lock.lock().unwrap();
+            while *active >= MAX_CONCURRENT_UPLOADS {
+                if cancel.load(Ordering::SeqCst) {
+                    emit("canceled", 0.0, None, None, None);
+                    return;
+                }
+                let (g, _) = cv.wait_timeout(active, Duration::from_millis(250)).unwrap();
+                active = g;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                emit("canceled", 0.0, None, None, None);
+                return;
+            }
+            *active += 1;
+            guard.has_slot = true;
+        }
+        match upload(&app2, &settings, &req, &cancel, &|p| {
+            emit("uploading", p, None, None, None)
+        }) {
             Ok(id) => {
                 if let Some(key) = upload_key(&path) {
+                    let st = app2.state::<YoutubeState>();
+                    let _flock = st.file_lock.lock().unwrap();
                     let mut done = load_uploads(&app2);
                     done.insert(key, id.clone());
-                    if let (Ok(p), Ok(json)) = (config_file(&app2, "youtube_uploads.json"), serde_json::to_string_pretty(&done)) {
+                    if let (Ok(p), Ok(json)) = (
+                        config_file(&app2, "youtube_uploads.json"),
+                        serde_json::to_string_pretty(&done),
+                    ) {
                         let _ = std::fs::write(p, json);
                     }
                 }
-                let warnings = finish(&app2, &settings, &id, req.thumbnail.as_deref(), &req.playlist_ids);
-                emit("done", 1.0, Some(id), None, (!warnings.is_empty()).then(|| warnings.join("；")));
+                let warnings = finish(
+                    &app2,
+                    &settings,
+                    &id,
+                    req.thumbnail.as_deref(),
+                    &req.playlist_ids,
+                );
+                emit(
+                    "done",
+                    1.0,
+                    Some(id),
+                    None,
+                    (!warnings.is_empty()).then(|| warnings.join("；")),
+                );
             }
             Err(_) if cancel.load(Ordering::SeqCst) => emit("canceled", 0.0, None, None, None),
             Err(e) => emit("failed", 0.0, None, Some(e), None),
         }
-        app2.state::<YoutubeState>().cancels.lock().unwrap().remove(&n);
     });
     Ok(())
 }
 
-/// 可續傳上傳：先開一個上傳工作階段，再一塊一塊送；斷線就問伺服器收到哪裡、從那裡接著送。
-fn upload(app: &AppHandle, settings: &Settings, req: &UploadRequest, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<String, String> {
+fn build_upload_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(UPLOAD_IO_TIMEOUT)
+        .timeout_write(UPLOAD_IO_TIMEOUT)
+        .build()
+}
+
+/// 可被取消的等待（每 250ms 檢查一次取消旗標，按取消不會卡著等退避時間）
+fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
+    cancel.load(Ordering::SeqCst)
+}
+
+/// 可續傳上傳：先開一個上傳工作階段，再一塊一塊送；斷線就重建連線問伺服器收到哪裡、從那裡接著送。
+fn upload(
+    app: &AppHandle,
+    settings: &Settings,
+    req: &UploadRequest,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(f64),
+) -> Result<String, String> {
     let mut file = std::fs::File::open(&req.path).map_err(|e| e.to_string())?;
     let total = file.metadata().map_err(|e| e.to_string())?.len();
     let tags = youtube::parse_tags(&req.tags);
@@ -590,7 +827,7 @@ fn upload(app: &AppHandle, settings: &Settings, req: &UploadRequest, cancel: &At
         },
         "status": { "privacyStatus": "private", "selfDeclaredMadeForKids": false },
     });
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(30)).timeout_read(Duration::from_secs(300)).timeout_write(Duration::from_secs(300)).build();
+    let mut agent = build_upload_agent();
 
     let session = with_token(app, settings, |token| {
         agent
@@ -617,26 +854,42 @@ fn upload(app: &AppHandle, settings: &Settings, req: &UploadRequest, cancel: &At
         }
         let end = (offset + CHUNK).min(total);
         buf.clear();
-        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        (&mut file).take(end - offset).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        (&mut file)
+            .take(end - offset)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
         let token = fresh_token(app, settings, last_401)?;
         last_401 = false;
         let resp = agent
             .put(&session)
             .set("Authorization", &format!("Bearer {token}"))
             .set("Content-Type", "video/mp4")
-            .set("Content-Range", &format!("bytes {offset}-{}/{total}", end - 1))
+            .set(
+                "Content-Range",
+                &format!("bytes {offset}-{}/{total}", end - 1),
+            )
             .send_bytes(&buf);
         let next = match resp {
             Ok(r) if r.status() == 200 || r.status() == 201 => {
                 let v: serde_json::Value = json(r)?;
                 progress(1.0);
-                return v["id"].as_str().map(str::to_string).ok_or_else(|| "YouTube 沒有回傳影片 ID".to_string());
+                return v["id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| "YouTube 沒有回傳影片 ID".to_string());
             }
             Ok(r) if r.status() == 308 => Ok(received(&r)),
             Ok(r) => Err(format!("HTTP {}", r.status())),
-            Err(ureq::Error::Status(404 | 410, _)) => return Err("上傳工作階段過期，請重新上傳".into()),
-            Err(ureq::Error::Status(code, r)) if code < 500 && code != 401 && code != 408 && code != 429 => return Err(http_err(ureq::Error::Status(code, r))),
+            Err(ureq::Error::Status(404 | 410, _)) => {
+                return Err("上傳工作階段過期，請重新上傳".into())
+            }
+            Err(ureq::Error::Status(code, r))
+                if code < 500 && code != 401 && code != 408 && code != 429 =>
+            {
+                return Err(http_err(ureq::Error::Status(code, r)))
+            }
             Err(e) => {
                 last_401 = matches!(e, ureq::Error::Status(401, _));
                 Err(http_err(e))
@@ -653,18 +906,33 @@ fn upload(app: &AppHandle, settings: &Settings, req: &UploadRequest, cancel: &At
                 if failures > 8 {
                     return Err(format!("上傳一直失敗：{e}"));
                 }
-                std::thread::sleep(Duration::from_secs(2u64.pow(failures.min(6))));
-                // 問伺服器實際收到哪裡
+                if sleep_cancelable(Duration::from_secs(2u64.pow(failures.min(5))), cancel) {
+                    return Err("已取消".into());
+                }
+                // 重建全新 HTTP 連線池：丟掉可能已半死的 keep-alive TCP 連線再查伺服器進度
+                agent = build_upload_agent();
                 let token = fresh_token(app, settings, last_401)?;
-                if let Ok(r) = agent.put(&session).set("Authorization", &format!("Bearer {token}")).set("Content-Range", &format!("bytes */{total}")).send_bytes(&[]) {
-                    match r.status() {
-                        200 | 201 => {
-                            let v: serde_json::Value = json(r)?;
-                            return v["id"].as_str().map(str::to_string).ok_or_else(|| "YouTube 沒有回傳影片 ID".to_string());
-                        }
-                        308 => offset = received(&r),
-                        _ => {}
+                last_401 = false;
+                match agent
+                    .put(&session)
+                    .set("Authorization", &format!("Bearer {token}"))
+                    .set("Content-Range", &format!("bytes */{total}"))
+                    .send_bytes(&[])
+                {
+                    Ok(r) if r.status() == 200 || r.status() == 201 => {
+                        let v: serde_json::Value = json(r)?;
+                        progress(1.0);
+                        return v["id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "YouTube 沒有回傳影片 ID".to_string());
                     }
+                    Ok(r) if r.status() == 308 => offset = received(&r),
+                    Err(ureq::Error::Status(404 | 410, _)) => {
+                        return Err("上傳工作階段過期，請重新上傳".into())
+                    }
+                    Err(ureq::Error::Status(401, _)) => last_401 = true,
+                    _ => {}
                 }
             }
         }
@@ -673,7 +941,10 @@ fn upload(app: &AppHandle, settings: &Settings, req: &UploadRequest, cancel: &At
 
 /// 308 回應的 `Range: bytes=0-12345` → 下一個要送的位置（沒有 Range＝什麼都還沒收到）
 fn received(r: &ureq::Response) -> u64 {
-    r.header("Range").and_then(|v| v.rsplit('-').next()).and_then(|n| n.trim().parse::<u64>().ok()).map_or(0, |n| n + 1)
+    r.header("Range")
+        .and_then(|v| v.rsplit('-').next())
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .map_or(0, |n| n + 1)
 }
 
 #[cfg(test)]
@@ -688,7 +959,11 @@ mod tests {
         let r = retry_on_401(
             |force| {
                 asked.push(force);
-                Ok(if force { "new".to_string() } else { "old".to_string() })
+                Ok(if force {
+                    "new".to_string()
+                } else {
+                    "old".to_string()
+                })
             },
             |t| {
                 calls.push(t.to_string());
@@ -704,27 +979,50 @@ mod tests {
         assert_eq!(calls, ["old", "new"]);
         // 不是 401 的錯不重試
         let mut n = 0;
-        let r: Result<(), String> = retry_on_401(|_| Ok("t".to_string()), |_| {
-            n += 1;
-            Err("HTTP 403：quota".into())
-        });
+        let r: Result<(), String> = retry_on_401(
+            |_| Ok("t".to_string()),
+            |_| {
+                n += 1;
+                Err("HTTP 403：quota".into())
+            },
+        );
         assert_eq!((r, n), (Err("HTTP 403：quota".to_string()), 1));
         // 新 token 也 401 就回傳錯誤，只重試一次
         let mut n = 0;
-        let r: Result<(), String> = retry_on_401(|_| Ok("t".to_string()), |_| {
-            n += 1;
-            Err("HTTP 401：x".into())
-        });
+        let r: Result<(), String> = retry_on_401(
+            |_| Ok("t".to_string()),
+            |_| {
+                n += 1;
+                Err("HTTP 401：x".into())
+            },
+        );
         assert!(r.is_err() && n == 2);
         // refresh token 本身失效（要重新登入）時直接回傳那個錯
-        assert_eq!(retry_on_401(|_| Err::<String, _>("YouTube 登入已過期".to_string()), |_| Ok(1)), Err("YouTube 登入已過期".to_string()));
+        assert_eq!(
+            retry_on_401(
+                |_| Err::<String, _>("YouTube 登入已過期".to_string()),
+                |_| Ok(1)
+            ),
+            Err("YouTube 登入已過期".to_string())
+        );
     }
 
     #[test]
     fn url_encoding_round_trip() {
         let s = "4/0AbC-d_e.f~g h+i/j?k=l&m";
         assert_eq!(dec(&enc(s)), s);
-        assert_eq!(enc("http://127.0.0.1:5000"), "http%3A%2F%2F127.0.0.1%3A5000");
+        assert_eq!(
+            enc("http://127.0.0.1:5000"),
+            "http%3A%2F%2F127.0.0.1%3A5000"
+        );
         assert_eq!(dec("4%2F0Ab"), "4/0Ab");
+    }
+
+    #[test]
+    fn cancelable_sleep_exits_immediately_when_canceled() {
+        let cancel = AtomicBool::new(true);
+        let t = Instant::now();
+        assert!(sleep_cancelable(Duration::from_secs(10), &cancel));
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }
