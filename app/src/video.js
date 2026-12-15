@@ -877,7 +877,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
       lastOutputKey = renderKey;
       lastOutputStamp = Date.now();
       progress.value = 1;
-      const mode = result.fast ? "快速模式，畫面未重新編碼" : encoderName;
+      const mode = result.fast ? "快速模式，畫面未重新編碼" : result.smart ? "聰明直拷（僅重編閃白與裁切處）" : encoderName;
       status.textContent = `✓ 完成（${mode}，花了 ${fmtTime((Date.now() - startedAt) / 1000)}）：${lastOutput}`;
       el("PreviewBtn").classList.remove("hidden");
       updatePreviewBtn();
@@ -1346,7 +1346,7 @@ const full = createPanel(
       if (usesCutAt(n)) {
         const f = segFlash[n];
         const c = f?.list[f.pick];
-        return !!c && Math.abs((store[item.key]?.end ?? 0) - (c.cut - 0.005)) > 0.001;
+        return !!c && Math.abs((store[item.key]?.end ?? 0) - c.cut) > 0.001;
       }
       return segTrim[n].manualEnd != null;
     },
@@ -1475,7 +1475,7 @@ function renderFlashUi(n) {
     return;
   }
   const c = f.list[f.pick];
-  box.innerHTML = `<span class="flash-pill">偵測到閃白 ${fmtPrecise(c.peak)}${f.list.length > 1 ? `（第 ${f.pick + 1} 個）` : ""}，切在前一格乾淨畫面</span>
+  box.innerHTML = `<span class="flash-pill">偵測到閃白 ${fmtPrecise(c.peak)}${f.list.length > 1 ? `（第 ${f.pick + 1} 個）` : ""}，切在閃白中心（保留完整尾音）</span>
     ${btn("show", "微調切點", "看切點前最後一格和接上來的第一格，可以逐格移動切點")}
     ${prev}${btn("next", "下一個 ▶", "抓錯了：從這個閃白之後繼續往後找")}`;
 }
@@ -1486,8 +1486,8 @@ function useFlashCandidate(n, i) {
   if (!c) return;
   f.pick = i;
   f.state = "found";
-  // 切點落在乾淨那格和第一格變亮的畫面之間，乾淨那格是最後一格
-  const end = c.cut - 0.005;
+  // 切點落在閃白中心（開始變亮與淡出結束的中間），讓前一段尾音完整播完，後面全集疊加閃白時直接接白色
+  const end = c.cut;
   const text = fmtPrecise(end);
   segTrim[n].text = text;
   segTrim[n].auto = { text, end };

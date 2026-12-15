@@ -87,7 +87,7 @@ pub fn plan(spec: &RenderSpec, media: &[Media]) -> Option<Vec<Part>> {
                     from: h,
                     to: e,
                 });
-                if e < m.frames {
+                if e < effective_end_frame(clip, m, fd) || clip.is_end_trimmed() {
                     run.push(RunPart {
                         clip: c,
                         from: Some(e),
@@ -111,8 +111,18 @@ pub fn plan(spec: &RenderSpec, media: &[Media]) -> Option<Vec<Part>> {
         .then_some(parts)
 }
 
+/// 裁切尾巴的素材有效結尾格數（沒裁切時等於 `m.frames`）
+fn effective_end_frame(clip: &Clip, m: &Media, fd: f64) -> u64 {
+    if clip.is_end_trimmed() {
+        ((clip.trim_end() / fd).floor().max(0.0) as u64).min(m.frames)
+    } else {
+        m.frames
+    }
+}
+
 /// 這支素材可以直接複製的範圍 [h, e)：前面有閃白就從閃白後第一個關鍵格開始，
-/// 後面有閃白就停在閃白前最後一個關鍵格
+/// 後面有閃白或有結尾裁切（例如全集砍片尾 promo／閃白切點）就停在結尾前最後一個關鍵格，
+/// 只重新編碼尾巴一小段，前面 98% 直接複製
 fn copy_range(
     clip: &Clip,
     m: &Media,
@@ -121,7 +131,11 @@ fn copy_range(
     safe: f64,
     fd: f64,
 ) -> Option<(u64, u64)> {
-    if !m.copyable || clip.is_trimmed() || m.frames == 0 || !m.keyframes.contains(&0) {
+    if !m.copyable || clip.is_start_trimmed() || m.frames == 0 || !m.keyframes.contains(&0) {
+        return None;
+    }
+    let end_frame = effective_end_frame(clip, m, fd);
+    if end_frame == 0 {
         return None;
     }
     let h = if flash_in {
@@ -130,14 +144,14 @@ fn copy_range(
         0
     };
     // 閃白接進來的：整支重編時它是閃白濾鏡輸出的一段，最後一格可能被調幀率的濾鏡吃掉；
-    // 尾巴一定重編，才能照樣少那一格（吃不吃由 app 從開頭的閃白小段試做量）
-    let e = if flash_out || flash_in {
+    // 尾巴有閃白或有結尾裁切時一定重編尾巴，確保切點精準到格
+    let e = if flash_out || flash_in || clip.is_end_trimmed() {
         *m.keyframes
             .iter()
             .rev()
-            .find(|&&k| k < m.frames && (m.frames - k) as f64 * fd >= safe)?
+            .find(|&&k| k < end_frame && (end_frame - k) as f64 * fd >= safe)?
     } else {
-        m.frames
+        end_frame
     };
     (h < e).then_some((h, e))
 }
@@ -510,12 +524,15 @@ pub struct StreamInfo {
     pub encoder: String,
     /// SPS／PPS 的雜湊：一樣才能直接接在同一個檔裡
     pub extradata_hash: String,
+    /// 色彩空間與範圍（`bt709`／`tv`；空字串＝未標註，舊版 NVENC 產出）
+    pub color_space: String,
+    pub color_range: String,
 }
 
 pub fn stream_probe_args(path: &str) -> Vec<String> {
     let mut args = strings(&[
         "-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5", "-show_entries",
-        "stream=codec_name,width,height,pix_fmt,r_frame_rate,time_base,start_time,nb_frames,extradata_hash:stream_tags=encoder",
+        "stream=codec_name,width,height,pix_fmt,color_space,color_range,r_frame_rate,time_base,start_time,nb_frames,extradata_hash:stream_tags=encoder",
         "-of", "json",
     ]);
     args.push(path.to_string());
@@ -534,6 +551,8 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
         width: Option<u32>,
         height: Option<u32>,
         pix_fmt: Option<String>,
+        color_space: Option<String>,
+        color_range: Option<String>,
         r_frame_rate: Option<String>,
         time_base: Option<String>,
         start_time: Option<String>,
@@ -556,6 +575,8 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
         start: s.start_time.and_then(|n| n.parse().ok()).unwrap_or(0.0),
         encoder: s.tags.get("encoder").cloned().unwrap_or_default(),
         extradata_hash: s.extradata_hash.unwrap_or_default(),
+        color_space: s.color_space.unwrap_or_default(),
+        color_range: s.color_range.unwrap_or_default(),
     })
 }
 
@@ -564,6 +585,30 @@ pub fn keyframe_probe_args(path: &str, duration: f64) -> Vec<String> {
     let tail = (duration - KEYFRAME_WINDOW_SECS).max(0.0);
     let mut args = strings(&["-v", "error", "-select_streams", "v:0", "-read_intervals"]);
     args.push(format!("%+{},{}%", secs(KEYFRAME_WINDOW_SECS), secs(tail)));
+    args.extend(strings(&[
+        "-show_entries",
+        "packet=pts,flags",
+        "-of",
+        "csv=p=0",
+    ]));
+    args.push(path.to_string());
+    args
+}
+
+/// 同 [`keyframe_probe_args`]，但若素材有結尾裁切（`used_end < duration`），
+/// 改讀「開頭 30 秒」與「裁切結尾前 30 秒」，免讀後面被砍掉的 promo／YT 片段
+pub fn keyframe_probe_args_for(path: &str, used_end: f64, duration: f64) -> Vec<String> {
+    if used_end >= duration {
+        return keyframe_probe_args(path, duration);
+    }
+    let tail = (used_end - KEYFRAME_WINDOW_SECS).max(0.0);
+    let mut args = strings(&["-v", "error", "-select_streams", "v:0", "-read_intervals"]);
+    args.push(format!(
+        "%+{},{tail}%+{w}",
+        secs(KEYFRAME_WINDOW_SECS),
+        tail = secs(tail),
+        w = secs(KEYFRAME_WINDOW_SECS)
+    ));
     args.extend(strings(&[
         "-show_entries",
         "packet=pts,flags",
@@ -606,7 +651,7 @@ pub fn is_copyable(
     reference: &StreamInfo,
     spec: &RenderSpec,
 ) -> bool {
-    !clip.is_trimmed()
+    !clip.is_start_trimmed()
         && info.codec == "h264"
         && info.width == spec.width
         && info.height == spec.height
@@ -856,10 +901,10 @@ mod tests {
             ..media(1000)
         };
         assert_eq!(plan(&s, &[no.clone(), Media { frames: 900, ..no }]), None);
-        // 剪過頭尾的素材也不能直接複製
+        // 剪過開頭的素材不能直接複製（只剪結尾的改由 end_trimmed_clip_copies_body_and_reencodes_tail 驗證）
         let mut trimmed = s.clone();
         trimmed.clips[0].start = Some(1.0);
-        trimmed.clips[1].end = Some(20.0);
+        trimmed.clips[1].start = Some(1.0);
         assert_eq!(plan(&trimmed, &[media(1000), media(900)]), None);
     }
 
@@ -1145,5 +1190,85 @@ mod tests {
         assert!(args.contains(&"-vn".to_string()));
         let mf = audio_args_with_codec(&s, "aac_mf", "audio.m4a");
         assert!(mf.windows(2).any(|w| w == ["-c:a", "aac_mf"]));
+    }
+
+    #[test]
+    fn end_trimmed_clip_copies_body_and_reencodes_tail() {
+        // 模擬影片頁全集：2000 格素材只用到 1500 格（砍掉後面 500 格 promo）
+        let mut c1 = clip("1.mp4", 2000, Join::Flash);
+        c1.end = Some(1500.0 * FD);
+        let mut c2 = clip("2.mp4", 2000, Join::Flash);
+        c2.end = Some(1500.0 * FD);
+        let s = spec(vec![c1, c2]);
+        let kf = vec![0, 250, 500, 750, 1000, 1250, 1400, 1500, 1750];
+        let media = vec![
+            Media {
+                frames: 2000,
+                keyframes: kf.clone(),
+                copyable: true,
+            },
+            Media {
+                frames: 2000,
+                keyframes: kf,
+                copyable: true,
+            },
+        ];
+        let parts = plan(&s, &media).expect("結尾裁切的素材應可直接複製前半段");
+        assert_eq!(
+            parts,
+            vec![
+                Part::Copy {
+                    clip: 0,
+                    from: 0,
+                    to: 1400,
+                },
+                Part::Run(vec![
+                    RunPart {
+                        clip: 0,
+                        from: Some(1400),
+                        to: None,
+                    },
+                    RunPart {
+                        clip: 1,
+                        from: None,
+                        to: Some(250),
+                    },
+                ]),
+                Part::Copy {
+                    clip: 1,
+                    from: 250,
+                    to: 1400,
+                },
+                Part::Run(vec![RunPart {
+                    clip: 1,
+                    from: Some(1400),
+                    to: None,
+                }]),
+            ]
+        );
+        // 確認開頭有裁切的素材不會直接複製
+        let mut start_trimmed = clip("3.mp4", 2000, Join::Flash);
+        start_trimmed.start = Some(10.0);
+        let info = StreamInfo {
+            codec: "h264".into(),
+            width: 1920,
+            height: 1080,
+            pix_fmt: "yuv420p".into(),
+            frame_rate: "30000/1001".into(),
+            time_base: "1/30000".into(),
+            frames: 2000,
+            start: 0.0,
+            encoder: "Lavc61.19.101 h264_nvenc".into(),
+            extradata_hash: "MD5:aaaa".into(),
+            color_space: "bt709".into(),
+            color_range: "tv".into(),
+        };
+        assert!(!is_copyable(&start_trimmed, &info, &info, &s));
+        assert!(is_copyable(&s.clips[0], &info, &info, &s));
+
+        let probe = keyframe_probe_args_for("1.mp4", 50.0, 100.0);
+        assert!(probe
+            .windows(2)
+            .any(|w| w == ["-read_intervals", "%+30,20%+30"]));
     }
 }

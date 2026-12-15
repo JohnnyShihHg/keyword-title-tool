@@ -58,7 +58,7 @@ impl Clip {
         self.start.unwrap_or(0.0).clamp(0.0, self.duration)
     }
 
-    fn trim_end(&self) -> f64 {
+    pub fn trim_end(&self) -> f64 {
         self.end.unwrap_or(self.duration).clamp(0.0, self.duration)
     }
 
@@ -67,8 +67,16 @@ impl Clip {
         (self.trim_end() - self.trim_start()).max(0.0)
     }
 
+    pub(crate) fn is_start_trimmed(&self) -> bool {
+        self.trim_start() > 0.0
+    }
+
+    pub(crate) fn is_end_trimmed(&self) -> bool {
+        self.trim_end() < self.duration
+    }
+
     pub(crate) fn is_trimmed(&self) -> bool {
-        self.trim_start() > 0.0 || self.trim_end() < self.duration
+        self.is_start_trimmed() || self.is_end_trimmed()
     }
 }
 
@@ -125,7 +133,7 @@ impl Encoder {
     fn quality_args(self) -> &'static [&'static str] {
         match self {
             Encoder::X264 => &["-preset", "veryfast", "-crf", "20"],
-            Encoder::Nvenc => &["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+            Encoder::Nvenc => &["-preset", "p2", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
             Encoder::Qsv => &["-preset", "medium", "-global_quality", "21"],
             Encoder::Amf => &[
                 "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22",
@@ -226,6 +234,14 @@ pub fn output_duration(spec: &RenderSpec) -> f64 {
 /// 每段先統一成相同解析度、幀率、像素格式、聲音格式，再用 `xfade=fadewhite`
 /// 和 `acrossfade` 串起來。沒有聲音的素材補一段等長靜音，避免 acrossfade 斷掉。
 pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
+    build_render_args_with_audio(spec, "aac")
+}
+
+/// 同 [`build_render_args`]，但可指定音訊編碼器（例如 Windows 上的 `aac_mf`）。
+pub fn build_render_args_with_audio(
+    spec: &RenderSpec,
+    audio_codec: &str,
+) -> Result<Vec<String>, String> {
     let ats: Vec<Option<String>> = plan(spec)
         .0
         .iter()
@@ -234,7 +250,7 @@ pub fn build_render_args(spec: &RenderSpec) -> Result<Vec<String>, String> {
     let mut enc = vec!["-c:v".to_string(), spec.encoder.codec().to_string()];
     enc.extend(strings(spec.encoder.quality_args()));
     enc.extend(["-pix_fmt".to_string(), spec.encoder.pix_fmt().to_string()]);
-    render_args(spec, &ats, true, &enc)
+    render_args_with_audio(spec, &ats, Some(audio_codec), &enc)
 }
 
 /// 每段聲音統一成 48k 立體聲（有增益就加上）；沒聲音的補等長靜音。`input` 是第幾個 `-i`
@@ -278,6 +294,16 @@ pub(crate) fn render_args(
     with_audio: bool,
     enc: &[String],
 ) -> Result<Vec<String>, String> {
+    render_args_with_audio(spec, ats, with_audio.then_some("aac"), enc)
+}
+
+fn render_args_with_audio(
+    spec: &RenderSpec,
+    ats: &[Option<String>],
+    audio_codec: Option<&str>,
+    enc: &[String],
+) -> Result<Vec<String>, String> {
+    let with_audio = audio_codec.is_some();
     if spec.clips.is_empty() {
         return Err("沒有任何影片".to_string());
     }
@@ -355,8 +381,8 @@ pub(crate) fn render_args(
         args.extend(["-map".into(), format!("[{a_last}]")]);
     }
     args.extend(enc.iter().cloned());
-    if with_audio {
-        args.extend(strings(&["-c:a", "aac", "-b:a", "192k"]));
+    if let Some(codec) = audio_codec {
+        args.extend(strings(&["-c:a", codec, "-b:a", "192k"]));
     } else {
         args.push("-an".into());
     }

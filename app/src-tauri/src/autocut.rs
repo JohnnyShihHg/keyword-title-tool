@@ -5927,6 +5927,94 @@ fn probe_stream(ffprobe: &Path, path: &str) -> Result<smart_render::StreamInfo, 
 }
 
 /// 只重編閃白附近、其他畫面直接複製（見 core 的 smart_render）。
+/// 舊版（v0.6.48 以前）段落成品未標註 bt709 色彩標籤且用 p5，重編小段時比對 reference 選用
+const SEG_NVENC_LEGACY: &[&str] = &[
+    "-c:v",
+    "h264_nvenc",
+    "-preset",
+    "p5",
+    "-b:v",
+    "12M",
+    "-pix_fmt",
+    "yuv420p",
+    "-r",
+    "30000/1001",
+];
+
+fn smart_nvenc_args(reference: &smart_render::StreamInfo) -> Vec<String> {
+    let base: &[&str] = if reference.color_space == "bt709" {
+        &SEG_NVENC
+    } else {
+        SEG_NVENC_LEGACY
+    };
+    let mut out: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    if reference.color_space == "bt709" {
+        out.extend(
+            [
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+    }
+    out
+}
+
+/// 給影片頁（video.rs）共用的聰明輸出取消把柄
+pub(crate) struct SmartCancel(Arc<Shared>);
+
+impl SmartCancel {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Shared::default()))
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.stop.store(true, Ordering::SeqCst);
+        let children: Vec<Child> = self
+            .0
+            .render_children
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for mut c in children {
+            let _ = c.kill();
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.stopped()
+    }
+}
+
+/// 給影片頁（video.rs）共用的聰明輸出：有閃白或結尾裁切時只重編接點附近，其餘畫面直接複製。
+/// Ok(false) 表示不適用，由呼叫端退回整支重編。
+pub(crate) fn smart_render_video(
+    cancel: &SmartCancel,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    spec: &RenderSpec,
+    work: &Path,
+    progress: &mut dyn FnMut(f64),
+) -> Result<bool, String> {
+    let r = smart_render(&|_| {}, &cancel.0, ffmpeg, ffprobe, spec, work, progress);
+    let _ = std::fs::remove_dir_all(work);
+    r
+}
+
+/// 供 video.rs 共用：Windows 優先使用硬體／系統內建 `aac_mf`。
+pub(crate) fn default_audio_codec() -> &'static str {
+    preferred_audio_codec()
+}
+
 /// Ok(false)＝不適用（例如各段不是顯示卡編的），照原本整支重編；Err＝做到一半失敗
 fn smart_render(
     log: &dyn Fn(String),
@@ -5937,27 +6025,48 @@ fn smart_render(
     work: &Path,
     progress: &mut dyn FnMut(f64),
 ) -> Result<bool, String> {
+    if spec.encoder != Encoder::Nvenc {
+        return Ok(false);
+    }
     let Some(fd) = smart_render::frame_secs(&spec.fps) else {
         return Ok(false);
     };
-    let Some(first) = spec.clips.first() else {
-        return Ok(false);
-    };
-    // 重編的小段用 SEG_NVENC：第一支（段落成品）也要是顯示卡編的，檔頭才對得上
-    let reference = probe_stream(ffprobe, &first.path)?;
-    if !reference.encoder.ends_with("h264_nvenc") {
+    if spec.clips.is_empty() {
         return Ok(false);
     }
-    let mut media = Vec::with_capacity(spec.clips.len());
+    // 預先探測全部素材規格，挑第一支符合目標解析度／幀率的 NVIDIA 編碼檔當參考基準
+    let mut infos = Vec::with_capacity(spec.clips.len());
     for clip in &spec.clips {
-        let info = probe_stream(ffprobe, &clip.path)?;
+        infos.push(probe_stream(ffprobe, &clip.path)?);
+    }
+    let Some(reference) = infos
+        .iter()
+        .find(|info| {
+            info.encoder.ends_with("h264_nvenc")
+                && info.codec == "h264"
+                && info.width == spec.width
+                && info.height == spec.height
+                && info.pix_fmt == "yuv420p"
+                && info.frame_rate == spec.fps
+                && !info.extradata_hash.is_empty()
+        })
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    let mut media = Vec::with_capacity(spec.clips.len());
+    for (clip, info) in spec.clips.iter().zip(&infos) {
         let mut m = smart_render::Media {
             frames: info.frames,
             ..Default::default()
         };
-        if smart_render::is_copyable(clip, &info, &reference, spec) {
+        if smart_render::is_copyable(clip, info, &reference, spec) {
             let out = command(ffprobe)
-                .args(smart_render::keyframe_probe_args(&clip.path, clip.duration))
+                .args(smart_render::keyframe_probe_args_for(
+                    &clip.path,
+                    clip.trim_end(),
+                    clip.duration,
+                ))
                 .output()
                 .map_err(|e| format!("無法執行 ffprobe：{e}"))?;
             if let Some(k) = smart_render::parse_keyframes(
@@ -6069,6 +6178,13 @@ fn smart_render(
                     t_split += t.elapsed().as_secs_f64();
                     let idx = usize::from(*from > 0);
                     let piece = work.join(format!("c{clip}_{idx}.mp4"));
+                    // 立刻刪掉不需要的頭／尾切片（例如被砍掉的 promo／YT 片段），省暫存空間
+                    for drop_idx in 0..=cuts.len() {
+                        if drop_idx != idx {
+                            let _ =
+                                std::fs::remove_file(work.join(format!("c{clip}_{drop_idx}.mp4")));
+                        }
+                    }
                     let got = probe_stream(ffprobe, &piece.display().to_string())?;
                     if got.frames != to - from || got.extradata_hash != reference.extradata_hash {
                         return Err(format!(
@@ -6093,10 +6209,12 @@ fn smart_render(
                 let (mut run, target) = smart_render::with_lookahead(spec, &parts, k);
                 for p in run.iter_mut() {
                     if let (Some(_), None, Some(&d)) = (p.from, p.to, drops.get(&p.clip)) {
-                        p.to = Some(media[p.clip].frames - d);
+                        if spec.clips[p.clip].end.is_none() {
+                            p.to = Some(media[p.clip].frames - d);
+                        }
                     }
                 }
-                let mut enc: Vec<String> = SEG_NVENC.iter().map(|s| s.to_string()).collect();
+                let mut enc = smart_nvenc_args(&reference);
                 let t = Instant::now();
                 // 後面接直接複製的：先試做一次（不編碼）找出切點，小段只留到切點前一格
                 let want = match &target {
@@ -7249,6 +7367,68 @@ mod smart_render_tests {
         println!("smart_render: {r:?} in {:.1}s", t.elapsed().as_secs_f64());
         assert_eq!(r, Ok(true));
         // 12/08：畫面整條晚了 21 毫秒（清單第一個檔的聲音前置被當成起點）
+        let got = probe_stream(&ffprobe, &out).unwrap();
+        assert_eq!(got.start, 0.0, "畫面要從 0 開始");
+    }
+
+    /// 模擬影片頁全集：吃 6 支已串接成品（每支皆結尾裁切砍片尾／閃白切點）＋ Promo 20/45，驗證聰明直拷正確性與速度。
+    ///   KTT_TRIM_CLIPS="1.mp4=1610.7|2.mp4=1075.6|..." KTT_PROMO20=... KTT_PROMO45=... KTT_TOOLS_DIR=... KTT_SMART_OUT=...
+    #[test]
+    #[ignore]
+    fn smart_render_real_trimmed_full_episode() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let tools = PathBuf::from(env("KTT_TOOLS_DIR"));
+        let (ffmpeg, ffprobe) = (tools.join("ffmpeg.exe"), tools.join("ffprobe.exe"));
+        let out = env("KTT_SMART_OUT");
+        let mut clips = Vec::new();
+        for (idx, item) in env("KTT_TRIM_CLIPS").split('|').enumerate() {
+            let (p, end_s) = item.split_once('=').expect("path=end_secs");
+            let end: f64 = end_s.parse().expect("end secs");
+            clips.push(
+                clip_of(
+                    &ffprobe,
+                    p,
+                    &format!("第 {} 段", idx + 1),
+                    Join::Flash,
+                    None,
+                    Some(end),
+                )
+                .unwrap(),
+            );
+            if idx == 0 {
+                let p20 = env("KTT_PROMO20");
+                clips.push(clip_of(&ffprobe, &p20, "Promo 20 秒", Join::Cut, None, None).unwrap());
+            }
+        }
+        let p45 = env("KTT_PROMO45");
+        clips.push(clip_of(&ffprobe, &p45, "Promo 45 秒", Join::Cut, None, None).unwrap());
+        let spec = RenderSpec {
+            clips,
+            transition: 0.5,
+            width: W,
+            height: H,
+            fps: "30000/1001".into(),
+            encoder: Encoder::Nvenc,
+            output: out.clone(),
+        };
+        let work = PathBuf::from(&out).with_extension("smart");
+        let shared = Shared::default();
+        let t = Instant::now();
+        let r = smart_render(
+            &|m| println!("{m}"),
+            &shared,
+            &ffmpeg,
+            &ffprobe,
+            &spec,
+            &work,
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&work);
+        println!(
+            "smart_render_trimmed: {r:?} in {:.1}s",
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(r, Ok(true));
         let got = probe_stream(&ffprobe, &out).unwrap();
         assert_eq!(got.start, 0.0, "畫面要從 0 開始");
     }
