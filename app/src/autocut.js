@@ -1,7 +1,7 @@
 // 自動切段頁：選資料夾、開始／停止監看、段落狀態表、側錄檔清單、各階段耗時、紀錄。
 // 判斷與出片都在 Rust 端（autocut.rs）；這裡只顯示 autocut-status 事件。
 // 和 app.js／video.js 共用全域的 invoke、$、settings、listen、dialog、showNotice、
-// collect、dateInput、persistSettings、fmtTime。
+// collect、dateInput、persistSettings、fmtTime、parsePreciseTime。
 
 const AC_STATES = {
   waiting: ["等待", ""],
@@ -710,8 +710,8 @@ function acBuildVideoItems(n) {
         <select class="ac-src"><option value="yt">YT</option><option value="file">檔案</option></select>
         <input class="ac-url" spellcheck="false" placeholder="https://youtu.be/…" />
         <button type="button" class="ghost small ac-pick">選擇檔案</button>
-        <input class="ac-start ac-time" spellcheck="false" placeholder="開頭" title="從這裡開始（空白＝從頭）" />
-        <input class="ac-end ac-time" spellcheck="false" placeholder="結尾" title="到這裡結束（空白＝到最後）" />
+        <input class="ac-start ac-time" spellcheck="false" placeholder="開頭" title="從這裡開始，支援小數秒（如 0:00、6:57.3；空白＝從頭）" />
+        <input class="ac-end ac-time" spellcheck="false" placeholder="結尾" title="到這裡結束，支援小數秒（如 6:57.3、0657.25；空白＝到最後）" />
         <label class="ac-flash-label" title="接在前一支後面時閃白"><input type="checkbox" class="ac-flash switch" />閃白</label>
         <span class="ac-yt-status muted"></span>
         <button type="button" class="ghost small danger ac-video-del" title="刪掉這支">刪除</button>`;
@@ -755,18 +755,21 @@ function acBuildVideoItems(n) {
         [".ac-start", "start"],
         [".ac-end", "end"],
       ]) {
-        q(sel).onchange = async () => {
+        const baseTitle = q(sel).title;
+        q(sel).onchange = () => {
           q(sel).value = acDigitsTime(q(sel).value, "pos");
           const text = q(sel).value.trim();
-          try {
-            v[key] = text ? await invoke("parse_timecode", { input: text }) : null;
-            v[`${key}Text`] = text;
-            q(sel).classList.remove("bad");
-            acPushChain(n);
-          } catch (e) {
+          const parsed = text ? parsePreciseTime(text) : null;
+          if (text && parsed == null) {
             q(sel).classList.add("bad");
-            q(sel).title = String(e);
+            q(sel).title = `時間格式看不懂：「${text}」，請輸入像 6:57.5、0657.25 或 00:06:57.3`;
+            return;
           }
+          v[key] = parsed;
+          v[`${key}Text`] = text;
+          q(sel).classList.remove("bad");
+          q(sel).title = baseTitle;
+          acPushChain(n);
         };
       }
       q(".ac-video-del").onclick = () => {
