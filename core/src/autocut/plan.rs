@@ -505,6 +505,36 @@ pub fn label_hit(f: &FrameInfo, set: &StillSet) -> bool {
 /// 來源字只有普通像（LABEL_IOU）時，畫面也要跟那個來源的靜圖有這麼像才算命中
 pub const LABEL_WITH_SIM: f32 = 0.6;
 
+/// 靜圖本身有專屬（兩行以上）來源字樣板、卻對不到同一個來源字時，純靠畫面相似直接遮罩的門檻。
+/// 12/15 第 1 段 19:25：美軍無人機護目鏡（單行「翻攝 Youtube」）跟別段有兩行來源字的靜圖湊巧畫面相似 0.81 就被誤遮；
+/// 真正同支素材的截圖畫面相似度通常 ≥ 0.90，介於 SIM_NCC 與此門檻之間且對不到來源字的，不直接硬遮，交給 AI 灰色地帶判斷。
+pub const SIM_NCC_WITH_LABEL: f32 = 0.90;
+
+/// 這一格是否靠「畫面相似」命中第 `k` 張靜圖：
+/// - 無來源字或只有一行通用來源字的靜圖：照舊 ≥ `SIM_NCC` (0.80)
+/// - 有專屬兩行來源字樣板的靜圖：畫面幾乎一模一樣（≥ `SIM_NCC_WITH_LABEL`），或同時看得到同一組來源字（≥ `SHOT_LABEL_IOU`）
+pub fn sim_hit_still(f: &FrameInfo, set: &StillSet, k: usize) -> bool {
+    let sim = f.sims.get(k).copied().unwrap_or(0.0);
+    if sim < SIM_NCC {
+        return false;
+    }
+    if sim >= SIM_NCC_WITH_LABEL {
+        return true;
+    }
+    let Some(t) = set.stills.get(k).and_then(|s| s.template) else {
+        return true;
+    };
+    if set.templates[t].generic {
+        return true;
+    }
+    f.tmpl >= 0 && f.iou >= SHOT_LABEL_IOU && set.same_label(t, f.tmpl as usize)
+}
+
+/// 這一格是否靠「畫面相似」命中任一張靜圖
+pub fn sim_hit(f: &FrameInfo, set: &StillSet) -> bool {
+    (0..set.stills.len()).any(|k| sim_hit_still(f, set, k))
+}
+
 /// 版型平滑：前後都是同一種版型、中間只維持不到 1.5 秒的另一種版型 → 當成前後那種（判斷偶爾抖一下不算數）
 pub fn smooth_layouts(lay: &mut [Layout]) {
     let min_run = (1.5 * FPS) as usize;
@@ -538,7 +568,7 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
     for i in r0..r1 {
         let f = &frames[i];
         let flash = i > 0 && (f.luma - frames[i - 1].luma).abs() > FLASH_LUMA;
-        let h = label_hit(f, set) || f.sims.iter().any(|&s| s >= SIM_NCC);
+        let h = label_hit(f, set) || sim_hit(f, set);
         hit[i - r0] = if flash && i > r0 { hit[i - r0 - 1] } else { h };
     }
     let mut lay: Vec<Layout> = frames[r0..r1].iter().map(|f| f.layout).collect();
@@ -551,16 +581,14 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
     let lim = (SHOT_EXTEND_SECS * FPS) as usize;
     for (a, b) in shots(frames, (r0, r1)) {
         let matched: Vec<usize> = (a..b)
-            .filter(|&i| {
-                layout_at(i) == Layout::Full && frames[i].sims.iter().any(|&s| s >= SIM_NCC)
-            })
+            .filter(|&i| layout_at(i) == Layout::Full && sim_hit(&frames[i], set))
             .collect();
         let (Some(&m0), Some(&m1)) = (matched.first(), matched.last()) else {
             continue;
         };
         let labels: BTreeSet<usize> = matched
             .iter()
-            .flat_map(|&i| (0..stills.len()).filter(move |&k| frames[i].sims[k] >= SIM_NCC))
+            .flat_map(|&i| (0..stills.len()).filter(move |&k| sim_hit_still(&frames[i], set, k)))
             .filter_map(|k| stills[k].template)
             .collect();
         let same_label = |i: usize| {
@@ -595,14 +623,14 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
             }
         }
     }
-    let evidence = |f: &FrameInfo| label_hit(f, set) || f.sims.iter().any(|&s| s >= SIM_NCC);
+    let evidence = |f: &FrameInfo| label_hit(f, set) || sim_hit(f, set);
 
     let mut segs: Vec<MaskSeg> = Vec::new();
     for (s, e) in runs(&hit, two_sec, 4) {
         let (mut s, mut e) = (s + r0, e + r0);
         // 靠畫面相似命中的靜圖：往前後延伸到「還算像」為止（雙框只有左框在換，整張畫面看不出鏡頭切換）
         let ks: Vec<usize> = (0..stills.len())
-            .filter(|&k| frames[s..e].iter().any(|f| f.sims[k] >= SIM_NCC))
+            .filter(|&k| frames[s..e].iter().any(|f| sim_hit_still(f, set, k)))
             .collect();
         if !ks.is_empty() {
             let like = |i: usize| ks.iter().any(|&k| frames[i].sims[k] >= SIM_EXTEND);
@@ -3200,5 +3228,50 @@ mod tests {
         assert_eq!(c2.end, 31 * fps);
         apply_ai(&frames, &mut masks, &c2);
         assert_eq!((masks[0].start, masks[0].end), (10 * fps, 31 * fps));
+    }
+
+    /// 12/15 第 1 段 19:25：靜圖本身有兩行專屬來源字樣板，別段畫面湊巧相似 0.81、來源字完全沒對上 → 不直接誤遮
+    #[test]
+    fn labeled_still_requires_stronger_sim_or_label_match() {
+        let mut set = one_still_set();
+        let fps = FPS as usize;
+        let mut frames: Vec<FrameInfo> = (0..10 * fps)
+            .map(|_| {
+                let mut f = frame(true);
+                f.sims = vec![0.0];
+                f
+            })
+            .collect();
+        for f in &mut frames[3 * fps..4 * fps] {
+            f.sims = vec![0.81];
+            f.tmpl = -1;
+            f.iou = 0.17;
+        }
+        assert!(
+            plan_masks(&frames, &set, (0, frames.len())).is_empty(),
+            "有兩行來源字樣板的靜圖，0.81 且對不到來源字不可直接硬遮"
+        );
+
+        // 來源字對得上同一組（≥ SHOT_LABEL_IOU）→ 照常遮
+        for f in &mut frames[3 * fps..4 * fps] {
+            f.tmpl = 0;
+            f.iou = SHOT_LABEL_IOU;
+        }
+        assert_eq!(plan_masks(&frames, &set, (0, frames.len())).len(), 1);
+
+        // 沒來源字但畫面幾乎一模一樣（≥ SIM_NCC_WITH_LABEL）→ 照常遮
+        for f in &mut frames[3 * fps..4 * fps] {
+            f.tmpl = -1;
+            f.iou = 0.0;
+            f.sims = vec![SIM_NCC_WITH_LABEL];
+        }
+        assert_eq!(plan_masks(&frames, &set, (0, frames.len())).len(), 1);
+
+        // 靜圖本身沒有來源字樣板（或只有一行通用字）→ 0.81 照舊遮
+        for f in &mut frames[3 * fps..4 * fps] {
+            f.sims = vec![0.81];
+        }
+        set.stills[0].template = None;
+        assert_eq!(plan_masks(&frames, &set, (0, frames.len())).len(), 1);
     }
 }

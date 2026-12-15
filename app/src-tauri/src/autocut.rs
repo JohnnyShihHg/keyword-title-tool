@@ -34,6 +34,10 @@ const POLL: Duration = Duration::from_secs(15);
 const STABLE: Duration = Duration::from_secs(60);
 /// 播出母帶（.mxf）：EDIUS 匯出完即停止寫入，大小連續 20 秒不變即可開始處理（省去每檔多等 40 秒）
 const MASTER_STABLE: Duration = Duration::from_secs(20);
+/// 某段 AI 補判遇到暫時性 503／限流時，單獨暫緩此段出片的最長等待時間（不影響其他段落）
+const AI_HOLD_MAX: Duration = Duration::from_secs(3 * 60);
+/// 暫緩出片期間，每隔多久重試一次還沒拿到答案的 AI 點位
+const AI_HOLD_RETRY_GAP: Duration = Duration::from_secs(20);
 /// 本地 MXF 快取至少保留這麼多磁碟空間，不足就自動退回直讀網路磁碟，不塞爆硬碟
 const MIN_CACHE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// 本地 MXF 快取循序複製的緩衝區大小（4 MB：吃滿 1 Gbps 網卡同時保持停止鍵反應靈敏）
@@ -414,7 +418,7 @@ enum Render {
 
 #[derive(Default)]
 struct Shared {
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     /// 監看中可以改的開關（畫面勾選馬上生效，不用重開監看）：完整一段就自動出片、六段都好了自動合成全集
     auto_render: AtomicBool,
     make_all: AtomicBool,
@@ -1925,6 +1929,12 @@ struct Watcher {
     /// AI 補判（沒設金鑰＝None）與判斷過的結果（存在 .autocut\ai.tsv，同一個地方不重複問）
     ai: Option<ai::Gemini>,
     ai_cache: HashMap<String, (bool, String)>,
+    /// 某段因 AI 暫時性錯誤（503／限流）暫緩出片的開始時間（最多等 AI_HOLD_MAX）
+    ai_hold_since: HashMap<usize, Instant>,
+    /// 已等滿 AI_HOLD_MAX 並放行先出片的段落，避免下一輪立刻又被卡住
+    ai_hold_released: HashSet<usize>,
+    /// 下一次自動重試 503 失敗 AI 點位的時間
+    ai_retry_at: Option<Instant>,
     /// 已經自動重新出片過的 (段, 判斷結果指紋)：同一個結果只自動重出一次
     rerendered: HashSet<(usize, String)>,
     /// 側錄接縫的聲音比對結果（存在 .autocut\seams.tsv）：「前檔|大小|後檔|大小」→ 結果
@@ -1968,8 +1978,11 @@ impl Watcher {
             seams,
             last_trims: Vec::new(),
             mxf_cache,
-            ai: key.map(|k| ai::Gemini::new(k, model)),
+            ai: key.map(|k| ai::Gemini::new(k, model, shared.stop.clone())),
             ai_cache,
+            ai_hold_since: HashMap::new(),
+            ai_hold_released: HashSet::new(),
+            ai_retry_at: None,
             app,
             shared,
             cfg,
@@ -2076,7 +2089,10 @@ impl Watcher {
                     .clone()
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| "gemini-3.5-flash-lite".into());
-                self.ai = key.map(|k| ai::Gemini::new(k, model));
+                self.ai = key.map(|k| ai::Gemini::new(k, model, self.shared.stop.clone()));
+                self.ai_hold_since.clear();
+                self.ai_hold_released.clear();
+                self.ai_retry_at = None;
                 self.log(if self.ai.is_some() {
                     "AI 金鑰／模型換了，之後用新的"
                 } else {
@@ -2100,13 +2116,21 @@ impl Watcher {
             self.last_manual = manual;
             self.dirty = true;
         }
+        if !self.dirty && self.ai_retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.ai_retry_at = None;
+            self.dirty = true;
+        }
         // 出片途中判斷改了（例如手動遮罩先打時間、出片已經開始才選靜圖）：出好的是舊判斷 → 重新規劃，讓它自動重出。
         // 11/07 第 1 段 16:01：時間一打好就用自動挑的 BTS 靜圖開始出片，選了歌劇靜圖後成品還是 BTS
         if self.shared.auto_render.load(Ordering::SeqCst) && !self.dirty {
             let renders = self.shared.renders.lock().unwrap();
             let plan = self.shared.plan.lock().unwrap();
             let stale = plan.iter().any(|p| {
-                p.job.as_ref().is_some_and(|j| matches!(renders.get(&p.n), Some(Render::Done { fingerprint, .. }) if fingerprint != &j.fingerprint) && !self.rerendered.contains(&(p.n, j.fingerprint.clone())))
+                !self.ai_hold_since.contains_key(&p.n)
+                    && p.job.as_ref().is_some_and(|j| {
+                        matches!(renders.get(&p.n), Some(Render::Done { fingerprint, .. }) if fingerprint != &j.fingerprint)
+                            && !self.rerendered.contains(&(p.n, j.fingerprint.clone()))
+                    })
             });
             if stale {
                 self.dirty = true;
@@ -2374,6 +2398,7 @@ impl Watcher {
         self.stills = set;
         // 只是搬到別段（簽名不變、不用重掃）也要重新規劃
         self.dirty = true;
+        self.ai_hold_released.clear();
         if sig != self.signature {
             if !first {
                 self.log("靜圖改過，重新掃描已掃過的檔（OCR 沿用）");
@@ -2402,6 +2427,7 @@ impl Watcher {
             self.titles = parse_titles(&text);
             self.last_titles = text;
             self.dirty = true;
+            self.ai_hold_released.clear();
             if self.titles.is_empty() {
                 self.log("★ 文稿裡找不到任何一段標題");
             }
@@ -2838,15 +2864,23 @@ impl Watcher {
             }
         }
         // AI 補判：規則沒把握的地方截右上角來源字給 Gemini 看（判斷過的存起來，不重複問）
+        let mut held_segs: HashSet<usize> = HashSet::new();
         if self.ai.is_some() {
             let mut asked = 0usize;
+            let mut transient_fails: HashMap<usize, usize> = HashMap::new();
             let t_ai = (now_ms(), Instant::now());
             for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
+                if self.shared.stopped() {
+                    break;
+                }
                 // AI 接上一段後，新的相鄰鏡頭／空檔要再問，一直問到遮罩不再變（11/06 第 1 段 12:47：
                 // 接上 12:41–12:47 那個鏡頭後，緊接的 12:47–12:59 還是水電爸爸，以前只問一輪就露出來）
                 let mut seen: std::collections::HashSet<(usize, usize, u8)> =
                     std::collections::HashSet::new();
                 for _round in 0..20 {
+                    if self.shared.stopped() {
+                        break;
+                    }
                     let key = |c: &plan::AiCandidate| (c.start, c.end, c.kind as u8);
                     let cands: Vec<plan::AiCandidate> =
                         plan::ai_candidates(&frames, &self.stills, seg, masks)
@@ -2865,6 +2899,9 @@ impl Watcher {
                         let (same, note, fresh) = match a {
                             Ok(x) => x,
                             Err(e) => {
+                                if ai::is_transient_error(&e) {
+                                    *transient_fails.entry(seg.n).or_default() += 1;
+                                }
                                 log.push_str(&format!(
                                     "  ★ AI 補判失敗（第 {} 段 側錄 {}）：{e}\n",
                                     seg.n,
@@ -2906,6 +2943,48 @@ impl Watcher {
                     secs: t_ai.1.elapsed().as_secs_f64(),
                 });
             }
+            // 若某段仍有暫時性 503／限流失敗，先單獨暫緩此段出片（上限 AI_HOLD_MAX），不影響其他段
+            if !self.shared.stopped() {
+                for (seg, _) in planned.iter().filter(|(s, _)| s.complete()) {
+                    let fails = transient_fails.get(&seg.n).copied().unwrap_or(0);
+                    if fails == 0 {
+                        if self.ai_hold_since.remove(&seg.n).is_some() {
+                            self.log(format!("第 {} 段 AI 補判全部完成，恢復出片", seg.n));
+                        }
+                        self.ai_hold_released.remove(&seg.n);
+                    } else if !self.cfg.batch && !self.ai_hold_released.contains(&seg.n) {
+                        let since = *self.ai_hold_since.entry(seg.n).or_insert_with(Instant::now);
+                        let waited = since.elapsed();
+                        if waited < AI_HOLD_MAX {
+                            held_segs.insert(seg.n);
+                            let msg = format!(
+                                "第 {} 段有 {fails} 處 AI 暫時失敗（503／限流），暫緩此段出片等待重試（已等 {} 秒／上限 {} 分鐘）",
+                                seg.n,
+                                waited.as_secs(),
+                                AI_HOLD_MAX.as_secs() / 60
+                            );
+                            log.push_str(&format!("  {msg}\n"));
+                            self.log(msg);
+                        } else {
+                            self.ai_hold_since.remove(&seg.n);
+                            self.ai_hold_released.insert(seg.n);
+                            let msg = format!(
+                                "★ 第 {} 段等待 AI 503／限流重試已滿 {} 分鐘（仍有 {fails} 處未完成），先照現有結果出片",
+                                seg.n,
+                                AI_HOLD_MAX.as_secs() / 60
+                            );
+                            log.push_str(&format!("  {msg}\n"));
+                            self.log(msg);
+                        }
+                    }
+                }
+                self.ai_retry_at =
+                    (!held_segs.is_empty()).then(|| Instant::now() + AI_HOLD_RETRY_GAP);
+            }
+        } else {
+            self.ai_hold_since.clear();
+            self.ai_hold_released.clear();
+            self.ai_retry_at = None;
         }
         // 手動遮罩：最後套上，一定遮（蓋過自動判斷的）
         let mut manual_out: HashMap<usize, Vec<Vec<(f64, f64, String)>>> = HashMap::new();
@@ -3117,6 +3196,9 @@ impl Watcher {
             let mut renders = self.shared.renders.lock().unwrap();
             for p in &plan_segs {
                 let Some(job) = &p.job else { continue };
+                if held_segs.contains(&p.n) {
+                    continue;
+                }
                 let done_fp = match renders.get(&p.n) {
                     Some(Render::Done { fingerprint, .. }) => Some(fingerprint.clone()),
                     Some(_) => continue, // 排隊中、出片中、失敗（失敗要人按重新出片）
@@ -3975,8 +4057,8 @@ fn is_master(p: &Path) -> bool {
     p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mxf"))
 }
 
-/// 母帶最後一段：最後一個母帶寫完後等這麼久沒有新的才算播完（12/10 第 7 段拆成兩個檔，前後隔 45 秒寫完）
-const MASTER_SETTLE: Duration = Duration::from_secs(5 * 60);
+/// 母帶最後一段：最後一個母帶寫完後等這麼久沒有新的才算播完（12/10 第 7 段拆成兩個檔；留 10 分鐘避免 -03 與 -04 間隔較長時提前結算）
+const MASTER_SETTLE: Duration = Duration::from_secs(10 * 60);
 
 /// 往下找母帶的層數：關鍵時刻\關鍵23\1210\*.MXF（監看資料夾可以指到其中任何一層）
 const MASTER_DEPTH: usize = 2;
@@ -4394,27 +4476,89 @@ mod ai {
     use keyword_title_core::autocut::{Layout, H, W};
     use std::collections::HashMap;
     use std::path::Path;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     pub struct Gemini {
         key: String,
         pub model: String,
+        stop: Arc<AtomicBool>,
     }
 
     /// 這組金鑰其他工具也在用，上限每分鐘 15 次：這裡最多每分鐘 10 次（所有執行緒共用），留餘裕給別人
     const MAX_PER_MINUTE: u64 = 10;
-    static LAST_CALL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static LAST_CALL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    /// 5xx（特別是 503 高負載）退避重試間隔（秒）
+    const SERVER_RETRY_SECS: [u64; 3] = [5, 10, 20];
+    /// 429 限流重試次數與預設等待秒數
+    const RATE_LIMIT_RETRIES: usize = 3;
+    const RATE_LIMIT_WAIT_SECS: u64 = 20;
 
-    fn wait_turn() {
+    fn sleep_stoppable(stop: &AtomicBool, dur: Duration) -> bool {
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            if stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            let rem = end.saturating_duration_since(Instant::now());
+            std::thread::sleep(rem.min(Duration::from_millis(250)));
+        }
+        stop.load(Ordering::SeqCst)
+    }
+
+    fn wait_turn(stop: &AtomicBool) -> bool {
         let gap = Duration::from_millis(60_000 / MAX_PER_MINUTE);
         let mut last = LAST_CALL.lock().unwrap();
         if let Some(t) = *last {
             let elapsed = t.elapsed();
-            if elapsed < gap {
-                std::thread::sleep(gap - elapsed);
+            if elapsed < gap && sleep_stoppable(stop, gap - elapsed) {
+                return true;
             }
         }
-        *last = Some(std::time::Instant::now());
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        *last = Some(Instant::now());
+        false
+    }
+
+    pub fn is_transient_status(code: u16) -> bool {
+        matches!(code, 429 | 500 | 502 | 503 | 504)
+    }
+
+    pub fn is_transient_error(err: &str) -> bool {
+        ["429", "500", "502", "503", "504"]
+            .iter()
+            .any(|c| err.contains(&format!("Gemini 回應 {c}")))
+    }
+
+    pub fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
+        let secs: u64 = header?.trim().parse().ok()?;
+        Some(Duration::from_secs(secs.clamp(1, 60)))
+    }
+
+    pub fn retry_delay(code: u16, attempt: usize, retry_after: Option<&str>) -> Option<Duration> {
+        if !is_transient_status(code) {
+            return None;
+        }
+        let max_retries = if code == 429 {
+            RATE_LIMIT_RETRIES
+        } else {
+            SERVER_RETRY_SECS.len()
+        };
+        if attempt >= max_retries {
+            return None;
+        }
+        if let Some(d) = parse_retry_after(retry_after) {
+            return Some(d);
+        }
+        let secs = if code == 429 {
+            RATE_LIMIT_WAIT_SECS
+        } else {
+            SERVER_RETRY_SECS[attempt]
+        };
+        Some(Duration::from_secs(secs))
     }
 
     pub struct Answer {
@@ -4512,8 +4656,8 @@ mod ai {
     }
 
     impl Gemini {
-        pub fn new(key: String, model: String) -> Gemini {
-            Gemini { key, model }
+        pub fn new(key: String, model: String, stop: Arc<AtomicBool>) -> Gemini {
+            Gemini { key, model, stop }
         }
 
         /// 參考圖（要遮掉的那支素材的靜圖）＋要判斷的幾格 → 每格是不是同一場活動／同一支素材的畫面（不看來源字）
@@ -4682,9 +4826,11 @@ mod ai {
                 self.model
             );
             let body = body.to_string();
-            let mut tries = 0;
+            let mut tries = 0usize;
             let text = loop {
-                wait_turn();
+                if wait_turn(&self.stop) {
+                    return Err("已停止".into());
+                }
                 let resp = ureq::post(&url)
                     .set("x-goog-api-key", &self.key)
                     .set("Content-Type", "application/json")
@@ -4692,12 +4838,14 @@ mod ai {
                     .send_string(&body);
                 match resp {
                     Ok(r) => break r.into_string().map_err(|e| e.to_string())?,
-                    // 超過每分鐘上限（別的工具也在用）：等一下再試
-                    Err(ureq::Error::Status(429, _)) if tries < 3 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_secs(20));
-                    }
                     Err(ureq::Error::Status(code, r)) => {
+                        if let Some(wait) = retry_delay(code, tries, r.header("Retry-After")) {
+                            tries += 1;
+                            if sleep_stoppable(&self.stop, wait) {
+                                return Err("已停止".into());
+                            }
+                            continue;
+                        }
                         let detail = r.into_string().unwrap_or_default();
                         let msg = serde_json::from_str::<serde_json::Value>(&detail)
                             .ok()
@@ -7017,6 +7165,34 @@ mod tests {
         assert!(!root.join("CM22OK-1214-01.MXF").exists());
         assert!(!root.join("CM22OK-1215-02.MXF.part").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ai_retry_delay_handles_503_429_and_retry_after() {
+        assert_eq!(ai::retry_delay(503, 0, None), Some(Duration::from_secs(5)));
+        assert_eq!(ai::retry_delay(503, 1, None), Some(Duration::from_secs(10)));
+        assert_eq!(ai::retry_delay(503, 2, None), Some(Duration::from_secs(20)));
+        assert_eq!(ai::retry_delay(503, 3, None), None);
+        assert_eq!(
+            ai::retry_delay(503, 0, Some("12")),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            ai::retry_delay(503, 0, Some("999")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(ai::retry_delay(429, 0, None), Some(Duration::from_secs(20)));
+        assert_eq!(ai::retry_delay(500, 0, None), Some(Duration::from_secs(5)));
+        assert_eq!(ai::retry_delay(502, 0, None), Some(Duration::from_secs(5)));
+        assert_eq!(ai::retry_delay(504, 0, None), Some(Duration::from_secs(5)));
+        assert_eq!(ai::retry_delay(400, 0, None), None);
+        assert_eq!(ai::retry_delay(403, 0, None), None);
+        assert!(ai::is_transient_error(
+            "Gemini 回應 503：This model is currently experiencing high demand."
+        ));
+        assert!(ai::is_transient_error("Gemini 回應 429：quota"));
+        assert!(!ai::is_transient_error("Gemini 回應 400：bad request"));
+        assert!(!ai::is_transient_error("已停止"));
     }
 }
 
