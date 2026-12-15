@@ -1,0 +1,36 @@
+name: Check
+
+# main 推送或 PR 時跑測試、clippy、eslint；推到 main 時順便編譯 --release 暖機快取，
+# 讓後續 v* 標籤發版可以直接命中 Swatinem/rust-cache 的 shared-key，縮短打包時間。
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-ci"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check
+        shell: pwsh
+        run: ./scripts/check.ps1
+      # GitHub Actions 標籤觸發只能讀預設分支（main）的快取：在 main 先暖一次 release 依賴
+      - name: Warm release cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: cargo build --release -p keyword-title-tool

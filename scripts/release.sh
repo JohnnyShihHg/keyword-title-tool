@@ -50,9 +50,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
 
 git add app/src-tauri/tauri.conf.json app/src-tauri/Cargo.toml Cargo.lock
 git commit -q -F - <<EOF
-版本 $VERSION${NOTE:+：$NOTE}
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+chore(release): v$VERSION${NOTE:+ - $NOTE}
 EOF
 git tag "v$VERSION"
 git push origin HEAD "v$VERSION"
