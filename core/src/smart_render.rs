@@ -364,8 +364,14 @@ pub fn concat_list(files: &[ListEntry], fps: &str) -> String {
 }
 
 /// 整條聲音：跟整支重編時一模一樣（同一組濾鏡、同一個 AAC 設定），只是另外做成一個檔。
-/// AAC 編碼只能用一顆 CPU（約 20 倍速，一小時多的全集要五分鐘），所以一開始就跟切開、重編同時做
+/// AAC 編碼只能用一顆 CPU，所以一開始就跟切開、重編同時做；若全部素材聲音規格相同且無裁切／增益，
+/// 請優先改走 [`audio_copy_args`] 直接複製。
 pub fn audio_args(spec: &RenderSpec, output: &str) -> Vec<String> {
+    audio_args_with_codec(spec, "aac", output)
+}
+
+/// 同 [`audio_args`]，但可指定音訊編碼器（例如 Windows 上的 `aac_mf`）。
+pub fn audio_args_with_codec(spec: &RenderSpec, codec: &str, output: &str) -> Vec<String> {
     let mut args = strings(&["-hide_banner", "-y", "-loglevel", "error"]);
     let mut graph = Vec::new();
     for (i, clip) in spec.clips.iter().enumerate() {
@@ -379,14 +385,73 @@ pub fn audio_args(spec: &RenderSpec, output: &str) -> Vec<String> {
     ));
     args.push("-filter_complex".into());
     args.push(graph.join(";"));
+    args.extend(strings(&["-map", "[aout]", "-vn", "-c:a"]));
+    args.push(codec.to_string());
     args.extend(strings(&[
-        "-map",
-        "[aout]",
-        "-vn",
-        "-c:a",
-        "aac",
         "-b:a",
         "192k",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+    ]));
+    args.push(output.to_string());
+    args
+}
+
+/// 抽取規格指紋裡的聲音欄位（`編碼|取樣率|聲道數`，例如 `aac|48000|2`）。
+fn audio_sig(sig: &str) -> Option<&str> {
+    let mut splits = sig.match_indices('|');
+    let idx = splits.nth(4)?.0 + 1;
+    let tail = &sig[idx..];
+    (!tail.is_empty() && tail != "noaudio" && tail.matches('|').count() == 2).then_some(tail)
+}
+
+/// 所有素材都有聲音、未裁切、不調整音量，且聲音規格一致（例如皆為 `aac|48000|2`）時，
+/// 整條聲音可以直接用 concat demuxer 複製串接，免重編（全集 103 分鐘從數分鐘縮短到 1～2 秒）。
+pub fn can_copy_audio(spec: &RenderSpec) -> bool {
+    let Some(first) = spec.clips.first() else {
+        return false;
+    };
+    let Some(want) = first.signature.as_deref().and_then(audio_sig) else {
+        return false;
+    };
+    // 只有 AAC 才能直接寫進 m4a 容器
+    if !want.starts_with("aac|") {
+        return false;
+    }
+    spec.clips.iter().all(|c| {
+        c.has_audio
+            && !c.is_trimmed()
+            && c.gain_db == 0.0
+            && c.signature.as_deref().and_then(audio_sig) == Some(want)
+    })
+}
+
+/// 聲音直接複製用的 concat demuxer 清單。
+pub fn audio_concat_list(spec: &RenderSpec) -> String {
+    video::concat_list(spec)
+}
+
+/// 聲音直接複製的 ffmpeg 參數（不重新編碼 AAC）。
+pub fn audio_copy_args(list_path: &str, output: &str) -> Vec<String> {
+    let mut args = strings(&[
+        "-hide_banner",
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ]);
+    args.push(list_path.to_string());
+    args.extend(strings(&[
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "copy",
         "-progress",
         "pipe:1",
         "-nostats",
@@ -1051,5 +1116,34 @@ mod tests {
             ..info.clone()
         };
         assert!(!is_copyable(&s.clips[0], &p30, &info, &s));
+    }
+
+    #[test]
+    fn audio_copy_detection_and_args() {
+        let mut c1 = clip("1.mp4", 1000, Join::Flash);
+        let mut c2 = clip("2.mp4", 1000, Join::Flash);
+        c1.signature = Some("h264|Main|1920x1080|yuv420p|30000/1001|aac|48000|2".into());
+        c2.signature = Some("h264|Main|1920x1080|yuv420p|30000/1001|aac|48000|2".into());
+        let s = spec(vec![c1.clone(), c2.clone()]);
+        assert!(can_copy_audio(&s));
+
+        // 任一段有裁切、增益、或聲音規格不同就不能直接複製
+        let mut trimmed = c2.clone();
+        trimmed.start = Some(1.0);
+        assert!(!can_copy_audio(&spec(vec![c1.clone(), trimmed])));
+
+        let mut gained = c2.clone();
+        gained.gain_db = 6.0;
+        assert!(!can_copy_audio(&spec(vec![c1.clone(), gained])));
+
+        let mut diff_sr = c2.clone();
+        diff_sr.signature = Some("h264|Main|1920x1080|yuv420p|30000/1001|aac|44100|2".into());
+        assert!(!can_copy_audio(&spec(vec![c1, diff_sr])));
+
+        let args = audio_copy_args("audio.list.txt", "audio.m4a");
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(args.contains(&"-vn".to_string()));
+        let mf = audio_args_with_codec(&s, "aac_mf", "audio.m4a");
+        assert!(mf.windows(2).any(|w| w == ["-c:a", "aac_mf"]));
     }
 }

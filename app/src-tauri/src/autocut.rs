@@ -18,20 +18,30 @@ use keyword_title_core::autocut::{
 use keyword_title_core::smart_render;
 use keyword_title_core::video::{self, Clip, Encoder, Join, RenderSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 
 /// 輪詢間隔（側錄可能在網路磁碟，檔案監聽事件不可靠）
 const POLL: Duration = Duration::from_secs(15);
-/// 當晚最後一個檔：大小連續這麼久不變才算錄完
+/// 當晚最後一個側錄檔：大小連續這麼久不變才算錄完
 const STABLE: Duration = Duration::from_secs(60);
+/// 播出母帶（.mxf）：EDIUS 匯出完即停止寫入，大小連續 20 秒不變即可開始處理（省去每檔多等 40 秒）
+const MASTER_STABLE: Duration = Duration::from_secs(20);
+/// 本地 MXF 快取至少保留這麼多磁碟空間，不足就自動退回直讀網路磁碟，不塞爆硬碟
+const MIN_CACHE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// 本地 MXF 快取循序複製的緩衝區大小（4 MB：吃滿 1 Gbps 網卡同時保持停止鍵反應靈敏）
+const CACHE_COPY_BUF: usize = 4 * 1024 * 1024;
+/// 自動啟用雙路平行出片的最少邏輯執行緒數：避免舊工作站（如單路 Xeon E5-2640）CPU 互搶變慢
+const MIN_THREADS_FOR_PARALLEL: usize = 16;
+/// 雙 NVENC 顯卡（如 Quadro P5000）最多同時開幾路出片，剛好吃滿兩顆編碼晶片
+const MAX_RENDER_WORKERS: usize = 2;
 /// 同時跑幾個 OCR
 const OCR_THREADS: usize = 6;
 /// 母帶單聲道放到左右兩聲道時每邊的倍數（-3 dB）：兩聲道一樣大響度會多 3 dB，這樣跟原本一樣大
@@ -424,9 +434,12 @@ struct Shared {
     report: Mutex<String>,
     /// TitlesSource::Text 的最新內容
     titles_text: Mutex<String>,
-    /// 正在跑的掃描／出片 ffmpeg（停止時砍掉）
+    /// 正在跑的掃描／出片 ffmpeg（支援多路平行出片，停止時全部砍掉）
     scan_child: Mutex<Option<Child>>,
-    render_child: Mutex<Option<Child>>,
+    next_child_id: AtomicU64,
+    render_children: Mutex<HashMap<u64, Child>>,
+    /// 屬於「合成全集」的子程序編號（按「停止合成全集」時只砍這些，不動各段出片）
+    all_child_ids: Mutex<HashSet<u64>>,
     jobs: Mutex<Option<Sender<Job>>>,
     config: Mutex<Option<AutocutConfig>>,
     /// 每段後面接什麼（畫面隨時可改）
@@ -589,6 +602,36 @@ impl Shared {
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    fn register_render_child(&self, child: Child, is_all: bool) -> u64 {
+        let id = self.next_child_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.render_children.lock().unwrap().insert(id, child);
+        if is_all {
+            self.all_child_ids.lock().unwrap().insert(id);
+        }
+        id
+    }
+
+    fn take_render_child(&self, id: u64) -> Option<Child> {
+        self.all_child_ids.lock().unwrap().remove(&id);
+        self.render_children.lock().unwrap().remove(&id)
+    }
+
+    fn kill_all_renders(&self) {
+        for c in self.render_children.lock().unwrap().values_mut() {
+            let _ = c.kill();
+        }
+    }
+
+    fn kill_full_episode(&self) {
+        let ids: Vec<u64> = self.all_child_ids.lock().unwrap().iter().copied().collect();
+        let mut children = self.render_children.lock().unwrap();
+        for id in ids {
+            if let Some(c) = children.get_mut(&id) {
+                let _ = c.kill();
+            }
+        }
     }
 
     /// 這段可以串接了（有設定、需要的 YT 已填、正片出好）→ (設定, 正片成品, 串接指紋)
@@ -814,11 +857,10 @@ pub fn start(app: AppHandle, state: &AutocutState, config: AutocutConfig) -> Res
 pub fn autocut_stop(state: State<'_, AutocutState>) {
     if let Some(s) = state.shared.lock().unwrap().as_ref() {
         s.stop.store(true, Ordering::SeqCst);
-        for slot in [&s.scan_child, &s.render_child] {
-            if let Some(c) = slot.lock().unwrap().as_mut() {
-                let _ = c.kill();
-            }
+        if let Some(c) = s.scan_child.lock().unwrap().as_mut() {
+            let _ = c.kill();
         }
+        s.kill_all_renders();
     }
 }
 
@@ -1006,9 +1048,7 @@ pub fn autocut_set_options(
         } else if shared.all_progress.lock().unwrap().is_some() {
             // 合成中取消勾選＝不要了：跟「停止合成全集」一樣砍掉
             shared.all_cancel.store(true, Ordering::SeqCst);
-            if let Some(c) = shared.render_child.lock().unwrap().as_mut() {
-                let _ = c.kill();
-            }
+            shared.kill_full_episode();
         }
         if v {
             if let Some(tx) = shared.jobs.lock().unwrap().as_ref() {
@@ -1029,9 +1069,7 @@ pub fn autocut_stop_all(app: AppHandle, state: State<'_, AutocutState>) {
     // 全集合成中（有進度）時，出片的 ffmpeg 就是全集那支（出片佇列一次只跑一個）
     if shared.all_progress.lock().unwrap().is_some() {
         shared.all_cancel.store(true, Ordering::SeqCst);
-        if let Some(c) = shared.render_child.lock().unwrap().as_mut() {
-            let _ = c.kill();
-        }
+        shared.kill_full_episode();
     }
     shared.publish(&app);
 }
@@ -1510,6 +1548,332 @@ fn copy_with_progress(src: &Path, dst: &Path, progress: &dyn Fn(f64)) -> Result<
     w.flush().map_err(|e| format!("寫入共用資料夾失敗：{e}"))
 }
 
+#[cfg(windows)]
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut avail = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(dir.as_os_str()),
+            Some(&mut avail),
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    ok.then_some(avail)
+}
+
+#[cfg(not(windows))]
+fn free_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+// ───────────────────────── 本地 MXF 快取（免設定、單次循序預抓） ─────────────────────────
+
+#[derive(Default)]
+struct CacheState {
+    queue: VecDeque<(String, PathBuf, u64)>,
+    in_progress: Option<String>,
+    ready: HashMap<String, (u64, PathBuf)>,
+    failed: HashMap<String, u64>,
+    shutdown: bool,
+}
+
+/// 網路磁碟上的播出母帶（.mxf）循序複製到本地 `.autocut\mxf_cache\` 只讀一次：
+/// 避免掃描、Logo 對齊、AI 截圖、出片與重出重複跨 1 Gbps 網路讀取並互搶頻寬。
+struct MxfCache {
+    dir: PathBuf,
+    enabled: bool,
+    shared: Arc<Shared>,
+    state: Arc<(Mutex<CacheState>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MxfCache {
+    fn new(work: &Path, date_tag: &str, shared: Arc<Shared>) -> Self {
+        let dir = work.join("mxf_cache");
+        let enabled = !on_network(work);
+        if enabled {
+            let _ = std::fs::create_dir_all(&dir);
+            cleanup_mxf_cache(&dir, date_tag);
+        }
+        let state = Arc::new((Mutex::new(CacheState::default()), Condvar::new()));
+        let worker = if enabled {
+            let dir2 = dir.clone();
+            let shared2 = shared.clone();
+            let state2 = state.clone();
+            Some(std::thread::spawn(move || {
+                cache_worker_loop(&dir2, &shared2, &state2);
+            }))
+        } else {
+            None
+        };
+        Self {
+            dir,
+            enabled,
+            shared,
+            state,
+            worker,
+        }
+    }
+
+    fn should_cache(&self, path: &Path) -> bool {
+        self.enabled && is_master(path) && on_network(path)
+    }
+
+    /// 把已經寫完的網路母帶排進背景單執行緒預抓佇列（與本地掃描／出片完全錯開，不搶網卡）
+    fn prefetch(&self, files: &[(String, PathBuf, u64)]) {
+        if !self.enabled {
+            return;
+        }
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        let mut added = false;
+        for (name, path, size) in files {
+            if !self.should_cache(path) || *size == 0 {
+                continue;
+            }
+            if st
+                .ready
+                .get(name)
+                .is_some_and(|(s, p)| *s == *size && p.is_file())
+            {
+                continue;
+            }
+            if is_cached_on_disk(&self.dir, name, *size) {
+                st.ready.insert(name.clone(), (*size, self.dir.join(name)));
+                continue;
+            }
+            if st.failed.get(name) == Some(size)
+                || st.in_progress.as_deref() == Some(name.as_str())
+                || st.queue.iter().any(|(n, _, s)| n == name && s == size)
+            {
+                continue;
+            }
+            st.queue.push_back((name.clone(), path.clone(), *size));
+            added = true;
+        }
+        if added {
+            cv.notify_one();
+        }
+    }
+
+    /// 取得這支母帶的本地快取路徑；還沒抓好就插隊最前面並等待抓完。失敗或空間不足退回原路徑。
+    fn get_or_fetch(&self, app: &AppHandle, name: &str, src: &Path, size: u64) -> PathBuf {
+        if !self.should_cache(src) || size == 0 {
+            return src.to_path_buf();
+        }
+        if is_cached_on_disk(&self.dir, name, size) {
+            return self.dir.join(name);
+        }
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        if let Some((s, p)) = st.ready.get(name) {
+            if *s == size && p.is_file() {
+                return p.clone();
+            }
+        }
+        if st.failed.get(name) == Some(&size) {
+            return src.to_path_buf();
+        }
+        // 插隊到最前面（若背景還沒開始抓這支）
+        if st.in_progress.as_deref() != Some(name) {
+            st.queue.retain(|(n, _, _)| n != name);
+            st.queue
+                .push_front((name.to_string(), src.to_path_buf(), size));
+            cv.notify_one();
+        }
+        let started = now_ms();
+        let t = Instant::now();
+        let mut logged = false;
+        loop {
+            if let Some((s, p)) = st.ready.get(name) {
+                if *s == size && p.is_file() {
+                    let secs = t.elapsed().as_secs_f64();
+                    let p = p.clone();
+                    drop(st);
+                    if secs >= 0.5 {
+                        let mb = size as f64 / (1024.0 * 1024.0);
+                        self.shared.log(
+                            app,
+                            format!(
+                                "已快取到本地：{name}（{mb:.0} MB，{secs:.1} 秒，{:.0} MB/s）",
+                                mb / secs.max(0.01)
+                            ),
+                        );
+                        self.shared.stages.lock().unwrap().push(StageInfo {
+                            name: format!("快取到本地 {name}"),
+                            started,
+                            secs,
+                        });
+                        self.shared.publish(app);
+                    }
+                    return p;
+                }
+            }
+            if st.failed.get(name) == Some(&size) || self.shared.stopped() || st.shutdown {
+                drop(st);
+                if !self.shared.stopped() {
+                    self.shared.log(
+                        app,
+                        format!("★ {name} 無法快取到本地（空間不足或讀取異常），改為直讀網路磁碟"),
+                    );
+                }
+                return src.to_path_buf();
+            }
+            if !logged && t.elapsed() >= Duration::from_secs(1) {
+                logged = true;
+                self.shared.log(app, format!("正在快取到本地：{name}"));
+            }
+            let (guard, _) = cv.wait_timeout(st, Duration::from_millis(200)).unwrap();
+            st = guard;
+        }
+    }
+}
+
+impl Drop for MxfCache {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap().shutdown = true;
+        cv.notify_all();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn cache_meta_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.meta"))
+}
+
+fn is_cached_on_disk(dir: &Path, name: &str, size: u64) -> bool {
+    let dst = dir.join(name);
+    let ok_size = std::fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == size);
+    let ok_meta = std::fs::read_to_string(cache_meta_path(dir, name))
+        .ok()
+        .is_some_and(|s| s.trim() == size.to_string());
+    ok_size && ok_meta
+}
+
+/// 啟動時清掉上次中斷留下的 .part，以及非今天（或超過 24 小時）的舊母帶快取
+fn cleanup_mxf_cache(dir: &Path, date_tag: &str) {
+    let day = date_tag.trim();
+    let max_age = Duration::from_secs(24 * 3600);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part") {
+            let _ = std::fs::remove_file(&p);
+            continue;
+        }
+        let stem = name.strip_suffix(".meta").unwrap_or(&name);
+        let stale = if !day.is_empty() {
+            !master_of_day(stem, day)
+        } else {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > max_age)
+        };
+        if stale {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+fn cache_worker_loop(dir: &Path, shared: &Shared, state: &(Mutex<CacheState>, Condvar)) {
+    let (lock, cv) = state;
+    loop {
+        let item = {
+            let mut st = lock.lock().unwrap();
+            loop {
+                if st.shutdown || shared.stopped() {
+                    return;
+                }
+                if let Some(it) = st.queue.pop_front() {
+                    st.in_progress = Some(it.0.clone());
+                    break it;
+                }
+                st = cv.wait(st).unwrap();
+            }
+        };
+        let (name, src, size) = item;
+        let ok = if is_cached_on_disk(dir, &name, size) {
+            Ok(dir.join(&name))
+        } else {
+            copy_mxf_to_cache(dir, &name, &src, size, shared)
+        };
+        let mut st = lock.lock().unwrap();
+        st.in_progress = None;
+        match ok {
+            Ok(p) => {
+                st.ready.insert(name, (size, p));
+            }
+            Err(()) => {
+                if !shared.stopped() {
+                    st.failed.insert(name, size);
+                }
+            }
+        }
+        cv.notify_all();
+    }
+}
+
+fn copy_mxf_to_cache(
+    dir: &Path,
+    name: &str,
+    src: &Path,
+    size: u64,
+    shared: &Shared,
+) -> Result<PathBuf, ()> {
+    if let Some(avail) = free_disk_bytes(dir) {
+        if avail < size.saturating_add(MIN_CACHE_FREE_BYTES) {
+            return Err(());
+        }
+    }
+    let dst = dir.join(name);
+    let tmp = dir.join(format!("{name}.part"));
+    let _ = std::fs::remove_file(&tmp);
+    let mut r = std::fs::File::open(src).map_err(|_| ())?;
+    let mut w = std::fs::File::create(&tmp).map_err(|_| ())?;
+    let mut buf = vec![0u8; CACHE_COPY_BUF];
+    let mut copied = 0u64;
+    loop {
+        if shared.stopped() {
+            drop(w);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(());
+        }
+        let k = r.read(&mut buf).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+        if k == 0 {
+            break;
+        }
+        w.write_all(&buf[..k]).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+        copied += k as u64;
+    }
+    w.flush().map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    drop(w);
+    if copied != size {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(());
+    }
+    let _ = std::fs::remove_file(&dst);
+    std::fs::rename(&tmp, &dst).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    let _ = std::fs::write(cache_meta_path(dir, name), size.to_string());
+    Ok(dst)
+}
+
 // ───────────────────────── 監看 ─────────────────────────
 
 /// 一個側錄檔的掃描結果
@@ -1567,6 +1931,8 @@ struct Watcher {
     seams: HashMap<String, Seam>,
     /// 上次規劃時每個檔結尾拿掉幾格（變了的話時間軸會移，之前對準的格數要重找）
     last_trims: Vec<usize>,
+    /// 網路母帶（.mxf）本地單次快取與背景預抓
+    mxf_cache: MxfCache,
 }
 
 impl Watcher {
@@ -1597,9 +1963,11 @@ impl Watcher {
             .unwrap_or_else(|| "gemini-3.5-flash-lite".into());
         let ai_cache = ai::load_cache(&work.join("ai.tsv"));
         let seams = load_seams(&work.join("seams.tsv"));
+        let mxf_cache = MxfCache::new(&work, &cfg.date_tag, shared.clone());
         Ok(Watcher {
             seams,
             last_trims: Vec::new(),
+            mxf_cache,
             ai: key.map(|k| ai::Gemini::new(k, model)),
             ai_cache,
             app,
@@ -1745,6 +2113,19 @@ impl Watcher {
             }
         }
         let files = self.list_files()?;
+        // 先把已經寫完的網路母帶送進背景預抓佇列：掃描／出片讀本地 NVMe 時，背景單線程循序抓下一個檔
+        let ready_masters: Vec<(String, PathBuf, u64)> = files
+            .iter()
+            .enumerate()
+            .filter(|(k, (name, path, size))| {
+                is_master(path)
+                    && (self.cfg.batch
+                        || !wait_stable(k + 1 == files.len(), path)
+                        || self.stable(name, path, *size))
+            })
+            .map(|(_, f)| f.clone())
+            .collect();
+        self.mxf_cache.prefetch(&ready_masters);
         // 依序處理錄完的檔；中間任何一個還沒錄完，後面的都等（時間軸要連續）
         let mut statuses: Vec<FileStatus> = Vec::new();
         let mut ready = true;
@@ -1756,7 +2137,7 @@ impl Watcher {
             // 被當成錄完拿去掃而失敗），每個都要等大小穩定
             let finished = self.cfg.batch
                 || !wait_stable(k + 1 == files.len(), path)
-                || self.stable(name, *size);
+                || self.stable(name, path, *size);
             if !ready || !finished {
                 ready = false;
                 statuses.push(FileStatus {
@@ -1792,7 +2173,8 @@ impl Watcher {
                     }))
                     .collect();
                 self.shared.publish(&self.app);
-                match self.scan(name, path, *size) {
+                let local_path = self.mxf_cache.get_or_fetch(&self.app, name, path, *size);
+                match self.scan(name, &local_path, *size) {
                     Ok(s) => self.scanned.push(s),
                     // 最後一個檔其實還在錄（資料夾裡的大小沒即時更新，看起來像停了）：
                     // 不算錯，重新等它大小穩定再掃
@@ -1859,8 +2241,13 @@ impl Watcher {
         Ok(all_done)
     }
 
-    /// 最後一個檔：大小連續 60 秒不變才算錄完
-    fn stable(&mut self, name: &str, size: u64) -> bool {
+    /// 最後一個檔（或母帶）：大小連續穩定一段時間才算寫完（母帶 20 秒、側錄 60 秒）
+    fn stable(&mut self, name: &str, path: &Path, size: u64) -> bool {
+        let wait = if is_master(path) {
+            MASTER_STABLE
+        } else {
+            STABLE
+        };
         let e = self
             .sizes
             .entry(name.to_string())
@@ -1868,7 +2255,7 @@ impl Watcher {
         if e.0 != size {
             *e = (size, Instant::now());
         }
-        size > 0 && e.1.elapsed() >= STABLE
+        size > 0 && e.1.elapsed() >= wait
     }
 
     /// 側錄檔清單（依檔名裡的時間排序）：(檔名, 路徑, 大小)
@@ -2123,7 +2510,9 @@ impl Watcher {
         // 檔與檔交界的第一格沒有前一格可比，cut_diff 記 0（實測交界不在鏡頭切換上）
         let mut prev: Option<image::GrayImage> = None;
         let stills = &self.stills;
-        loop {
+        // 獨立讀取執行緒搭配有界通道：ffmpeg 解碼與 Rust 判斷重疊執行，不再等判斷完才繼續讀
+        let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(2);
+        let reader = std::thread::spawn(move || loop {
             let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(batch);
             while bufs.len() < batch {
                 let mut b = vec![0u8; CANVAS_BYTES];
@@ -2133,6 +2522,15 @@ impl Watcher {
                 bufs.push(b);
             }
             if bufs.is_empty() {
+                break;
+            }
+            let eof = bufs.len() < batch;
+            if tx.send(bufs).is_err() || eof {
+                break;
+            }
+        });
+        for bufs in rx {
+            if self.shared.stopped() {
                 break;
             }
             let chunk = bufs.len().div_ceil(threads);
@@ -2149,7 +2547,6 @@ impl Watcher {
                     .collect();
                 hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
             });
-            let eof = results.len() < batch;
             for (mut info, whole) in results {
                 info.cut_diff = prev
                     .as_ref()
@@ -2158,10 +2555,11 @@ impl Watcher {
                 prev = Some(whole);
                 frames.push(info);
             }
-            if eof || self.shared.stopped() {
+            if self.shared.stopped() {
                 break;
             }
         }
+        drop(reader);
         let status = self
             .shared
             .scan_child
@@ -2816,6 +3214,10 @@ impl Watcher {
     /// 第 i 個和第 i+1 個檔的接縫：下一檔開頭有沒有重複上一檔結尾（聲音比對，結果記起來）。取不到聲音＝None
     fn seam(&mut self, i: usize) -> Option<Seam> {
         let (a, b) = (&self.scanned[i], &self.scanned[i + 1]);
+        // 播出母帶（.mxf）是 EDIUS 匯出的獨立段落，不像電視側錄會有重疊 1 秒的切檔接縫，直接視為乾淨接縫
+        if is_master(&a.path) && is_master(&b.path) {
+            return Some(Seam::Clean { best: 0.0 });
+        }
         let key = format!("{}|{}|{}|{}", a.name, a.size, b.name, b.size);
         if let Some(s) = self.seams.get(&key) {
             return Some(*s);
@@ -4531,6 +4933,62 @@ fn chain_marker(cfg: &AutocutConfig, n: usize) -> PathBuf {
         .join(format!("第{n}段.chain.done"))
 }
 
+/// 已知內建兩顆以上 NVENC 硬體編碼晶片的 NVIDIA 顯卡型號關鍵字（如 Quadro P5000、RTX 4080/4090 等）。
+/// Quadro P2000 等單晶片顯卡不在清單中，會自動維持單路出片，避免互搶 CPU 與編碼器。
+fn has_dual_nvenc(gpu_name: &str) -> bool {
+    let u = gpu_name.to_ascii_uppercase();
+    const DUAL_NVENC_MODELS: [&str; 17] = [
+        "P5000",
+        "P6000",
+        "GP100",
+        "GV100",
+        "RTX 4000",
+        "RTX 5000",
+        "RTX 6000",
+        "RTX 8000",
+        "RTX 4070 TI",
+        "RTX 4080",
+        "RTX 4090",
+        "RTX 5070 TI",
+        "RTX 5080",
+        "RTX 5090",
+        "A5000",
+        "A6000",
+        "L40",
+    ];
+    DUAL_NVENC_MODELS.iter().any(|m| u.contains(m))
+}
+
+/// 依本機 GPU（是否雙 NVENC）與 CPU 執行緒數自動決定同時出片路數（1 或 2）。
+fn detect_render_workers() -> (usize, String) {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if threads < MIN_THREADS_FOR_PARALLEL {
+        return (1, format!("{threads} 緒 CPU，維持單路"));
+    }
+    let gpu = command(Path::new("nvidia-smi"))
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if gpu.lines().any(has_dual_nvenc) {
+        let name = gpu.lines().next().unwrap_or("NVIDIA").trim();
+        (
+            MAX_RENDER_WORKERS,
+            format!("{name}（雙 NVENC）＋ {threads} 緒 CPU，啟用 {MAX_RENDER_WORKERS} 路平行出片"),
+        )
+    } else if !gpu.is_empty() {
+        let name = gpu.lines().next().unwrap_or("NVIDIA").trim();
+        (1, format!("{name}（單 NVENC），維持單路"))
+    } else {
+        (1, format!("{threads} 緒 CPU，維持單路"))
+    }
+}
+
 fn render_loop(
     app: &AppHandle,
     shared: &Arc<Shared>,
@@ -4539,14 +4997,79 @@ fn render_loop(
     cfg0: &AutocutConfig,
     rx: Receiver<Job>,
 ) {
-    let mut pending: std::collections::VecDeque<Job> = Default::default();
+    let (workers, hw_note) = detect_render_workers();
+    shared.log(app, format!("出片並行偵測：{hw_note}"));
+    let mut pending: VecDeque<Job> = Default::default();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let mut active = 0usize;
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut need_check_all = false;
+
+    let drain_done = |done_rx: &Receiver<()>, active: &mut usize| {
+        while done_rx.try_recv().is_ok() {
+            *active = active.saturating_sub(1);
+        }
+    };
+    let wait_all_idle = |done_rx: &Receiver<()>,
+                         active: &mut usize,
+                         handles: &mut Vec<std::thread::JoinHandle<()>>| {
+        while *active > 0 {
+            if done_rx.recv().is_ok() {
+                *active = active.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        for h in handles.drain(..) {
+            let _ = h.join();
+        }
+    };
+
     loop {
+        drain_done(&done_rx, &mut active);
+        if pending.is_empty() {
+            pending.extend(rx.try_iter());
+        }
         let job = match pending.pop_front() {
             Some(j) => j,
-            None => match rx.recv() {
-                Ok(j) => j,
-                Err(_) => break,
-            },
+            None => {
+                // 還有背景出片在跑：不要死等它做完才接下一個工作（否則 2 路平行變單路）；
+                // 輪詢收新工作或等完成通知，等全部閒下來且沒有新工作才檢查全集
+                if active > 0 {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(j) => j,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            drain_done(&done_rx, &mut active);
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    for h in handles.drain(..) {
+                        let _ = h.join();
+                    }
+                    if need_check_all {
+                        need_check_all = false;
+                        let latest = shared
+                            .config
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| cfg0.clone());
+                        if shared.make_all.load(Ordering::SeqCst)
+                            && !shared.all_held.load(Ordering::SeqCst)
+                            && latest.only.is_none()
+                            && !shared.stopped()
+                        {
+                            maybe_concat_all(app, shared, ffmpeg, ffprobe, &latest);
+                        }
+                    }
+                    match rx.recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    }
+                }
+            }
         };
         if shared.stopped() {
             break;
@@ -4558,35 +5081,90 @@ fn render_loop(
             .unwrap()
             .clone()
             .unwrap_or_else(|| cfg0.clone());
-        let cfg = &latest;
         match job {
+            Job::CheckAll => {
+                need_check_all = true;
+            }
             Job::Segment(job) => {
-                let n = job.n;
-                if render_one_segment(app, shared, ffprobe, ffmpeg, &job)
-                    && shared.chain_ready(n).is_some()
-                {
-                    // 正片好了直接串（不經佇列：整批模式這時佇列可能已經關了）
-                    shared
-                        .chain_renders
-                        .lock()
-                        .unwrap()
-                        .insert(n, Render::Queued);
-                    run_chain(app, shared, ffmpeg, ffprobe, cfg, n);
+                need_check_all = true;
+                if workers <= 1 {
+                    let n = job.n;
+                    if render_one_segment(app, shared, ffprobe, ffmpeg, &job)
+                        && shared.chain_ready(n).is_some()
+                    {
+                        shared
+                            .chain_renders
+                            .lock()
+                            .unwrap()
+                            .insert(n, Render::Queued);
+                        run_chain(app, shared, ffmpeg, ffprobe, &latest, n);
+                    }
+                } else {
+                    while active >= workers {
+                        if done_rx.recv().is_ok() {
+                            active = active.saturating_sub(1);
+                        } else {
+                            break;
+                        }
+                    }
+                    let (app2, shared2) = (app.clone(), shared.clone());
+                    let (ffmpeg2, ffprobe2) = (ffmpeg.to_path_buf(), ffprobe.to_path_buf());
+                    let done2 = done_tx.clone();
+                    active += 1;
+                    handles.push(std::thread::spawn(move || {
+                        let n = job.n;
+                        if render_one_segment(&app2, &shared2, &ffprobe2, &ffmpeg2, &job)
+                            && shared2.chain_ready(n).is_some()
+                        {
+                            shared2
+                                .chain_renders
+                                .lock()
+                                .unwrap()
+                                .insert(n, Render::Queued);
+                            run_chain(&app2, &shared2, &ffmpeg2, &ffprobe2, &latest, n);
+                        }
+                        let _ = done2.send(());
+                    }));
                 }
             }
-            Job::Chain(n) => run_chain(app, shared, ffmpeg, ffprobe, cfg, n),
-            Job::CheckAll => {}
+            Job::Chain(n) => {
+                need_check_all = true;
+                if workers <= 1 {
+                    run_chain(app, shared, ffmpeg, ffprobe, &latest, n);
+                } else {
+                    while active >= workers {
+                        if done_rx.recv().is_ok() {
+                            active = active.saturating_sub(1);
+                        } else {
+                            break;
+                        }
+                    }
+                    let (app2, shared2) = (app.clone(), shared.clone());
+                    let (ffmpeg2, ffprobe2) = (ffmpeg.to_path_buf(), ffprobe.to_path_buf());
+                    let done2 = done_tx.clone();
+                    active += 1;
+                    handles.push(std::thread::spawn(move || {
+                        run_chain(&app2, &shared2, &ffmpeg2, &ffprobe2, &latest, n);
+                        let _ = done2.send(());
+                    }));
+                }
+            }
         }
-        // 全集要重新編碼、很久：佇列裡還有工作（正片、串接）就先做完
         pending.extend(rx.try_iter());
-        // 11/07：以前只看開始監看時的設定，監看中取消勾選「合成全集」照樣合成
-        if pending.is_empty()
-            && shared.make_all.load(Ordering::SeqCst)
+    }
+    wait_all_idle(&done_rx, &mut active, &mut handles);
+    if need_check_all && !shared.stopped() {
+        let latest = shared
+            .config
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| cfg0.clone());
+        if shared.make_all.load(Ordering::SeqCst)
             && !shared.all_held.load(Ordering::SeqCst)
-            && cfg.only.is_none()
-            && !shared.stopped()
+            && latest.only.is_none()
         {
-            maybe_concat_all(app, shared, ffmpeg, ffprobe, cfg);
+            maybe_concat_all(app, shared, ffmpeg, ffprobe, &latest);
         }
     }
 }
@@ -4869,62 +5447,74 @@ fn promo_like(
     let tmp = dst.with_extension("part.mp4");
     let base: Vec<String> = [
         "-hide_banner", "-y", "-loglevel", "error", "-i", src,
-        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30000/1001",
+        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30000/1001,format=yuv420p,setparams=colorspace=bt709:range=tv",
     ]
     .map(String::from)
     .to_vec();
-    let tail: Vec<String> = [
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-movflags",
-        "+faststart",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-    ]
-    .map(String::from)
-    .to_vec();
-    // 跟 render_segment 同一組編碼參數
-    let run = |enc: &[&str]| {
+    let tail_for = |audio_codec: &str| -> Vec<String> {
+        [
+            "-c:a",
+            audio_codec,
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    // 跟 render_segment 同一組編碼參數（p2 兼顧畫質與速度，SPS/PPS 與正片一致）
+    let run = |enc: &[&str], audio_codec: &str| {
         let mut a = base.clone();
         a.extend(enc.iter().map(|s| s.to_string()));
         a.extend(profile_args.iter().map(|s| s.to_string()));
-        a.extend(tail.clone());
+        a.extend(tail_for(audio_codec));
         a.push(tmp.display().to_string());
         run_ffmpeg(shared, ffmpeg, &a, info.duration, &mut |_| {})
     };
+    let nvenc_promo = [
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p2",
+        "-b:v",
+        "12M",
+        "-pix_fmt",
+        "yuv420p",
+    ];
+    let x264_promo = [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+    ];
     let r = shared.stage(
         app,
         &format!("promo {secs} 秒轉成正片規格（只做一次）"),
         || {
-            run(&[
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p5",
-                "-b:v",
-                "12M",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .or_else(|e| {
-                shared.log(
-                    app,
-                    format!(
-                        "promo {secs} 秒用顯卡轉檔失敗，改用 CPU：{}",
-                        e.lines().last().unwrap_or("")
-                    ),
-                );
-                run(&[
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                ])
-            })
+            let ac = preferred_audio_codec();
+            run(&nvenc_promo, ac)
+                .or_else(|_| {
+                    if ac != "aac" {
+                        run(&nvenc_promo, "aac")
+                    } else {
+                        Err(String::new())
+                    }
+                })
+                .or_else(|e| {
+                    shared.log(
+                        app,
+                        format!(
+                            "promo {secs} 秒用顯卡轉檔失敗，改用 CPU：{}",
+                            e.lines().last().unwrap_or("")
+                        ),
+                    );
+                    run(&x264_promo, "aac")
+                })
         },
     );
     if let Err(e) = r {
@@ -5133,7 +5723,8 @@ fn run_ffmpeg(
         .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
     let stdout = child.stdout.take().unwrap();
     let err_tail = collect_stderr(child.stderr.take().unwrap());
-    *shared.render_child.lock().unwrap() = Some(child);
+    let is_all = shared.all_progress.lock().unwrap().is_some();
+    let child_id = shared.register_render_child(child, is_all);
     let mut last = Instant::now();
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         if let Some(t) = video::parse_progress_line(&line) {
@@ -5143,24 +5734,29 @@ fn run_ffmpeg(
             }
         }
     }
-    let status = shared
-        .render_child
-        .lock()
-        .unwrap()
-        .take()
-        .map(|mut c| c.wait());
+    let status = shared.take_render_child(child_id).map(|mut c| c.wait());
     match status {
         Some(Ok(s)) if s.success() => Ok(()),
         _ => Err(err_tail.join().unwrap_or_default()),
     }
 }
 
-/// 各段成品的顯示卡編碼參數。聰明輸出重編的小段也用這組，檔頭（SPS／PPS）才會一模一樣、接得起來
+/// Windows 優先使用系統內建 Media Foundation AAC（實測比 ffmpeg 內建 aac 快約 4 倍）；失敗會自動退回 aac
+fn preferred_audio_codec() -> &'static str {
+    if cfg!(windows) {
+        "aac_mf"
+    } else {
+        "aac"
+    }
+}
+
+/// 各段成品的顯示卡編碼參數（p2 實測在 Pascal P2000/P5000 上比 p5 快約 1.8 倍且 12M 畫質一致）。
+/// 聰明輸出重編的小段也用這組，檔頭（SPS／PPS）才會一模一樣、接得起來
 const SEG_NVENC: [&str; 10] = [
     "-c:v",
     "h264_nvenc",
     "-preset",
-    "p5",
+    "p2",
     "-b:v",
     "12M",
     "-pix_fmt",
@@ -5245,15 +5841,28 @@ fn smart_render(
     };
     let total_secs = video::output_duration(spec);
 
-    // 聲音最慢（AAC 只能用一顆 CPU），一開始就另外跑，跟下面切開、重編同時做
+    // 聲音：規格都一樣且沒裁切／增益就直接複製（1～2 秒完成），否則才重編（Windows 優先用 aac_mf）
     let t_start = Instant::now();
     let audio_path = work.join("audio.m4a");
+    let audio_copy = smart_render::can_copy_audio(spec);
+    let audio_cmd_args = if audio_copy {
+        let audio_list = work.join("audio.list.txt");
+        std::fs::write(&audio_list, smart_render::audio_concat_list(spec))
+            .map_err(|e| e.to_string())?;
+        smart_render::audio_copy_args(
+            &audio_list.display().to_string(),
+            &audio_path.display().to_string(),
+        )
+    } else {
+        smart_render::audio_args_with_codec(
+            spec,
+            preferred_audio_codec(),
+            &audio_path.display().to_string(),
+        )
+    };
     let mut audio = KillOnDrop(Some(
         command(ffmpeg)
-            .args(smart_render::audio_args(
-                spec,
-                &audio_path.display().to_string(),
-            ))
+            .args(&audio_cmd_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5423,23 +6032,41 @@ fn smart_render(
         }
     }
 
-    // 等聲音做完：放進 render_child，停止鍵砍得到
+    // 等聲音做完：放進 render_children，停止鍵砍得到
     let t = Instant::now();
-    *shared.render_child.lock().unwrap() = audio.0.take();
+    let audio_child = audio.0.take().ok_or("聲音沒有開始做")?;
+    let is_all = shared.all_progress.lock().unwrap().is_some();
+    let audio_id = shared.register_render_child(audio_child, is_all);
     let status = loop {
-        let st = match shared.render_child.lock().unwrap().as_mut() {
+        let st = match shared.render_children.lock().unwrap().get_mut(&audio_id) {
             Some(c) => c.try_wait().map_err(|e| e.to_string())?,
             None => return Err("聲音被中斷了".into()),
         };
         if let Some(s) = st {
-            shared.render_child.lock().unwrap().take();
+            shared.take_render_child(audio_id);
             break s;
         }
         progress(audio_progress());
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
     };
     if !status.success() {
-        return Err(audio_err.join().unwrap_or_default());
+        let err = audio_err.join().unwrap_or_default();
+        // 若 Windows 的 aac_mf 或直拷異常，退回內建 aac 重編一次，確保不會整支全集失敗
+        if !shared.stopped() && !shared.all_cancel.load(Ordering::SeqCst) {
+            log(format!(
+                "快速音訊處理失敗，改用內建 aac 重編：{}",
+                err.lines().last().unwrap_or("")
+            ));
+            run_ffmpeg(
+                shared,
+                ffmpeg,
+                &smart_render::audio_args(spec, &audio_path.display().to_string()),
+                total_secs,
+                &mut |_| {},
+            )?;
+        } else {
+            return Err(err);
+        }
     }
     let t_audio = t.elapsed().as_secs_f64();
 
@@ -5619,9 +6246,10 @@ fn render_all(
             None,
         )?);
         if i == 0 && !cfg.promo_20.trim().is_empty() {
+            let p20 = promo_like(app, shared, ffmpeg, ffprobe, cfg, 20, &clips[0])?;
             clips.push(clip_of(
                 ffprobe,
-                &cfg.promo_20,
+                &p20,
                 "Promo 20 秒",
                 Join::Cut,
                 None,
@@ -5630,9 +6258,13 @@ fn render_all(
         }
     }
     if !cfg.promo_45.trim().is_empty() {
+        let p45 = match clips.first() {
+            Some(first) => promo_like(app, shared, ffmpeg, ffprobe, cfg, 45, first)?,
+            None => cfg.promo_45.clone(),
+        };
         clips.push(clip_of(
             ffprobe,
-            &cfg.promo_45,
+            &p45,
             "Promo 45 秒",
             Join::Cut,
             None,
@@ -5732,7 +6364,8 @@ fn render_segment(
     let mut g = pre;
     g.extend([
         format!("{cat}concat=n={n_in}:v=1:a=1[vc][ac]"),
-        "[vc]bwdif=mode=send_frame:parity=tff,setsar=1[v0]".to_string(),
+        // 去交錯後統一成 TV 範圍 bt709 yuv420p：避免 JPEG 靜圖（bt470bg/pc）讓 FFmpeg 把整條影片透過 RGB 轉成 yuvj420p（會拖慢 3 倍並破壞全集直拷）
+        "[vc]bwdif=mode=send_frame:parity=tff,setsar=1,format=yuv420p,setparams=colorspace=bt709:range=tv[v0]".to_string(),
     ]);
     let mut cur = "v0".to_string();
     // 同一張圖、同一種遮法的時段併成一個 overlay（輪播時一張圖會出現很多次，不用每次都開一個輸入）
@@ -5763,17 +6396,17 @@ fn render_segment(
                     let (bw, bh) = (BOX.2 - BOX.0, BAND.0 - BOX.1);
                     let (fx, fy, fw, fh) = FULL_IN_BOX;
                     g.push(format!(
-                        "[{inp}:v]scale={W}:{H},crop={bw}:{bh}:{}:{},split[q{si}a][q{si}b]",
+                        "[{inp}:v]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,crop={bw}:{bh}:{}:{},split[q{si}a][q{si}b]",
                         BOX.0, BOX.1
                     ));
                     g.push(format!("[q{si}a]scale={W}:{H}[qb{si}]"));
                     g.push(format!("[q{si}b]scale={fw}:{fh}[qf{si}]"));
                     g.push(format!(
-                        "[qb{si}][qf{si}]overlay={fx}:{fy},format=yuv420p,split[p{si}a][p{si}b]"
+                        "[qb{si}][qf{si}]overlay={fx}:{fy},format=yuva420p,setparams=colorspace=bt709:range=tv,split[p{si}a][p{si}b]"
                     ));
                 } else {
                     g.push(format!(
-                        "[{inp}:v]scale={W}:{H},format=yuv420p,split[p{si}a][p{si}b]"
+                        "[{inp}:v]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=bt709:range=tv,split[p{si}a][p{si}b]"
                     ));
                 }
                 g.push(format!("[p{si}a]crop={W}:{}:0:0[t{si}]", BAND.0));
@@ -5782,28 +6415,40 @@ fn render_segment(
                     H - BAND.1,
                     BAND.1
                 ));
-                g.push(format!("[{cur}][t{si}]overlay=0:0:{en}[m{si}a]"));
-                g.push(format!("[m{si}a][b{si}]overlay=0:{}:{en}[m{si}]", BAND.1));
+                g.push(format!(
+                    "[{cur}][t{si}]overlay=0:0:format=yuv420:{en}[m{si}a]"
+                ));
+                g.push(format!(
+                    "[m{si}a][b{si}]overlay=0:{}:format=yuv420:{en}[m{si}]",
+                    BAND.1
+                ));
             }
             Layout::Dual => {
                 let (bw, bh) = (BOX.2 - BOX.0, BOX.3.min(BAND.0) - BOX.1);
                 // 滿版圖蓋小框：照實際雙框的樣子（FULL_IN_BOX 那塊不等比例壓進框）
                 let (fx, fy, fw, fh) = FULL_IN_BOX;
                 let src = if *still_layout == Layout::Dual {
-                    format!("scale={W}:{H},crop={bw}:{bh}:{}:{}", BOX.0, BOX.1)
+                    format!(
+                        "scale={W}:{H}:out_color_matrix=bt709:out_range=tv,crop={bw}:{bh}:{}:{}",
+                        BOX.0, BOX.1
+                    )
                 } else {
-                    format!("scale={W}:{H},crop={fw}:{fh}:{fx}:{fy},scale={bw}:{bh}")
+                    format!(
+                        "scale={W}:{H}:out_color_matrix=bt709:out_range=tv,crop={fw}:{fh}:{fx}:{fy},scale={bw}:{bh}"
+                    )
                 };
-                g.push(format!("[{inp}:v]{src},format=yuv420p[d{si}]"));
                 g.push(format!(
-                    "[{cur}][d{si}]overlay={}:{}:{en}[m{si}]",
+                    "[{inp}:v]{src},format=yuva420p,setparams=colorspace=bt709:range=tv[d{si}]"
+                ));
+                g.push(format!(
+                    "[{cur}][d{si}]overlay={}:{}:format=yuv420:{en}[m{si}]",
                     BOX.0, BOX.1
                 ));
             }
         }
         cur = format!("m{si}");
     }
-    // 壓 BAR：遮罩之後、水印之前，舊標題出現的時段整張蓋上新的 BAR 圖
+    // 壓 BAR：遮罩之後、水印之前，舊標題出現的時段蓋上新的 BAR 圖（自動裁到非透明範圍加速疊圖）
     let mut n_bar = 0;
     for (bi, (img, ranges)) in job.bars.iter().enumerate() {
         if ranges.is_empty() {
@@ -5811,6 +6456,10 @@ fn render_segment(
         }
         if !Path::new(img).is_file() {
             return Err(format!("找不到 BAR 圖：{img}"));
+        }
+        let crop = overlay_crop(Path::new(img), W, H);
+        if crop == OverlayCrop::Empty {
+            continue;
         }
         args.extend(["-i".into(), img.clone()]);
         let inp = n_in + still_groups.len() + n_bar;
@@ -5820,19 +6469,55 @@ fn render_segment(
             .map(|&(a, b)| format!("between(t,{:.4},{:.4})", rel(a), rel(b)))
             .collect::<Vec<_>>()
             .join("+");
-        g.push(format!("[{inp}:v]scale={W}:{H},format=rgba[bar{bi}]"));
-        g.push(format!("[{cur}][bar{bi}]overlay=0:0:enable='{en}'[bo{bi}]"));
+        match crop {
+            OverlayCrop::Rect(x, y, bw, bh) => {
+                g.push(format!(
+                    "[{inp}:v]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,crop={bw}:{bh}:{x}:{y},format=yuva420p,setparams=colorspace=bt709:range=tv[bar{bi}]"
+                ));
+                g.push(format!(
+                    "[{cur}][bar{bi}]overlay={x}:{y}:format=yuv420:enable='{en}'[bo{bi}]"
+                ));
+            }
+            OverlayCrop::Full | OverlayCrop::Empty => {
+                g.push(format!(
+                    "[{inp}:v]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=bt709:range=tv[bar{bi}]"
+                ));
+                g.push(format!(
+                    "[{cur}][bar{bi}]overlay=0:0:format=yuv420:enable='{en}'[bo{bi}]"
+                ));
+            }
+        }
         cur = format!("bo{bi}");
     }
-    // 水印蓋在最上面（遮罩之後），整張 1920×1080 蓋上
+    // 水印蓋在最上面（遮罩之後），只對實際有畫面的非透明框疊圖（台標＋月份標通常僅佔畫面 3.5%，省 ~24% 時間）
+    let mut n_wm = 0;
     for (wi, p) in job.watermarks.iter().enumerate() {
         if !Path::new(p).is_file() {
             return Err(format!("找不到水印：{p}"));
         }
+        let crop = overlay_crop(Path::new(p), W, H);
+        if crop == OverlayCrop::Empty {
+            continue;
+        }
         args.extend(["-i".into(), p.clone()]);
-        let inp = n_in + still_groups.len() + n_bar + wi;
-        g.push(format!("[{inp}:v]scale={W}:{H},format=rgba[wm{wi}]"));
-        g.push(format!("[{cur}][wm{wi}]overlay=0:0[wmo{wi}]"));
+        let inp = n_in + still_groups.len() + n_bar + n_wm;
+        n_wm += 1;
+        match crop {
+            OverlayCrop::Rect(x, y, bw, bh) => {
+                g.push(format!(
+                    "[{inp}:v]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,crop={bw}:{bh}:{x}:{y},format=yuva420p,setparams=colorspace=bt709:range=tv[wm{wi}]"
+                ));
+                g.push(format!(
+                    "[{cur}][wm{wi}]overlay={x}:{y}:format=yuv420[wmo{wi}]"
+                ));
+            }
+            OverlayCrop::Full | OverlayCrop::Empty => {
+                g.push(format!(
+                    "[{inp}:v]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=bt709:range=tv[wm{wi}]"
+                ));
+                g.push(format!("[{cur}][wm{wi}]overlay=0:0:format=yuv420[wmo{wi}]"));
+            }
+        }
         cur = format!("wmo{wi}");
     }
     g.push(format!("[{cur}]null[vout]"));
@@ -5850,7 +6535,7 @@ fn render_segment(
     std::fs::write(&script, g.join(";\n")).map_err(|e| e.to_string())?;
     let total = job.duration();
     let tmp = job.out.with_extension("part.mp4");
-    let run = |enc: &[&str]| -> Result<(), String> {
+    let run = |enc: &[&str], audio_codec: &str| -> Result<(), String> {
         let mut a = args.clone();
         a.extend([
             "-filter_complex_script".into(),
@@ -5864,7 +6549,7 @@ fn render_segment(
         a.extend(
             [
                 "-c:a",
-                "aac",
+                audio_codec,
                 "-b:a",
                 "192k",
                 "-ar",
@@ -5887,7 +6572,7 @@ fn render_segment(
             .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
         let stdout = child.stdout.take().unwrap();
         let err_tail = collect_stderr(child.stderr.take().unwrap());
-        *shared.render_child.lock().unwrap() = Some(child);
+        let child_id = shared.register_render_child(child, false);
         let mut last = Instant::now();
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(t) = keyword_title_core::video::parse_progress_line(&line) {
@@ -5902,41 +6587,111 @@ fn render_segment(
                 }
             }
         }
-        let status = shared
-            .render_child
-            .lock()
-            .unwrap()
-            .take()
-            .map(|mut c| c.wait());
+        let status = shared.take_render_child(child_id).map(|mut c| c.wait());
         match status {
             Some(Ok(s)) if s.success() => Ok(()),
             _ => Err(err_tail.join().unwrap_or_default()),
         }
     };
-    let r = run(&SEG_NVENC).or_else(|e| {
-        if shared.stopped() {
-            return Err(e);
-        }
-        shared.log(app, format!("第 {} 段 NVENC 不能用，改用 CPU 編碼", job.n));
-        run(&[
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            "30000/1001",
-        ])
-    });
+    let ac = preferred_audio_codec();
+    let r = run(&SEG_NVENC, ac)
+        .or_else(|e| {
+            if shared.stopped() || ac == "aac" {
+                return Err(e);
+            }
+            run(&SEG_NVENC, "aac")
+        })
+        .or_else(|e| {
+            if shared.stopped() {
+                return Err(e);
+            }
+            shared.log(app, format!("第 {} 段 NVENC 不能用，改用 CPU 編碼", job.n));
+            run(
+                &[
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-r",
+                    "30000/1001",
+                ],
+                "aac",
+            )
+        });
     if let Err(e) = r {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     // 寫好才換上正式檔名，出到一半停掉不會留下半個第N段.mp4
     std::fs::rename(&tmp, &job.out).map_err(|e| format!("無法寫入 {}：{e}", job.out.display()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayCrop {
+    Empty,
+    Full,
+    Rect(u32, u32, u32, u32),
+}
+
+/// 掃描透明 PNG（台標、月份標、BAR 圖）的實際非透明邊界框（對齊偶數座標供 yuv420 疊圖）。
+/// 若非透明區佔全畫面 75% 以上直接疊整張；讀失敗也安全退回 Full。
+fn overlay_crop(path: &Path, target_w: u32, target_h: u32) -> OverlayCrop {
+    let Ok(img) = image::open(path) else {
+        return OverlayCrop::Full;
+    };
+    let rgba = if img.width() == target_w && img.height() == target_h {
+        img.to_rgba8()
+    } else {
+        img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    };
+    overlay_crop_rgba(&rgba)
+}
+
+fn overlay_crop_rgba(rgba: &image::RgbaImage) -> OverlayCrop {
+    let (w, h) = rgba.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    let mut found = false;
+    for (x, y, px) in rgba.enumerate_pixels() {
+        if px[3] > 0 {
+            found = true;
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+    }
+    if !found {
+        return OverlayCrop::Empty;
+    }
+    // yuv420 色度以 2×2 為單位：座標往外對齊偶數，不切掉任何邊緣像素
+    let x0 = min_x & !1;
+    let y0 = min_y & !1;
+    let x1 = ((max_x + 2) & !1).min(w);
+    let y1 = ((max_y + 2) & !1).min(h);
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw == 0 || bh == 0 {
+        return OverlayCrop::Empty;
+    }
+    // 非透明區域已超過 75% 就直接疊整張，省掉 crop
+    if u64::from(bw) * u64::from(bh) * 4 >= u64::from(w) * u64::from(h) * 3 {
+        OverlayCrop::Full
+    } else {
+        OverlayCrop::Rect(x0, y0, bw, bh)
+    }
 }
 
 /// 成品長度跟段落長度差不到 1 秒才算成功
@@ -6218,6 +6973,50 @@ mod tests {
         .unwrap();
         assert!(matches!(c.titles, TitlesSource::Sync(ref d) if d == "20261022"));
         assert!(c.auto_render && c.make_all && c.only.is_none());
+    }
+
+    #[test]
+    fn dual_nvenc_detection_distinguishes_p5000_and_p2000() {
+        assert!(has_dual_nvenc("NVIDIA Quadro P5000"));
+        assert!(has_dual_nvenc("NVIDIA GeForce RTX 4090"));
+        assert!(!has_dual_nvenc("NVIDIA Quadro P2000"));
+        assert!(!has_dual_nvenc("NVIDIA GeForce GTX 1060 6GB"));
+    }
+
+    #[test]
+    fn overlay_crop_finds_even_aligned_bbox() {
+        let empty = image::RgbaImage::new(100, 60);
+        assert_eq!(overlay_crop_rgba(&empty), OverlayCrop::Empty);
+
+        let mut img = image::RgbaImage::new(100, 60);
+        img.put_pixel(11, 7, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(25, 19, image::Rgba([255, 0, 0, 128]));
+        // 11..=25 → 偶數對齊 10..26（寬 16）；7..=19 → 偶數對齊 6..20（高 14）
+        assert_eq!(overlay_crop_rgba(&img), OverlayCrop::Rect(10, 6, 16, 14));
+
+        let full = image::RgbaImage::from_pixel(100, 60, image::Rgba([0, 0, 0, 255]));
+        assert_eq!(overlay_crop_rgba(&full), OverlayCrop::Full);
+    }
+
+    #[test]
+    fn mxf_cache_cleanup_removes_old_day_and_part_files() {
+        let root = std::env::temp_dir().join(format!("ktt-mxf-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("CM22OK-1215-01.MXF"), b"today").unwrap();
+        std::fs::write(root.join("CM22OK-1215-01.MXF.meta"), b"5").unwrap();
+        std::fs::write(root.join("CM22OK-1214-01.MXF"), b"old").unwrap();
+        std::fs::write(root.join("CM22OK-1215-02.MXF.part"), b"half").unwrap();
+
+        assert!(is_cached_on_disk(&root, "CM22OK-1215-01.MXF", 5));
+        assert!(!is_cached_on_disk(&root, "CM22OK-1215-01.MXF", 99));
+
+        cleanup_mxf_cache(&root, "1215");
+        assert!(root.join("CM22OK-1215-01.MXF").is_file());
+        assert!(root.join("CM22OK-1215-01.MXF.meta").is_file());
+        assert!(!root.join("CM22OK-1214-01.MXF").exists());
+        assert!(!root.join("CM22OK-1215-02.MXF.part").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
