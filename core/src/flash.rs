@@ -25,7 +25,7 @@ pub struct FlashCandidate {
     pub peak: f64,
     /// 閃白前最後一格乾淨畫面的時間
     pub clean_frame: f64,
-    /// 切點：閃白開始變亮的第一格時間。輸出用 end＝這個值，乾淨那格是最後一格。
+    /// 切點：閃白中心點（開始變亮與淡出結束的中間），讓前一段尾音完整播完，後續全集疊加閃白時直接銜接白色。
     pub cut: f64,
 }
 
@@ -44,7 +44,10 @@ impl YavgParser {
     /// 讀到一格完整的（時間, 亮度）就回傳。
     pub fn push_line(&mut self, line: &str) -> Option<(f64, f64)> {
         if let Some(rest) = line.split("pts_time:").nth(1) {
-            self.time = rest.split_whitespace().next().and_then(|t| t.parse::<f64>().ok());
+            self.time = rest
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<f64>().ok());
         } else if let Some(v) = line.trim().strip_prefix("lavfi.signalstats.YAVG=") {
             if let (Some(t), Ok(y)) = (self.time.take(), v.trim().parse::<f64>()) {
                 return Some((t + self.offset, y));
@@ -71,7 +74,7 @@ pub struct FlashScanner {
 
 const WINDOW: usize = 300;
 const CHECK_EVERY: usize = 30;
-const CONFIRM_SECS: f64 = 0.5;
+const CONFIRM_SECS: f64 = 0.8;
 
 impl Default for FlashScanner {
     fn default() -> Self {
@@ -81,7 +84,10 @@ impl Default for FlashScanner {
 
 impl FlashScanner {
     pub fn new() -> Self {
-        Self { frames: Vec::new(), since_check: 0 }
+        Self {
+            frames: Vec::new(),
+            since_check: 0,
+        }
     }
 
     pub fn push(&mut self, frame: (f64, f64)) -> Option<FlashCandidate> {
@@ -106,7 +112,9 @@ impl FlashScanner {
 
     fn check(&self, confirmed_before: f64) -> Option<FlashCandidate> {
         let start = self.frames.len().saturating_sub(WINDOW);
-        find_flashes(&self.frames[start..]).into_iter().find(|c| c.peak <= confirmed_before)
+        find_flashes(&self.frames[start..])
+            .into_iter()
+            .find(|c| c.peak <= confirmed_before)
     }
 }
 
@@ -124,7 +132,11 @@ pub fn find_flashes(frames: &[(f64, f64)]) -> Vec<FlashCandidate> {
         // 有些閃白會在全白停一陣子（剪映：頂端連續十幾格 235，彼此只差 0.00x），
         // 先退到全白開始的那格，再往回找變亮的過程
         let mut k = i;
-        while k > 0 && i - k < MAX_RAMP_FRAMES && y(k - 1) >= WHITE_MIN && (y(k) - y(k - 1)).abs() <= PLATEAU_EPS {
+        while k > 0
+            && i - k < MAX_RAMP_FRAMES
+            && y(k - 1) >= WHITE_MIN
+            && (y(k) - y(k - 1)).abs() <= PLATEAU_EPS
+        {
             k -= 1;
         }
         let mut j = k;
@@ -134,11 +146,38 @@ pub fn find_flashes(frames: &[(f64, f64)]) -> Vec<FlashCandidate> {
         if k - j < 2 || y(i) - y(j) < MIN_RISE {
             continue;
         }
+        // 往後找全白結束與淡出結束的那一格（與往回找變亮對稱）：
+        // 全集串接時本來就會在切點再疊一次閃白，切在閃白中心點能讓前一段聲音完整播完、
+        // 不因提前切在乾淨畫面而被吃掉尾音，同時也不會帶進後段（YT）的聲音。
+        let mut p_end = i;
+        while p_end + 1 < frames.len()
+            && p_end - i < MAX_RAMP_FRAMES
+            && y(p_end + 1) >= WHITE_MIN
+            && (y(p_end + 1) - y(p_end)).abs() <= PLATEAU_EPS
+        {
+            p_end += 1;
+        }
+        let mut end = p_end;
+        while end + 1 < frames.len()
+            && end - p_end < MAX_RAMP_FRAMES
+            && y(end) - y(end + 1) > STEP_EPS
+        {
+            end += 1;
+        }
         let peak = frames[i].0;
         if out.last().is_some_and(|c| peak - c.peak < MERGE_SECS) {
             continue;
         }
-        out.push(FlashCandidate { peak, clean_frame: frames[j].0, cut: frames[j + 1].0 });
+        let cut = if end > p_end {
+            (frames[j + 1].0 + frames[end].0) / 2.0
+        } else {
+            frames[(k + p_end) / 2].0
+        };
+        out.push(FlashCandidate {
+            peak,
+            clean_frame: frames[j].0,
+            cut,
+        });
     }
     out
 }
@@ -150,37 +189,47 @@ mod tests {
     const FPS: f64 = 29.97;
 
     fn frames(values: &[f64]) -> Vec<(f64, f64)> {
-        values.iter().enumerate().map(|(i, &y)| (i as f64 / FPS, y)).collect()
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| (i as f64 / FPS, y))
+            .collect()
     }
 
     /// 一般畫面（亮度在 base 附近小幅晃動）
     fn content(n: usize, base: f64) -> Vec<f64> {
-        (0..n).map(|i| base + [0.0, 0.2, -0.1, 0.15][i % 4]).collect()
+        (0..n)
+            .map(|i| base + [0.0, 0.2, -0.1, 0.15][i % 4])
+            .collect()
     }
 
     /// 閃白：從 from 逐格變亮到 235，再逐格淡到 to
     fn flash(from: f64, to: f64) -> Vec<f64> {
-        let up: Vec<f64> = (1..=7).map(|k| from + (235.0 - from) * (k as f64 / 7.0).powi(2)).collect();
-        let down: Vec<f64> = (1..=7).map(|k| 235.0 - (235.0 - to) * (k as f64 / 7.0)).collect();
+        let up: Vec<f64> = (1..=7)
+            .map(|k| from + (235.0 - from) * (k as f64 / 7.0).powi(2))
+            .collect();
+        let down: Vec<f64> = (1..=7)
+            .map(|k| 235.0 - (235.0 - to) * (k as f64 / 7.0))
+            .collect();
         [up, down].concat()
     }
 
     #[test]
-    fn finds_the_last_clean_frame_before_the_flash() {
+    fn finds_the_flash_center_to_preserve_tail_audio() {
         let mut v = content(90, 110.0);
         v.extend(flash(110.0, 90.0));
         v.extend(content(60, 90.0));
         let r = find_flashes(&frames(&v));
         assert_eq!(r.len(), 1);
-        // 第 89 格是最後一格一般畫面，第 90 格開始變亮
+        // 第 89 格是最後一格一般畫面，第 90 格開始變亮，第 103 格淡出完成 → 中心切點在 96.5 格
         assert!((r[0].clean_frame - 89.0 / FPS).abs() < 1e-9, "{r:?}");
-        assert!((r[0].cut - 90.0 / FPS).abs() < 1e-9, "{r:?}");
+        assert!((r[0].cut - 96.5 / FPS).abs() < 1e-9, "{r:?}");
         assert!((r[0].peak - 96.0 / FPS).abs() < 1e-9, "{r:?}");
     }
 
     #[test]
     fn a_flash_that_holds_on_white_is_still_found() {
-        // 實際剪映的閃白（2026-10-18 樣本 4:55）：10 格線性變亮、全白停 14 格、再淡出
+        // 實際剪映的閃白（2026-10-18 樣本 4:55）：10 格線性變亮、全白停 14 格、再淡出 10 格
         let mut v = content(90, 87.0);
         v.extend((1..=10).map(|k| 87.0 + 14.8 * k as f64));
         v.push(234.996);
@@ -191,7 +240,24 @@ mod tests {
         let r = find_flashes(&frames(&v));
         assert_eq!(r.len(), 1, "{r:?}");
         assert!((r[0].clean_frame - 89.0 / FPS).abs() < 1e-9, "{r:?}");
-        assert!((r[0].cut - 90.0 / FPS).abs() < 1e-9, "{r:?}");
+        // 第 90 格開始變亮、第 123 格淡出結束 → 中心落在全白平台正中央 106.5 格
+        assert!((r[0].cut - 106.5 / FPS).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn asymmetric_xfade_fadewhite_cuts_at_exact_audio_boundary() {
+        // 實測 ffmpeg xfade=fadewhite（0.5 秒置中於切點）：3 格快速拉白、11 格淡出回一般畫面
+        let mut v = content(30, 84.0);
+        v.extend([
+            101.1, 176.2, 240.9, 248.7, 241.4, 232.0, 220.2, 206.3, 191.4, 175.7, 160.7, 147.9,
+            138.3, 128.9, 115.4,
+        ]);
+        v.extend(content(30, 115.4));
+        let r = find_flashes(&frames(&v));
+        assert_eq!(r.len(), 1, "{r:?}");
+        // 開始變亮在第 30 格、淡出結束在第 44 格 → 中點第 37 格（正好是原本 0.5 秒閃白的切點位置）
+        assert!((r[0].clean_frame - 29.0 / FPS).abs() < 1e-9, "{r:?}");
+        assert!((r[0].cut - 37.0 / FPS).abs() < 1e-9, "{r:?}");
     }
 
     #[test]
@@ -220,7 +286,7 @@ mod tests {
         let r = find_flashes(&frames(&v));
         assert_eq!(r.len(), 2);
         assert!(r[0].peak < r[1].peak);
-        assert!((r[0].cut - 60.0 / FPS).abs() < 1e-9);
+        assert!((r[0].cut - 66.5 / FPS).abs() < 1e-9);
     }
 
     #[test]
@@ -241,8 +307,11 @@ mod tests {
             }
         }
         let c = hit.expect("found a flash");
-        assert!((c.cut - 400.0 / FPS).abs() < 1e-9, "{c:?}");
-        assert!(read < 500, "stopped soon after the first flash, read {read}");
+        assert!((c.cut - 406.5 / FPS).abs() < 1e-9, "{c:?}");
+        assert!(
+            read < 500,
+            "stopped soon after the first flash, read {read}"
+        );
     }
 
     #[test]
@@ -256,7 +325,7 @@ mod tests {
             hit = hit.or(scanner.push(f));
         }
         let c = hit.or(scanner.finish()).expect("found a flash");
-        assert!((c.cut - 50.0 / FPS).abs() < 1e-9, "{c:?}");
+        assert!((c.cut - 56.5 / FPS).abs() < 1e-9, "{c:?}");
     }
 
     #[test]
