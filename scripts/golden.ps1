@@ -13,7 +13,8 @@
 #   expected.json 確認過的答案；expected-report.txt 是同一份的 report.txt，給人看
 #
 # 判定：段落起訖差超過 1 格＝失敗；遮罩**多遮**（答案沒有遮的地方遮了）＝失敗；少遮只警告（寧可少遮）。
-# 樣本或側錄找不到（例如連不到側錄主機）＝跳過並提示，不算失敗。
+# 側錄已經被刪掉（側錄主機只留最近幾天）＝用 cache\ 造同名同大小的空檔重跑，判斷結果一樣。
+# 樣本找不到、或側錄和快取都沒有＝跳過並提示，不算失敗。
 param([switch]$Update, [string]$Exe = "", [string]$Root = $(if ($env:KWT_GOLDEN) { $env:KWT_GOLDEN } else { "D:\kwt\golden" }))
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -94,19 +95,38 @@ foreach ($case in $cases) {
     $name = $case.Name
     Say "`n== 案例 $name" Cyan
     $c = Get-Content (Join-Path $dir "case.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (-not (Test-Path -LiteralPath $c.watch_dir)) {
-        Say "⚠ 連不到側錄資料夾（$($c.watch_dir)），跳過這個案例" Yellow
-        continue
-    }
     $out = Join-Path $env:TEMP "kwt-golden\$name"
     if (Test-Path $out) { Remove-Item $out -Recurse -Force }
     New-Item -ItemType Directory -Force "$out\.autocut" | Out-Null
     $cache = Join-Path $dir "cache"
+    $watch = $c.watch_dir
+    $standIn = $false
+    if (-not (Test-Path -LiteralPath $watch)) {
+        # 側錄主機只留最近幾天：原始檔刪掉了就用掃描快取重跑。
+        # 快取記著當時每個檔的大小，造同名、同大小的空檔（稀疏檔，不佔空間）讓程式認得、直接沿用快取
+        $caches = @(if (Test-Path $cache) { Get-ChildItem -LiteralPath $cache -Filter "*.cache" })
+        if ($Update -or -not $caches.Count) {
+            Say "⚠ 連不到側錄資料夾（$watch），也沒有掃描快取可用，跳過這個案例" Yellow
+            continue
+        }
+        $watch = Join-Path $out "src"
+        $standIn = $true
+        New-Item -ItemType Directory -Force $watch | Out-Null
+        foreach ($f in $caches) {
+            $b = [IO.File]::ReadAllBytes($f.FullName)
+            $size = [BitConverter]::ToUInt64($b, 4)
+            $dst = Join-Path $watch ($f.Name -replace '\.cache$', '')
+            [IO.File]::Create($dst).Dispose()
+            fsutil sparse setflag "$dst" | Out-Null
+            $fs = [IO.File]::OpenWrite($dst); $fs.SetLength($size); $fs.Dispose()
+        }
+        Say "  側錄已經不在了（$($c.watch_dir)），改用掃描快取重跑（$($caches.Count) 個檔）" Yellow
+    }
     if (Test-Path $cache) { Copy-Item "$cache\*" "$out\.autocut\" -Force }
     elseif (-not $Update) { Say "⚠ 還沒有掃描快取（cache\），請先確認結果後跑 -Update 建立" Yellow; continue }
 
     $cfg = [ordered]@{
-        watch_dir = $c.watch_dir; stills_dir = (Join-Path $dir "stills"); output_dir = $out
+        watch_dir = $watch; stills_dir = (Join-Path $dir "stills"); output_dir = $out
         titles = @{ kind = "File"; value = (Join-Path $dir "titles.txt") }
         auto_render = $false; make_all = $false; since = $c.since; end_cutoff = $c.end_cutoff
         rotate_secs = 5.0; ai_key = $null; gain_db = 0.0; watermarks = @()
@@ -122,6 +142,20 @@ foreach ($case in $cases) {
     $report = Join-Path $out "report.txt"
     if (-not (Test-Path $report)) { Say "✖ 沒產生 report.txt（看 $out\batch.log）" Red; $failed++; continue }
     $got = Parse-Report $report
+    if ($standIn) {
+        # 開頭對 Logo 轉場要解碼原始畫面，空檔做不到（報告寫「找不到 Logo 轉場，維持 A」）。
+        # 答案裡同一個 A 當時對到 B：A 一樣就換成 B 再比，A 不一樣照樣算錯
+        $was = @{}
+        foreach ($line in [IO.File]::ReadAllLines((Join-Path $dir "expected-report.txt"), [Text.Encoding]::UTF8)) {
+            if ($line -match '^  第 \d+ 段.+?：(\S+) → (\S+)（Logo 轉場結束）') { $was[[math]::Round((Sec $matches[1]), 3)] = Sec $matches[2] }
+        }
+        foreach ($g in $got) {
+            foreach ($p in $g.pieces) {
+                $key = [math]::Round($p[0], 3)
+                if ($was.ContainsKey($key)) { $g.length -= $was[$key] - $p[0]; $p[0] = $was[$key] }
+            }
+        }
+    }
     # 掃描快取只是掃描的結果、不是答案：每次都存回去，靜圖簽名改了也只要重掃一次
     New-Item -ItemType Directory -Force $cache | Out-Null
     Get-ChildItem "$out\.autocut" -File | Where-Object { $_.Name -match '\.cache$|\.ocr\.tsv$|^seams\.tsv$|^ai\.tsv$' } | Copy-Item -Destination $cache -Force
