@@ -14,6 +14,8 @@ const VIDEO_EXTENSIONS = ["mp4", "mov", "mkv", "m4v", "avi", "mxf", "webm"];
 const OUTPUT = { width: 1920, height: 1080, fps: "30000/1001" };
 /** 整條 timeline 大約放幾張縮圖 */
 const TIMELINE_THUMBS = 36;
+/** 點切點、巡切點時，切點前後各播幾秒（跟微調器的「播放這個接點」一樣） */
+const CUT_PREVIEW_SECS = 3;
 
 /**
  * 所有素材，key → { path, info: ProbeInfo, start, end }。
@@ -403,6 +405,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     }
     timeline.replaceChildren();
     ruler.replaceChildren();
+    drawCuts();
     if (!seq.length) {
       timeline.innerHTML = '<div class="timeline-empty muted">選擇影片後會顯示在這裡</div>';
       el("Total").textContent = "";
@@ -445,6 +448,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
       block.addEventListener("click", (ev) => {
         const rect = block.getBoundingClientRect();
         const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+        endCut();
         tlGoto(i, clipRange(item).start + frac * used, false);
       });
       timeline.appendChild(block);
@@ -483,7 +487,8 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
   //
   // 近似成品：閃白用白色遮罩模擬（前一段最後半個過場淡到白、下一段前半個過場從白淡出），
   // 不像 xfade 那樣兩段重疊，音量也沒有 +6dB。拿來確認順序、裁切點、有沒有放錯片。
-  const tl = { idx: -1, seq: [], placements: [], total: 0, blocks: [], raf: 0, switching: false };
+  // cut：正在看第幾個切點；tour：切點巡一遍中；stopAt：播到成品這一秒就停（或接下一個切點）
+  const tl = { idx: -1, seq: [], placements: [], total: 0, blocks: [], raf: 0, switching: false, cut: null, tour: false, stopAt: null };
 
   function clipRange(item) {
     const c = store[item.key];
@@ -539,7 +544,8 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     const range = el("OutRange");
     range.max = String(Math.max(tl.total, 0.01));
     if (!outDragging) range.value = String(out);
-    el("OutTime").textContent = `${fmtPrecise(out)} / ${fmtPrecise(tl.total)}`;
+    const which = tl.cut != null ? `切點 ${tl.cut + 1}/${cutList().length}　` : "";
+    el("OutTime").textContent = `${which}${fmtPrecise(out)} / ${fmtPrecise(tl.total)}`;
   }
 
   {
@@ -550,13 +556,103 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     });
     range.addEventListener("change", () => {
       outDragging = false;
+      endCut();
       const at = locateOut(+range.value);
       if (at) tlGoto(at.idx, at.seconds, !el("Player").paused);
     });
   }
 
+  // --- 成品總覽：進度條一直顯示，每個切點一條刻度＋下面一排可以點的切點 ---
+  //
+  // 以前要按播放才出現、而且沒刻度，看不出整個全集切在哪裡（12/11 使用者回報）。
+  // 點切點＝從前 CUT_PREVIEW_SECS 秒播到後 CUT_PREVIEW_SECS 秒；「切點巡一遍」＝每個切點都這樣連著播。
+
+  /** 每個切點（第 i 段開頭）在成品上的時間 */
+  function cutList() {
+    return tl.seq.slice(1).map((item, k) => ({
+      at: contentAt(tl.placements[k + 1]),
+      from: tl.seq[k].label,
+      to: item.label,
+      flash: item.join !== "cut",
+    }));
+  }
+
+  function drawCuts() {
+    const bar = el("OutBar");
+    const ticks = el("OutTicks");
+    const chips = el("Cuts");
+    bar.classList.toggle("hidden", !tl.seq.length);
+    ticks.replaceChildren();
+    chips.replaceChildren();
+    if (!tl.seq.length) return;
+    if (tl.idx < 0) showOutPos(0);
+    const cuts = cutList();
+    el("TourBtn").classList.toggle("hidden", !cuts.length);
+    cuts.forEach((c, k) => {
+      const what = `${c.from} → ${c.to}（${c.flash ? "閃白" : "直接接"}）`;
+      const tick = document.createElement("div");
+      tick.className = `out-tick${c.flash ? "" : " cut"}`;
+      tick.style.left = `${(c.at / Math.max(tl.total, 0.01)) * 100}%`;
+      tick.title = `${fmtPrecise(c.at)} ${what}：點一下播前後各 ${CUT_PREVIEW_SECS} 秒`;
+      tick.addEventListener("click", () => playCut(k));
+      ticks.appendChild(tick);
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "out-cut";
+      chip.textContent = `${c.flash ? "⚡" : "｜"} ${fmtTime(c.at)} ${c.to}`;
+      chip.title = tick.title;
+      chip.addEventListener("click", () => playCut(k));
+      chips.appendChild(chip);
+    });
+    markCut();
+  }
+
+  /** 正在看的切點（刻度、按鈕）標出來 */
+  function markCut() {
+    const k = tl.cut ?? -1;
+    el("OutTicks").querySelectorAll(".out-tick").forEach((t, i) => t.classList.toggle("active", i === k));
+    el("Cuts").querySelectorAll(".out-cut").forEach((c, i) => c.classList.toggle("active", i === k));
+    el("TourBtn").textContent = tl.tour ? "■ 停止巡切點" : "▶ 切點巡一遍";
+  }
+
+  /** 播第 k 個切點前後各 CUT_PREVIEW_SECS 秒；巡切點時播完接下一個 */
+  function playCut(k, tour = false) {
+    const c = cutList()[k];
+    if (!c) return endCut();
+    const at = locateOut(Math.max(0, c.at - CUT_PREVIEW_SECS));
+    if (!at) return endCut();
+    tl.cut = k;
+    tl.tour = tour;
+    tl.stopAt = c.at + CUT_PREVIEW_SECS;
+    markCut();
+    tlGoto(at.idx, at.seconds, true);
+  }
+
+  /** 停在切點後：巡切點就接下一個，不然停下來 */
+  function cutDone() {
+    const next = (tl.cut ?? -1) + 1;
+    if (tl.tour && next < cutList().length) return playCut(next, true);
+    el("Player").pause();
+    endCut();
+  }
+
+  function endCut() {
+    tl.cut = null;
+    tl.tour = false;
+    tl.stopAt = null;
+    markCut();
+  }
+
+  el("TourBtn").addEventListener("click", () => {
+    if (tl.tour) {
+      el("Player").pause();
+      return endCut();
+    }
+    playCut(0, true);
+  });
+
   function tlStop() {
-    el("OutBar").classList.add("hidden");
+    endCut();
     tl.idx = -1;
     if (tl.raf) cancelAnimationFrame(tl.raf);
     tl.raf = 0;
@@ -607,6 +703,10 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     el("PlayerLabel").textContent =
       `播放時間軸（尚未輸出，閃白與音量為近似）：${item.label}。播放器自己的進度條是原始檔長度，請看上面的「成品」進度條`;
     showOutPos(outAt);
+    if (tl.stopAt != null && outAt >= tl.stopAt && !player.paused) {
+      tl.stopAt = null;
+      return cutDone();
+    }
 
     // 播放中提早一點換段（偵測有延遲）；暫停時停在切點前最後一格要能看，不換段
     if (t >= end - (player.paused ? 0 : 0.03) || player.ended) {
@@ -792,6 +892,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
 
   el("PlayTimelineBtn").addEventListener("click", () => {
     if (!tl.seq.length) return;
+    endCut();
     tlGoto(0, clipRange(tl.seq[0]).start, true);
   });
 

@@ -145,9 +145,14 @@
           </div>
           <div id="singleOutBar" class="out-bar hidden">
             <span class="muted">成品</span>
-            <input id="singleOutRange" type="range" min="0" max="1" step="0.01" value="0" />
+            <div class="out-track">
+              <input id="singleOutRange" type="range" min="0" max="1" step="0.01" value="0" />
+              <div id="singleOutTicks" class="out-ticks"></div>
+            </div>
             <span id="singleOutTime" class="precise"></span>
+            <button id="singleTourBtn" type="button" class="ghost small">▶ 切點巡一遍</button>
           </div>
+          <div id="singleCuts" class="out-cuts"></div>
           <div id="singleStepBar" class="step-bar hidden">
             <button class="ghost small" data-step="-1s" title="Shift + ←">◀◀ 1 秒</button>
             <button class="ghost small" data-step="-1f" title="←">◀ 1 格</button>
@@ -242,9 +247,14 @@
           </div>
           <div id="fullOutBar" class="out-bar hidden">
             <span class="muted">成品</span>
-            <input id="fullOutRange" type="range" min="0" max="1" step="0.01" value="0" />
+            <div class="out-track">
+              <input id="fullOutRange" type="range" min="0" max="1" step="0.01" value="0" />
+              <div id="fullOutTicks" class="out-ticks"></div>
+            </div>
             <span id="fullOutTime" class="precise"></span>
+            <button id="fullTourBtn" type="button" class="ghost small">▶ 切點巡一遍</button>
           </div>
+          <div id="fullCuts" class="out-cuts"></div>
           <div id="fullStepBar" class="step-bar hidden">
             <button class="ghost small" data-step="-1s" title="Shift + ←">◀◀ 1 秒</button>
             <button class="ghost small" data-step="-1f" title="←">◀ 1 格</button>
