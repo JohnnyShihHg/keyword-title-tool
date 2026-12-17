@@ -2,7 +2,7 @@
 // 時段是成品的段內時間，可以直接貼同事回報的剪輯時間碼「00;16;01;20-00;16;10;25」（;＝29.97 掉格、:＝不掉格，最後一節是格數）
 // 或一般的「16:01.6-16:10.8」。靜圖可以選好幾張：Rust 端照版型切開，每截用同版型最像的；不選就從這段能用的挑（plan::manual_plan）。
 // 設定依日期存在 localStorage＋成品資料夾的備份（autocut.js 的 acDayLoad／acDaySave），改了就送給監看中的 Rust（autocut_set_manual_masks）。
-// 和 bars.js 共用 acParseTime、acFmtTime；和 autocut.js 共用 invoke、$、dialog、dateInput、convertFileSrc、acStatus、acMessage。
+// 和 video_shared.js／autocut.js 共用全域的 invoke、$、mkEl、dialog、dateInput、convertFileSrc、acFmtTime、acParseRanges、acStatus、acMessage。
 
 let acMasks = {}; // 段號 → [{ ranges: "16:01.6-16:10.8", stills: [路徑…] }]（舊設定是單張的 still）
 let acMasksDate = null;
@@ -20,33 +20,7 @@ function acSaveMasks() {
   acDaySave("acMasks", acMasks);
 }
 
-/** 剪輯時間碼「00;16;01;20」「00:16:01:20」→ 秒（29.97fps；用 ; 的是掉格時間碼）；其他格式交給 acParseTime */
-function acParseMaskTime(s) {
-  const t = s.trim();
-  const m = t.match(/^(\d+)[:;](\d+)[:;](\d+)([:;.,])(\d+)$/);
-  if (m && (t.includes(";") || m[4] === ":")) {
-    const [h, mi, se, ff] = [m[1], m[2], m[3], m[5]].map(Number);
-    if (mi > 59 || se > 59 || ff > 29) return null;
-    const minutes = h * 60 + mi;
-    let frames = (minutes * 60 + se) * 30 + ff;
-    if (t.includes(";")) frames -= 2 * (minutes - Math.floor(minutes / 10));
-    return frames / (30000 / 1001);
-  }
-  return acParseTime(t);
-}
-
-/** 「16:01.6-16:10.8, 00;17;00;00-00;17;05;00」→ [[秒, 秒], …]；看不懂回傳 null */
-function acParseMaskRanges(text) {
-  const out = [];
-  for (const part of text.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean)) {
-    const [a, b, extra] = part.split(/\s*[-~～–]\s*/);
-    const s = acParseMaskTime(a || "");
-    const e = acParseMaskTime(b || "");
-    if (extra != null || s == null || e == null || e <= s) return null;
-    out.push([s, e]);
-  }
-  return out;
-}
+const acParseMaskRanges = acParseRanges;
 
 function acMaskComplete(m) {
   return !!(acParseMaskRanges(m.ranges || "") || []).length;
@@ -89,14 +63,14 @@ function acBuildMasks() {
       details.innerHTML = `<summary><span class="ac-bar-name">第 ${n} 段</span><span class="ac-bar-count"></span><span class="spacer"></span>
         <button type="button" class="ghost small ac-bar-add">＋ 新增遮罩</button></summary><div class="ac-bar-list"></div>`;
       const el = { details, count: details.querySelector(".ac-bar-count"), list: details.querySelector(".ac-bar-list"), items: [] };
-      details.querySelector(".ac-bar-add").onclick = (e) => {
+      details.querySelector(".ac-bar-add").addEventListener("click", (e) => {
         e.preventDefault(); // 不要觸發收合
         (acMasks[n] ||= []).push({ ranges: "", stills: [] });
         acSaveMasks();
         details.open = true;
         acBuildMaskItems(n);
         el.list.lastElementChild?.querySelector(".ac-mask-ranges")?.focus();
-      };
+      });
       acMaskEls[n] = el;
       acBuildMaskItems(n);
       return details;
@@ -127,46 +101,53 @@ function acBuildMaskItems(n) {
       const drawStills = () => {
         box.replaceChildren(
           ...list.map((path, j) => {
-            const t = document.createElement("button");
-            t.type = "button";
-            t.className = "ac-bar-thumb ac-mask-thumb";
-            t.title = `${path}\n點一下移除這張`;
-            const img = document.createElement("img");
-            img.src = convertFileSrc(path);
-            img.alt = path.split(/[\\/]/).pop();
-            img.onerror = () => t.replaceChildren(img.alt);
+            const t = mkEl("button", {
+              type: "button",
+              className: "ac-bar-thumb ac-mask-thumb",
+              title: `${path}\n點一下移除這張`,
+              on: {
+                click: () => {
+                  list.splice(j, 1);
+                  drawStills();
+                  acPushMasks(n);
+                },
+              },
+            });
+            const img = mkEl("img", { src: convertFileSrc(path), alt: path.split(/[\\/]/).pop() });
+            img.addEventListener("error", () => t.replaceChildren(img.alt));
             t.append(img);
-            t.onclick = () => {
-              list.splice(j, 1);
-              drawStills();
-              acPushMasks(n);
-            };
             return t;
           }),
         );
-        const add = document.createElement("button");
-        add.type = "button";
-        add.className = "ac-bar-thumb ac-mask-thumb";
-        add.title = "選靜圖（要是靜圖資料夾裡的圖，可以一次選好幾張）";
-        add.append(Object.assign(document.createElement("span"), { textContent: list.length ? "＋ 再加" : "＋ 選靜圖（不選＝自動挑）" }));
-        add.onclick = async () => {
-          const dir = list.length ? list[list.length - 1].replace(/[\\/][^\\/]*$/, "") : $("acStillsDir")?.value?.trim() || undefined;
-          const picked = await dialog.open({ multiple: true, defaultPath: dir, filters: [{ name: "圖片", extensions: ["jpg", "jpeg", "png"] }] });
-          const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter((p) => !list.includes(p));
-          if (!paths.length) return;
-          list.push(...paths);
-          drawStills();
-          acPushMasks(n);
-        };
+        const add = mkEl(
+          "button",
+          {
+            type: "button",
+            className: "ac-bar-thumb ac-mask-thumb",
+            title: "選靜圖（要是靜圖資料夾裡的圖，可以一次選好幾張）",
+            on: {
+              click: async () => {
+                const dir = list.length ? list[list.length - 1].replace(/[\\/][^\\/]*$/, "") : $("acStillsDir")?.value?.trim() || undefined;
+                const picked = await dialog.open({ multiple: true, defaultPath: dir, filters: [{ name: "圖片", extensions: ["jpg", "jpeg", "png"] }] });
+                const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter((p) => !list.includes(p));
+                if (!paths.length) return;
+                list.push(...paths);
+                drawStills();
+                acPushMasks(n);
+              },
+            },
+          },
+          mkEl("span", { textContent: list.length ? "＋ 再加" : "＋ 選靜圖（不選＝自動挑）" }),
+        );
         box.append(add);
       };
       drawStills();
       const skip = q(".ac-mask-skip-box");
       skip.checked = !!m.skip_studio;
-      skip.onchange = () => {
+      skip.addEventListener("change", () => {
         m.skip_studio = skip.checked;
         acPushMasks(n);
-      };
+      });
       const ranges = q(".ac-mask-ranges");
       ranges.value = m.ranges || "";
       const commit = () => {
@@ -178,20 +159,20 @@ function acBuildMaskItems(n) {
         m.ranges = ranges.value;
         acPushMasks(n);
       };
-      ranges.onchange = commit;
+      ranges.addEventListener("change", commit);
       // 貼上後馬上套用（不用再點別的地方）
       ranges.addEventListener("paste", () => setTimeout(commit, 0));
-      q(".ac-bar-del").onclick = () => {
+      q(".ac-bar-del").addEventListener("click", () => {
         specs.splice(i, 1);
         if (!specs.length) delete acMasks[n];
         acBuildMaskItems(n);
         acPushMasks(n);
-      };
+      });
       el.items.push({ spec: m, chips: q(".ac-bar-chips") });
       return item;
     }),
   );
-  if (!specs.length) el.list.append(Object.assign(document.createElement("div"), { className: "muted ac-bar-empty", textContent: "沒有手動遮罩。同事回報哪裡沒遮到，按「＋ 新增遮罩」把時間貼進來。" }));
+  if (!specs.length) el.list.append(mkEl("div", { className: "muted ac-bar-empty", textContent: "沒有手動遮罩。同事回報哪裡沒遮到，按「＋ 新增遮罩」把時間貼進來。" }));
   acUpdateMaskChips();
 }
 

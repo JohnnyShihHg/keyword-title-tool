@@ -1,0 +1,685 @@
+//! 時間軸規劃：串起各側錄檔、切分段落、AI 補判與手動遮罩、更新出片佇列與寫出 report.txt。
+
+use super::gemini;
+use super::job::{clip_to_pieces, in_frame, out_time};
+use super::mxf_cache::{is_master, master_files};
+use super::render::done_marker;
+use super::watcher::{clock_of, since_clock, Watcher};
+use super::{
+    now_ms, Job, PlanSeg, Render, StageInfo, AI_HOLD_MAX, AI_HOLD_RETRY_GAP, MANUAL_SKIPPED_STUDIO,
+    MASTER_SETTLE, MAX_LOOKBACK,
+};
+use keyword_title_core::autocut::plan::{self, MaskSeg, Segment};
+use keyword_title_core::autocut::seam::Seam;
+use keyword_title_core::autocut::{cache, secs, tc, FrameInfo, FPS, START_DELAY};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// 母帶最後一段結尾是否有 5 秒以上片尾（非節目比例 >= EDGE_NONPROGRAM）
+pub(super) fn master_tail_nonprogram(frames: &[FrameInfo], end: usize) -> bool {
+    let need = (5.0 * FPS) as usize;
+    let tail = frames.get(end..end + need).unwrap_or(&[]);
+    let nonprog = tail.iter().filter(|f| !f.program).count() as f32;
+    tail.len() == need && nonprog >= need as f32 * plan::EDGE_NONPROGRAM
+}
+
+/// 資料夾裡這天所有的母帶都已掃完（防 12/10 只掃到 -03 就提前送出半段），且在非整批模式下全部超過 MASTER_SETTLE 未修改
+pub(super) fn master_final_settled(
+    all: &[(&str, Option<Duration>)],
+    scanned: &[&str],
+    batch: bool,
+) -> bool {
+    all.iter().all(|(name, _)| scanned.contains(name))
+        && (batch
+            || all
+                .iter()
+                .all(|(_, age)| age.is_some_and(|a| a >= MASTER_SETTLE)))
+}
+
+impl Watcher {
+    pub(super) fn replan(&mut self) {
+        self.dirty = false;
+        let t = Instant::now();
+        let started = now_ms();
+        let mut frames: Vec<FrameInfo> = Vec::new();
+        let mut ocr: BTreeMap<usize, String> = BTreeMap::new();
+        let mut files: Vec<(PathBuf, f64, f64)> = Vec::new();
+        let mut since_at: Option<usize> = None;
+        let mut log = String::new();
+        let seams: Vec<Option<Seam>> = (0..self.scanned.len().saturating_sub(1))
+            .map(|i| self.seam(i))
+            .collect();
+        let trims: Vec<usize> = (0..self.scanned.len())
+            .map(|i| {
+                seams
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map_or(0, |s| s.trim_frames())
+            })
+            .collect();
+        if trims.iter().zip(&self.last_trims).any(|(a, b)| a != b)
+            || trims.iter().skip(self.last_trims.len()).any(|&t| t > 0)
+        {
+            self.refined.clear();
+            self.bar_edges.clear();
+        }
+        self.last_trims = trims.clone();
+        for (s, &trim) in self.scanned.iter().zip(&trims) {
+            let off = frames.len();
+            let keep = s.frames.len().saturating_sub(trim);
+            ocr.extend(
+                s.ocr
+                    .iter()
+                    .map(|(k, text)| (((*k * 2) as f64 * FPS) as usize, text))
+                    .filter(|(f, _)| *f < keep)
+                    .map(|(f, text)| (off + f, text.clone())),
+            );
+            files.push((s.path.clone(), secs(off), secs(keep)));
+            frames.extend(s.frames[..keep].iter().cloned());
+            if let (Some((since, _)), Some(start)) = (
+                since_clock(self.cfg.since.as_deref()),
+                cache::name_timestamp(&s.name).and_then(|t| clock_of(&t)),
+            ) {
+                let cut = (((since.saturating_sub(start)) as f64) * FPS).round() as usize;
+                if since >= start && cut < keep {
+                    since_at = Some(off + cut);
+                }
+            }
+        }
+        // 「從幾點開始看」：那一刻正在播的那段從真正的開頭算，開頭不在讀到的檔裡就往前多讀檔
+        let fps = FPS as usize;
+        let mut window_start = 0usize;
+        if let Some(tc) = since_at.filter(|&t| t > 0) {
+            let w = &frames[tc.saturating_sub(2 * fps)..tc];
+            let on_air = !w.is_empty() && w.iter().filter(|f| f.program).count() * 2 >= w.len();
+            let mut r = tc;
+            if on_air {
+                let (mut i, mut gap) = (tc, 0usize);
+                while i > 0 {
+                    i -= 1;
+                    if frames[i].program {
+                        r = i;
+                        gap = 0;
+                    } else {
+                        gap += 1;
+                        if gap >= 5 * fps {
+                            break;
+                        }
+                    }
+                }
+                if i == 0 && gap < 5 * fps {
+                    r = 0;
+                }
+            }
+            frames[..r].iter_mut().for_each(|f| f.program = false);
+            window_start = r;
+            if let Some((since, _)) = since_clock(self.cfg.since.as_deref()) {
+                log.push_str(&format!(
+                    "  從 {:02}:{:02}:{:02} 開始看：之前已經播完的不看{}\n",
+                    since / 3600,
+                    since / 60 % 60,
+                    since % 60,
+                    if on_air {
+                        "；那一刻正在播的那段從它的開頭算"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        log.push_str(&self.seam_report(&seams));
+        let masters = !self.scanned.is_empty() && self.scanned.iter().all(|s| is_master(&s.path));
+        let mut segs = plan::plan_segments_with(&frames, &ocr, &self.titles, masters, &mut log);
+        let mut seeking: Option<usize> = None;
+        if since_clock(self.cfg.since.as_deref()).is_some() {
+            if let Some(seg) = segs
+                .iter()
+                .find(|s| !s.start_ok && s.start() <= window_start + 3 * fps)
+            {
+                if self.lookback != self.lookback_listed {
+                    self.dirty = true;
+                    seeking = Some(seg.n);
+                    log.push_str(&format!(
+                        "  第 {} 段：等往前多讀的側錄檔讀進來找開頭\n",
+                        seg.n
+                    ));
+                } else if self.lookback < self.lookback_avail.min(MAX_LOOKBACK) {
+                    self.lookback += 1;
+                    self.dirty = true;
+                    seeking = Some(seg.n);
+                    log.push_str(&format!("  第 {} 段在「從幾點開始看」之前就開始了：往前多讀一個側錄檔找開頭（往前 {} 個）\n", seg.n, self.lookback));
+                } else {
+                    log.push_str(&format!("    ★ 第 {} 段在「從幾點開始看」之前就開始了，往前找不到開頭，不完整、不出片\n", seg.n));
+                }
+            }
+        }
+        let clock = self.scanned.last().and_then(|s| {
+            let t = cache::name_timestamp(&s.name)?;
+            let n = |r: std::ops::Range<usize>| t[r].parse::<u32>().ok();
+            Some((n(8..10)? * 3600 + n(10..12)? * 60 + n(12..14)?) as f64 + secs(s.frames.len()))
+        });
+        if let (Some(cutoff), Some(end), Some(last)) = (
+            self.cfg.end_cutoff.as_deref().and_then(plan::parse_clock),
+            clock,
+            self.titles.keys().max().copied(),
+        ) {
+            if let Some(seg) = segs
+                .iter_mut()
+                .find(|s| s.n == last && s.start_ok && !s.end_ok)
+            {
+                if plan::clock_end_ok(&frames, seg.end(), end, cutoff) {
+                    seg.end_ok = true;
+                    log.push_str(&format!(
+                        "    → 第 {last} 段（最後一段）：側錄已過 {}，節目沒回來，算結束\n",
+                        self.cfg.end_cutoff.as_deref().unwrap_or("").trim()
+                    ));
+                }
+            }
+        }
+        // 母帶最後一段：播完不會收黑也不會再錄 8 分鐘；結尾接著 5 秒以上片尾且 MASTER_SETTLE 無新母帶才結算
+        if let (true, Some(last)) = (masters, self.titles.keys().max().copied()) {
+            let all = master_files(Path::new(&self.cfg.watch_dir), self.cfg.date_tag.trim());
+            let all_info: Vec<(&str, Option<Duration>)> = all
+                .iter()
+                .map(|(name, p, _)| {
+                    let age = if self.cfg.batch {
+                        None
+                    } else {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                    };
+                    (name.as_str(), age)
+                })
+                .collect();
+            let scanned_names: Vec<&str> = self.scanned.iter().map(|s| s.name.as_str()).collect();
+            let settled = master_final_settled(&all_info, &scanned_names, self.cfg.batch);
+            if let Some(seg) = segs
+                .iter_mut()
+                .find(|s| s.n == last && s.start_ok && !s.end_ok)
+            {
+                if master_tail_nonprogram(&frames, seg.end()) {
+                    if settled {
+                        seg.end_ok = true;
+                        log.push_str(&format!(
+                            "    → 第 {last} 段（最後一段）：母帶結尾接著片尾、{} 分鐘沒有新的母帶，算結束\n",
+                            MASTER_SETTLE.as_secs() / 60
+                        ));
+                    } else {
+                        self.dirty = true;
+                        log.push_str(&format!(
+                            "    → 第 {last} 段（最後一段）：母帶結尾接著片尾，再等 {} 分鐘看還有沒有後半段\n",
+                            MASTER_SETTLE.as_secs() / 60
+                        ));
+                    }
+                }
+            }
+        }
+        for seg in segs.iter_mut().filter(|s| s.complete()) {
+            let after_break: Vec<usize> = (0..seg.pieces.len())
+                .filter(|&p| plan::piece_after_break(seg, p))
+                .collect();
+            for p in after_break {
+                let s = seg.pieces[p].0;
+                let what = if p == 0 { "開頭" } else { "廣告後接回" };
+                let k = match self.refined.get(&s) {
+                    Some(k) => *k,
+                    None => {
+                        let k = self.refine_start(&files, s);
+                        self.refined.insert(s, k);
+                        k
+                    }
+                };
+                match k {
+                    Some(s2) => {
+                        let s2 = s2 + START_DELAY;
+                        log.push_str(&format!(
+                            "  第 {} 段{what}：{} → {}（Logo 轉場結束）\n",
+                            seg.n,
+                            tc(secs(s)),
+                            tc(secs(s2))
+                        ));
+                        seg.pieces[p].0 = s2;
+                    }
+                    None => log.push_str(&format!(
+                        "  第 {} 段{what}：找不到 Logo 轉場，維持 {}\n",
+                        seg.n,
+                        tc(secs(s))
+                    )),
+                }
+            }
+        }
+        let mut planned: Vec<(Segment, Vec<MaskSeg>)> = segs
+            .into_iter()
+            .map(|s| {
+                let m = if s.complete() {
+                    plan::segment_masks(&frames, &self.stills, &s)
+                } else {
+                    Vec::new()
+                };
+                (s, m)
+            })
+            .collect();
+        for (seg, _) in planned.iter().filter(|(s, _)| s.complete()) {
+            for (m, k, at, sim) in plan::reused_segments(&frames, &self.stills, seg) {
+                log.push_str(&format!(
+                    "  第 {} 段重播了第 {m} 段的素材（{} 在側錄 {} 相似 {sim:.2}、來源字也對得上）→ 第 {m} 段的靜圖這段也拿來比\n",
+                    seg.n,
+                    self.stills.stills[k].name,
+                    tc(secs(at))
+                ));
+            }
+        }
+        let mut held_segs: HashSet<usize> = HashSet::new();
+        if self.ai.is_some() {
+            let mut asked = 0usize;
+            let mut transient_fails: HashMap<usize, usize> = HashMap::new();
+            let t_ai = (now_ms(), Instant::now());
+            for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
+                if self.shared.stopped() {
+                    break;
+                }
+                // AI 接上一段後，新的相鄰鏡頭／空檔要再問，一直問到遮罩不再變（11/06 第 1 段 12:47）
+                let mut seen: HashSet<(usize, usize, u8)> = HashSet::new();
+                for _round in 0..20 {
+                    if self.shared.stopped() {
+                        break;
+                    }
+                    let key = |c: &plan::AiCandidate| (c.start, c.end, c.kind as u8);
+                    let cands: Vec<plan::AiCandidate> =
+                        plan::ai_candidates(&frames, &self.stills, seg, masks)
+                            .into_iter()
+                            .filter(|c| !seen.contains(&key(c)))
+                            .collect();
+                    if cands.is_empty() {
+                        break;
+                    }
+                    seen.extend(cands.iter().map(key));
+                    let before = masks.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>();
+                    let studio = seg.pieces.first().map(|p| p.0 + (1.5 * FPS) as usize);
+                    let answers = self.ai_decide_many(&files, &cands, studio);
+                    for (c, a) in cands.iter().zip(answers) {
+                        let (same, note, fresh) = match a {
+                            Ok(x) => x,
+                            Err(e) => {
+                                if gemini::is_transient_error(&e) {
+                                    *transient_fails.entry(seg.n).or_default() += 1;
+                                }
+                                log.push_str(&format!(
+                                    "  ★ AI 補判失敗（第 {} 段 側錄 {}）：{e}\n",
+                                    seg.n,
+                                    tc(secs(c.start))
+                                ));
+                                continue;
+                            }
+                        };
+                        asked += fresh as usize;
+                        let kind = match c.kind {
+                            plan::AiKind::Gap => "空檔",
+                            plan::AiKind::Weak => "灰色地帶",
+                            plan::AiKind::Scene => "相鄰鏡頭",
+                        };
+                        log.push_str(&format!(
+                            "  AI：第 {} 段 側錄 {} – {}（{kind}）→ {}｜{note}\n",
+                            seg.n,
+                            tc(secs(c.start)),
+                            tc(secs(c.end)),
+                            if same {
+                                "同一個來源，遮"
+                            } else {
+                                "不同，不遮"
+                            }
+                        ));
+                        if same {
+                            plan::apply_ai(&frames, masks, c);
+                        }
+                    }
+                    if masks.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>() == before {
+                        break;
+                    }
+                }
+            }
+            if asked > 0 {
+                self.shared.stages.lock().unwrap().push(StageInfo {
+                    name: format!("AI 補判（問了 {asked} 處）"),
+                    started: t_ai.0,
+                    secs: t_ai.1.elapsed().as_secs_f64(),
+                });
+            }
+            if !self.shared.stopped() {
+                for (seg, _) in planned.iter().filter(|(s, _)| s.complete()) {
+                    let fails = transient_fails.get(&seg.n).copied().unwrap_or(0);
+                    if fails == 0 {
+                        if self.ai_hold_since.remove(&seg.n).is_some() {
+                            self.log(format!("第 {} 段 AI 補判全部完成，恢復出片", seg.n));
+                        }
+                        self.ai_hold_released.remove(&seg.n);
+                    } else if !self.cfg.batch && !self.ai_hold_released.contains(&seg.n) {
+                        let since = *self.ai_hold_since.entry(seg.n).or_insert_with(Instant::now);
+                        let waited = since.elapsed();
+                        if waited < AI_HOLD_MAX {
+                            held_segs.insert(seg.n);
+                            let msg = format!(
+                                "第 {} 段有 {fails} 處 AI 暫時失敗（503／限流），暫緩此段出片等待重試（已等 {} 秒／上限 {} 分鐘）",
+                                seg.n,
+                                waited.as_secs(),
+                                AI_HOLD_MAX.as_secs() / 60
+                            );
+                            log.push_str(&format!("  {msg}\n"));
+                            self.log(msg);
+                        } else {
+                            self.ai_hold_since.remove(&seg.n);
+                            self.ai_hold_released.insert(seg.n);
+                            let msg = format!(
+                                "★ 第 {} 段等待 AI 503／限流重試已滿 {} 分鐘（仍有 {fails} 處未完成），先照現有結果出片",
+                                seg.n,
+                                AI_HOLD_MAX.as_secs() / 60
+                            );
+                            log.push_str(&format!("  {msg}\n"));
+                            self.log(msg);
+                        }
+                    }
+                }
+                self.ai_retry_at =
+                    (!held_segs.is_empty()).then(|| Instant::now() + AI_HOLD_RETRY_GAP);
+            }
+        } else {
+            self.ai_hold_since.clear();
+            self.ai_hold_released.clear();
+            self.ai_retry_at = None;
+        }
+        let mut manual_out: HashMap<usize, Vec<Vec<(f64, f64, String)>>> = HashMap::new();
+        for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
+            let specs = self.last_manual.get(&seg.n).cloned().unwrap_or_default();
+            let mut per = Vec::new();
+            for spec in &specs {
+                let mut chosen = Vec::new();
+                for p in spec.paths() {
+                    let found: Vec<usize> = self
+                        .stills
+                        .stills
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| Path::new(&s.path) == Path::new(&p))
+                        .map(|(k, _)| k)
+                        .collect();
+                    match found.is_empty() {
+                        false => chosen.extend(found),
+                        true => log.push_str(&format!(
+                            "  ★ 第 {} 段手動遮罩：靜圖資料夾裡找不到 {p}，不用這張\n",
+                            seg.n
+                        )),
+                    }
+                }
+                let seg_end = seg.pieces.last().map(|p| p.1);
+                let ranges: Vec<(usize, usize)> = spec
+                    .ranges
+                    .iter()
+                    .filter_map(|&(a, b)| {
+                        Some((
+                            in_frame(&seg.pieces, a)?,
+                            in_frame(&seg.pieces, b).or(seg_end)?,
+                        ))
+                    })
+                    .filter(|(a, b)| b > a)
+                    .collect();
+                let mut shown = Vec::new();
+                let mut ranges = clip_to_pieces(&seg.pieces, &ranges);
+                if spec.skip_studio {
+                    let studio = seg.pieces.first().map(|p| p.0 + (1.5 * FPS) as usize);
+                    let mut keep: Vec<(usize, usize)> = Vec::new();
+                    for (a, b) in ranges {
+                        let shots = plan::manual_shots(&frames, a, b);
+                        let verdicts = self.ai_classify_shots(&files, &shots, studio, &chosen);
+                        for ((s, e, l), (ext, why)) in shots.iter().zip(verdicts) {
+                            let what = match ext {
+                                Some(true) => "遮（外部素材）",
+                                Some(false) => "不遮（本節目棚內／圖卡）",
+                                None => "不遮（不確定）",
+                            };
+                            log.push_str(&format!(
+                                "  第 {} 段手動遮罩（跳過棚內）：成品 {} – {} {} {what}｜{why}\n",
+                                seg.n,
+                                tc(out_time(&seg.pieces, *s)),
+                                tc(out_time(&seg.pieces, *e)),
+                                l.zh()
+                            ));
+                            if ext == Some(true) {
+                                match keep.last_mut() {
+                                    Some(k) if k.1 == *s => k.1 = *e,
+                                    _ => keep.push((*s, *e)),
+                                }
+                            } else {
+                                let at = (out_time(&seg.pieces, *s), out_time(&seg.pieces, *e));
+                                match shown.last_mut() {
+                                    Some((_, b, name))
+                                        if name == MANUAL_SKIPPED_STUDIO && *b == at.0 =>
+                                    {
+                                        *b = at.1
+                                    }
+                                    _ => {
+                                        shown.push((at.0, at.1, MANUAL_SKIPPED_STUDIO.to_string()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ranges = keep;
+                }
+                for (a, b) in ranges {
+                    let parts = plan::manual_plan(&frames, &self.stills, seg, a, b, &chosen, masks);
+                    for &(s, e, k, _) in &parts {
+                        if k.is_none() {
+                            log.push_str(&format!(
+                                "  ★ 第 {} 段手動遮罩：成品 {} – {} 沒選這種版型的靜圖、畫面也沒有夠像的，不遮（請選靜圖）\n",
+                                seg.n,
+                                tc(out_time(&seg.pieces, s)),
+                                tc(out_time(&seg.pieces, e))
+                            ));
+                            shown.push((
+                                out_time(&seg.pieces, s),
+                                out_time(&seg.pieces, e),
+                                String::new(),
+                            ));
+                        }
+                    }
+                    for (s, e, k, guess) in parts
+                        .into_iter()
+                        .filter_map(|(s, e, k, g)| Some((s, e, k?, g)))
+                    {
+                        let st = &self.stills.stills[k];
+                        plan::apply_manual(masks, s, e, k, st.layout);
+                        let warn = if guess {
+                            "｜不太像，請確認"
+                        } else {
+                            ""
+                        };
+                        log.push_str(&format!(
+                            "  {}第 {} 段手動遮罩：成品 {} – {}（側錄 {} – {}）{}用 {}{warn}\n",
+                            if guess { "★ " } else { "" },
+                            seg.n,
+                            tc(out_time(&seg.pieces, s)),
+                            tc(out_time(&seg.pieces, e)),
+                            tc(secs(s)),
+                            tc(secs(e)),
+                            st.layout.zh(),
+                            st.name
+                        ));
+                        shown.push((
+                            out_time(&seg.pieces, s),
+                            out_time(&seg.pieces, e),
+                            format!("{}{warn}", st.name),
+                        ));
+                    }
+                }
+                per.push(shown);
+            }
+            manual_out.insert(seg.n, per);
+        }
+
+        let only = self.cfg.only.clone();
+        let wanted = |n: usize| only.as_ref().is_none_or(|o| o.contains(&n));
+        let mut ns: Vec<usize> = self.titles.keys().copied().collect();
+        ns.extend(
+            planned
+                .iter()
+                .map(|(s, _)| s.n)
+                .filter(|n| !self.titles.contains_key(n)),
+        );
+        ns.sort();
+        let total = frames.len();
+        let mut plan_segs = Vec::new();
+        for n in ns {
+            let Some((seg, masks)) = planned.iter().find(|(s, _)| s.n == n) else {
+                plan_segs.push(PlanSeg {
+                    n,
+                    state: "waiting",
+                    rec_start: None,
+                    rec_end: None,
+                    recorded: 0.0,
+                    masks: 0,
+                    job: None,
+                    bars: Vec::new(),
+                    manual: Vec::new(),
+                });
+                continue;
+            };
+            let state = if !seg.start_ok && seeking == Some(n) {
+                "seeking"
+            } else if !seg.start_ok {
+                "incomplete"
+            } else if seg.complete() {
+                "complete"
+            } else {
+                "recording"
+            };
+            let job = (seg.complete() && wanted(n)).then(|| self.job(seg, masks, &files, &ocr));
+            let bars = job.as_ref().map_or_else(Vec::new, |j| {
+                j.bars
+                    .iter()
+                    .map(|(_, rs)| {
+                        rs.iter()
+                            .map(|&(a, b)| (out_time(&j.pieces, a), out_time(&j.pieces, b)))
+                            .collect()
+                    })
+                    .collect()
+            });
+            plan_segs.push(PlanSeg {
+                n,
+                state,
+                rec_start: Some(secs(seg.start())),
+                rec_end: seg.end_ok.then(|| secs(seg.end())),
+                recorded: if seg.end_ok {
+                    seg.duration()
+                } else {
+                    secs(total.saturating_sub(seg.start()))
+                },
+                masks: masks.len(),
+                job,
+                bars,
+                manual: manual_out.remove(&n).unwrap_or_default(),
+            });
+        }
+        // 完整、還沒出過或判斷結果變了的段送出片（同一個指紋只自動重出一次）
+        let mut to_send = Vec::new();
+        {
+            let mut renders = self.shared.renders.lock().unwrap();
+            for p in &plan_segs {
+                let Some(job) = &p.job else { continue };
+                if held_segs.contains(&p.n) {
+                    continue;
+                }
+                let done_fp = match renders.get(&p.n) {
+                    Some(Render::Done { fingerprint, .. }) => Some(fingerprint.clone()),
+                    Some(_) => continue,
+                    None => done_marker(job),
+                };
+                let done = |fp: String| Render::Done {
+                    output: job.out.display().to_string(),
+                    fingerprint: fp,
+                };
+                if done_fp.as_deref() == Some(job.fingerprint.as_str()) {
+                    renders.insert(p.n, done(job.fingerprint.clone()));
+                    continue;
+                }
+                if !self.shared.auto_render.load(Ordering::SeqCst) {
+                    if let Some(fp) = done_fp {
+                        renders.insert(p.n, done(fp));
+                    }
+                    continue;
+                }
+                if let Some(fp) = done_fp {
+                    if !self.rerendered.insert((p.n, job.fingerprint.clone())) {
+                        renders.insert(p.n, done(fp));
+                        continue;
+                    }
+                    self.log(format!("第 {} 段的靜圖或判斷結果改了，自動重新出片", p.n));
+                }
+                renders.insert(p.n, Render::Queued);
+                to_send.push(job.clone());
+            }
+        }
+        let ns: Vec<usize> = plan_segs.iter().map(|p| p.n).collect();
+        *self.shared.plan.lock().unwrap() = plan_segs;
+        self.shared.stages.lock().unwrap().push(StageInfo {
+            name: "規劃段落與遮罩".into(),
+            started,
+            secs: t.elapsed().as_secs_f64(),
+        });
+        if let Some(tx) = self.shared.jobs.lock().unwrap().as_ref() {
+            for job in to_send {
+                self.log(format!("第 {} 段完整，送去出片", job.n));
+                let _ = tx.send(Job::Segment(Box::new(job)));
+            }
+        }
+        for n in ns {
+            self.shared.queue_chain(n, false);
+        }
+
+        let mut r = self.stills.report();
+        r.push_str(&format!("\n== 文稿：{} 段 ==\n", self.titles.len()));
+        for (n, l) in &self.titles {
+            r.push_str(&format!("  第 {n} 段：{} 行標題\n", l.len()));
+        }
+        r.push_str(&log);
+        let mut segs_report =
+            plan::report_segments(&planned, &self.stills, self.cfg.rotate_secs.unwrap_or(0.0));
+        if let Some(n) = seeking {
+            segs_report = segs_report.replace(
+                &format!("第 {n} 段（不完整，不輸出）"),
+                &format!("第 {n} 段（往前找開頭中，先不出）"),
+            );
+        }
+        r.push_str(&segs_report);
+        if !self.stills.stills.is_empty() && !frames.is_empty() {
+            r.push_str(&plan::report_coverage(&frames, &planned, &self.stills));
+        }
+        if let Some(gt) = self
+            .cfg
+            .gt
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            r.push_str(&plan::report_gt(
+                &gt,
+                &planned.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(),
+            ));
+        }
+        r.push_str(&format!(
+            "\n側錄 {} 個檔、{}\n",
+            self.scanned.len(),
+            tc(secs(total))
+        ));
+        *self.shared.report.lock().unwrap() = r;
+        self.write_report();
+        self.shared.publish(&self.app);
+    }
+
+    pub(super) fn write_report(&self) {
+        self.shared.write_report_file(&self.cfg.output_dir);
+    }
+}

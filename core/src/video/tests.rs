@@ -1,0 +1,367 @@
+use super::*;
+
+fn clip(path: &str, duration: f64) -> Clip {
+    Clip {
+        path: path.into(),
+        duration,
+        has_audio: true,
+        start: None,
+        end: None,
+        join: Join::Flash,
+        signature: Some("h264|High|1920x1080|yuv420p|30000/1001|aac|48000|2".into()),
+        label: None,
+        gain_db: 0.0,
+    }
+}
+
+fn spec(clips: Vec<Clip>) -> RenderSpec {
+    RenderSpec {
+        clips,
+        transition: 0.5,
+        width: 1920,
+        height: 1080,
+        fps: "30000/1001".into(),
+        encoder: Encoder::X264,
+        output: "out.mp4".into(),
+    }
+}
+
+#[test]
+fn plan_places_flash_and_cut_joins() {
+    // 全集：第一段 ｜ promo20 ⚡ 第二段 ⚡ 第三段 ｜ promo45
+    let mut clips = vec![
+        clip("s1", 600.0),
+        clip("p20", 20.0),
+        clip("s2", 300.0),
+        clip("s3", 400.0),
+        clip("p45", 45.0),
+    ];
+    clips[1].join = Join::Cut;
+    clips[4].join = Join::Cut;
+    let (places, total) = plan(&spec(clips));
+    let visible: Vec<f64> = places.iter().map(|p| p.visible_at).collect();
+    // 閃白置中在切點：第二段的切點在 620，過場 619.75–620.25
+    assert_eq!(visible, vec![0.0, 600.0, 620.25, 920.25, 1320.0]);
+    assert_eq!(places[2].transition_at, Some(619.75));
+    assert_eq!(places[1].transition_at, None);
+    assert_eq!(total, 1365.0);
+}
+
+#[test]
+fn output_duration_is_the_sum_of_clips() {
+    let s = spec(vec![clip("a", 60.0), clip("b", 20.0), clip("c", 45.0)]);
+    assert_eq!(output_duration(&s), 125.0);
+}
+
+#[test]
+fn three_clip_graph_chains_xfade_and_acrossfade() {
+    let s = spec(vec![
+        clip("main.mp4", 60.0),
+        clip("yt.mp4", 20.0),
+        clip("promo.mp4", 45.0),
+    ]);
+    let args = build_render_args(&s).unwrap();
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert!(graph.contains("[v0]tpad=stop_mode=clone:stop_duration=0.25[vt1]"));
+    assert!(graph.contains("[v1]tpad=start_mode=clone:start_duration=0.25[vh1]"));
+    assert!(graph.contains("[vt1][vh1]xfade=transition=fadewhite:duration=0.5:offset=59.75,fps=30000/1001,settb=AVTB[vx1]"));
+    // 第二個閃白的 tpad 接的是已經整理過時間戳的 xfade 輸出（上面 [vx1] 結尾是 settb）
+    assert!(graph.contains("[vx1]tpad=stop_mode=clone:stop_duration=0.25[vt2]"));
+    assert!(graph.contains("[vt2][vh2]xfade=transition=fadewhite:duration=0.5:offset=79.75,fps=30000/1001,settb=AVTB[vx2]"));
+    assert!(graph.contains("[a0][a1]concat=n=2:v=0:a=1[ax1]"));
+    assert!(graph.contains("[ax1][a2]concat=n=2:v=0:a=1[ax2]"));
+    assert!(
+        !graph.contains("acrossfade"),
+        "audio is not faded at a flash"
+    );
+    assert!(graph.contains("fps=30000/1001"));
+    assert!(args.windows(2).any(|w| w == ["-map", "[vx2]"]));
+    assert!(args.windows(2).any(|w| w == ["-map", "[ax2]"]));
+    assert_eq!(args.last().unwrap(), "out.mp4");
+    assert_eq!(args.iter().filter(|a| *a == "-i").count(), 3);
+}
+
+#[test]
+fn cut_join_uses_concat_and_shifts_later_offsets() {
+    // 單集：完整影片 ⚡ YT ｜ promo45
+    let mut promo = clip("promo45.mp4", 45.0);
+    promo.join = Join::Cut;
+    let s = spec(vec![clip("main.mp4", 60.0), clip("yt.mp4", 20.0), promo]);
+    let args = build_render_args(&s).unwrap();
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert!(graph.contains("[vt1][vh1]xfade=transition=fadewhite:duration=0.5:offset=59.75,fps=30000/1001,settb=AVTB[vx1]"));
+    assert!(graph.contains("[vx1][v2]concat=n=2:v=1:a=0[vx2]"));
+    assert!(graph.contains("[ax1][a2]concat=n=2:v=0:a=1[ax2]"));
+    assert_eq!(output_duration(&s), 125.0);
+}
+
+#[test]
+fn all_cut_joins_need_no_transition_length() {
+    let mut b = clip("b", 0.8);
+    b.join = Join::Cut;
+    let mut s = spec(vec![clip("a", 60.0), b]);
+    s.transition = 0.0;
+    assert!(build_render_args(&s).is_ok());
+}
+
+#[test]
+fn gain_only_applies_to_marked_clips() {
+    // 單集：正片 +6 ⚡ YT ｜ promo45，YT 和 promo 不加
+    let mut main = clip("main.mp4", 60.0);
+    main.gain_db = 6.0;
+    let mut promo = clip("promo45.mp4", 45.0);
+    promo.join = Join::Cut;
+    let s = spec(vec![main, clip("yt.mp4", 20.0), promo]);
+    let args = build_render_args(&s).unwrap();
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert!(
+        graph.contains("stereo,volume=6dB,alimiter=limit=0.95:level=false:latency=1[a0]"),
+        "{graph}"
+    );
+    assert!(graph.contains("channel_layouts=stereo[a1]"));
+    assert!(graph.contains("channel_layouts=stereo[a2]"));
+    assert_eq!(graph.matches("volume=").count(), 1);
+    assert!(args.windows(2).any(|w| w == ["-map", "[ax2]"]));
+
+    // 全集：都不加就完全沒有音量濾鏡
+    let s = spec(vec![clip("a", 60.0), clip("b", 20.0)]);
+    assert!(!build_render_args(&s)
+        .unwrap()
+        .iter()
+        .any(|a| a.contains("volume=")));
+}
+
+#[test]
+fn trimmed_clip_seeks_input_and_uses_trimmed_length() {
+    let mut yt = clip("yt.mp4", 300.0);
+    yt.start = Some(30.0);
+    yt.end = Some(90.0);
+    let s = spec(vec![clip("main.mp4", 60.0), yt, clip("promo.mp4", 20.0)]);
+    let args = build_render_args(&s).unwrap();
+    let i = args.iter().position(|a| a == "yt.mp4").unwrap();
+    assert_eq!(&args[i - 5..i], ["-ss", "30", "-t", "60", "-i"]);
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert!(
+        graph.contains("offset=119.75,fps=30000/1001,settb=AVTB[vx2]"),
+        "{graph}"
+    ); // 切點在 60 + 60，過場置中
+}
+
+#[test]
+fn silent_clip_gets_generated_silence() {
+    let mut promo = clip("promo.mp4", 20.0);
+    promo.has_audio = false;
+    let args = build_render_args(&spec(vec![clip("main.mp4", 60.0), promo])).unwrap();
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert!(graph.contains("anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:20"));
+    assert!(!graph.contains("[1:a]"));
+}
+
+#[test]
+fn single_clip_is_just_normalized() {
+    let args = build_render_args(&spec(vec![clip("main.mp4", 60.0)])).unwrap();
+    assert!(args.windows(2).any(|w| w == ["-map", "[v0]"]));
+    assert!(!args.iter().any(|a| a.contains("xfade")));
+}
+
+#[test]
+fn rejects_bad_specs() {
+    assert!(build_render_args(&spec(vec![])).is_err());
+    assert!(build_render_args(&spec(vec![clip("a", 60.0), clip("b", 0.8)])).is_err());
+    let mut s = spec(vec![clip("a", 60.0), clip("b", 20.0)]);
+    s.transition = 0.0;
+    assert!(build_render_args(&s).is_err());
+}
+
+#[test]
+fn hardware_encoder_args() {
+    let mut s = spec(vec![clip("a", 60.0), clip("b", 20.0)]);
+    s.encoder = Encoder::Nvenc;
+    let args = build_render_args(&s).unwrap();
+    assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+    assert!(Encoder::Qsv.probe_args().contains(&"h264_qsv".to_string()));
+
+    s.encoder = Encoder::Qsv;
+    let args = build_render_args(&s).unwrap();
+    assert!(args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+    let mf = Encoder::Mf.probe_args();
+    assert!(mf.windows(2).any(|w| w == ["-c:v", "h264_mf"]));
+    assert!(mf.windows(2).any(|w| w == ["-hw_encoding", "1"]));
+    assert_eq!(Encoder::HARDWARE.last(), Some(&Encoder::Mf));
+}
+
+#[test]
+fn copy_mode_only_when_all_cut_untrimmed_and_identical() {
+    let mut promo = clip("promo45.mp4", 45.0);
+    promo.join = Join::Cut;
+    let s = spec(vec![clip("main.mp4", 1800.0), promo.clone()]);
+    assert!(can_copy_video(&s));
+
+    // 有閃白（接 YT）就不行
+    let s2 = spec(vec![
+        clip("main.mp4", 1800.0),
+        clip("yt.mp4", 60.0),
+        promo.clone(),
+    ]);
+    assert!(!can_copy_video(&s2));
+
+    // 規格不同就不行
+    let mut other = promo.clone();
+    other.signature = Some("h264|Main|1920x1080|yuv420p|30/1|aac|44100|2".into());
+    assert!(!can_copy_video(&spec(vec![
+        clip("main.mp4", 1800.0),
+        other
+    ])));
+
+    // 不是 1080p 就不行（輸出規格要 1920×1080）
+    let mut small = clip("main.mp4", 1800.0);
+    small.signature = Some("h264|High|1280x720|yuv420p|30000/1001|aac|48000|2".into());
+    let mut small_promo = promo.clone();
+    small_promo.signature = small.signature.clone();
+    assert!(!can_copy_video(&spec(vec![small, small_promo])));
+
+    // 沒有聲音、或有裁切就不行
+    let mut silent = promo.clone();
+    silent.has_audio = false;
+    assert!(!can_copy_video(&spec(vec![
+        clip("main.mp4", 1800.0),
+        silent
+    ])));
+    let mut trimmed = promo;
+    trimmed.end = Some(10.0);
+    assert!(!can_copy_video(&spec(vec![
+        clip("main.mp4", 1800.0),
+        trimmed
+    ])));
+}
+
+#[test]
+fn blockers_explain_why_copy_mode_is_off() {
+    let mut promo = clip("promo45.mp4", 45.0);
+    promo.join = Join::Cut;
+    promo.label = Some("Promo 45 秒".into());
+    promo.signature = Some("h264|High|1920x1080|yuv420p|30/1|aac|48000|2".into());
+    let mut main = clip("main.mp4", 300.0);
+    main.label = Some("測試3".into());
+    let r = copy_blockers(&spec(vec![main.clone(), promo.clone()]));
+    assert_eq!(
+        r,
+        vec!["「Promo 45 秒」和「測試3」規格不同：幀率 30 ≠ 29.97"]
+    );
+
+    let r = copy_blockers(&spec(vec![main.clone(), clip("yt.mp4", 60.0)]));
+    assert_eq!(r, vec!["有閃白過場（閃白一定要重新編碼畫面）"]);
+
+    promo.signature = main.signature.clone();
+    assert!(copy_blockers(&spec(vec![main, promo])).is_empty());
+}
+
+#[test]
+fn copy_args_and_list() {
+    let mut promo = clip("C:\\promo\\it's.mp4", 45.0);
+    promo.join = Join::Cut;
+    let s = spec(vec![clip("C:\\video\\main.mp4", 1800.0), promo]);
+    assert_eq!(
+        concat_list(&s),
+        "ffconcat version 1.0\nfile 'C:\\video\\main.mp4'\nfile 'C:\\promo\\it'\\''s.mp4'\n"
+    );
+    // 都不加音量（全集）：聲音也直接複製
+    let args = build_copy_args(&s, "list.txt");
+    assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+    assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+    assert!(!args.iter().any(|a| a.contains("volume=")));
+    assert_eq!(args.iter().filter(|a| *a == "-i").count(), 1);
+    assert_eq!(args.last().unwrap(), "out.mp4");
+}
+
+#[test]
+fn copy_args_gain_only_marked_clips() {
+    let mut main = clip("main.mp4", 1800.0);
+    main.gain_db = 6.0;
+    let mut promo = clip("promo45.mp4", 45.0);
+    promo.join = Join::Cut;
+    let args = build_copy_args(&spec(vec![main, promo]), "list.txt");
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert_eq!(
+        graph,
+        "[1:a:0]volume=6dB,alimiter=limit=0.95:level=false:latency=1,apad=whole_dur=1800,atrim=end=1800[a0];\
+         [2:a:0]apad=whole_dur=45,atrim=end=45[a1];[a0][a1]concat=n=2:v=0:a=1[aout]"
+    );
+    assert!(args.windows(2).any(|w| w == ["-map", "0:v:0"]));
+    assert!(args.windows(2).any(|w| w == ["-map", "[aout]"]));
+    assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+    assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+    assert_eq!(args.iter().filter(|a| *a == "-i").count(), 3);
+}
+
+#[test]
+fn progress_lines() {
+    assert_eq!(parse_progress_line("out_time_us=59500000"), Some(59.5));
+    assert_eq!(parse_progress_line("out_time_ms=1000000"), Some(1.0));
+    assert_eq!(parse_progress_line("out_time_us=N/A"), None);
+    assert_eq!(parse_progress_line("frame=10"), None);
+}
+
+#[test]
+fn probe_json() {
+    let json = r#"{"streams":[
+        {"codec_type":"video","codec_name":"h264","profile":"High","pix_fmt":"yuv420p","width":1920,"height":1080,"avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001"},
+        {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2},
+        {"codec_type":"video","width":600,"height":600,"disposition":{"attached_pic":1}}
+    ],"format":{"duration":"1935.402000"}}"#;
+    let p = parse_probe_json(json).unwrap();
+    assert_eq!((p.width, p.height), (1920, 1080));
+    assert!((p.fps - 29.97).abs() < 0.01);
+    assert!(p.has_audio);
+    assert!((p.duration - 1935.402).abs() < 1e-6);
+    assert_eq!(
+        p.copy_signature,
+        "h264|High|1920x1080|yuv420p|30000/1001|aac|48000|2"
+    );
+}
+
+#[test]
+fn probe_json_without_video_fails() {
+    assert!(
+        parse_probe_json(r#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"3"}}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn thumbnails_spread_evenly() {
+    assert_eq!(thumbnail_times(100.0, 4), vec![12.5, 37.5, 62.5, 87.5]);
+    assert!(thumbnail_times(0.0, 4).is_empty());
+}
+
+#[test]
+fn ytdlp_lines() {
+    assert!(
+        matches!(parse_ytdlp_line("PROGRESS  42.3%"), Some(YtdlpLine::Progress(p)) if (p - 42.3).abs() < 1e-9)
+    );
+    assert!(
+        matches!(parse_ytdlp_line("FILEPATH C:\\x\\abc.mp4"), Some(YtdlpLine::FilePath(p)) if p == "C:\\x\\abc.mp4")
+    );
+    assert!(
+        matches!(parse_ytdlp_line("ID dQw4w9WgXcQ"), Some(YtdlpLine::Id(i)) if i == "dQw4w9WgXcQ")
+    );
+    assert!(parse_ytdlp_line("[youtube] abc: Downloading webpage").is_none());
+    let args = ytdlp_args("https://youtu.be/x", "/tmp/%(id)s.%(ext)s", "/tools");
+    assert!(args.contains(&"--no-simulate".to_string()));
+    let format = &args[args.iter().position(|a| a == "-f").unwrap() + 1];
+    assert!(
+        format.starts_with("bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]"),
+        "{format}"
+    );
+    assert_eq!(args.last().unwrap(), "https://youtu.be/x");
+}
+
+#[test]
+fn file_names() {
+    assert_eq!(
+        sanitize_file_name("Intel「逆轉王牌」爆炸！？ 魏哲家嗆：食物【關鍵時刻】20261016-1張炤和"),
+        "Intel「逆轉王牌」爆炸！？ 魏哲家嗆：食物【關鍵時刻】20261016-1張炤和"
+    );
+    assert_eq!(sanitize_file_name("a/b:c?. "), "a_b_c_");
+}

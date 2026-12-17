@@ -1,7 +1,8 @@
-// 自動切段頁：選資料夾、開始／停止監看、段落狀態表、側錄檔清單、各階段耗時、紀錄。
-// 判斷與出片都在 Rust 端（autocut.rs）；這裡只顯示 autocut-status 事件。
-// 和 app.js／video.js 共用全域的 invoke、$、settings、listen、dialog、showNotice、
-// collect、dateInput、persistSettings、fmtTime、parsePreciseTime。
+// 自動切段頁：選資料夾、開始／停止監看、段落狀態表、共用資料夾複製、側錄檔清單、各階段耗時、紀錄。
+// 判斷與出片都在 Rust 端（autocut/）；每段串接在 autocut_chains.js。
+// 依賴 app.js（invoke、$、mkEl、settings、collect、dateInput、dayLoad、daySave、segments）、
+// sync.js（docAutoEdit）、settings.js（settingsForm、settingsFieldChanged、persistSettings）、
+// video_shared.js（listen、dialog、showNotice、fmtTime）。
 
 const AC_STATES = {
   waiting: ["等待", ""],
@@ -18,6 +19,8 @@ const AC_FILE_STATES = { recording: "錄製中", waiting: "等待", scanning: "�
 
 let acStatus = null;
 let acTitlesTimer = null;
+let acRunDate = "";
+let acLiveTimer = null;
 
 function acOutputDir() {
   return settings.autocut_output_dir || settings.output_dir || "";
@@ -248,14 +251,11 @@ function acShareCell(td, n) {
     skipped: ["已有同名檔，未複製", ""],
     failed: ["複製失敗", "bad"],
   }[c.state] || [c.state, ""];
-  const pill = document.createElement("span");
+  const pill = mkEl("span", { title: c.error || c.dest || "" });
   acPill(pill, label, cls, c.state === "copying" ? c.progress || 0 : null);
-  pill.title = c.error || c.dest || "";
   td.append(pill);
   if (c.dest && (c.state === "done" || c.state === "skipped")) {
-    const open = Object.assign(document.createElement("button"), { type: "button", className: "ghost small", textContent: "開啟" });
-    open.onclick = () => invoke("autocut_reveal", { path: c.dest });
-    td.append(open);
+    td.append(mkEl("button", { type: "button", className: "ghost small", textContent: "開啟", on: { click: () => invoke("autocut_reveal", { path: c.dest }) } }));
   }
 }
 
@@ -274,9 +274,7 @@ $("acStartBtn").addEventListener("click", async () => {
   if (!settings.autocut_watch_dir) return acMessage("請先選擇側錄資料夾");
   if (!acOutputDir()) return acMessage("請先選擇成品資料夾");
   const date = dateInput.value.trim();
-  let titles;
-  if (settings.sync_enabled && /^\d{8}$/.test(date)) titles = { kind: "Sync", value: date };
-  else titles = { kind: "Text", value: await acCurrentTitles() };
+  const titles = settings.sync_enabled && /^\d{8}$/.test(date) ? { kind: "Sync", value: date } : { kind: "Text", value: await acCurrentTitles() };
   try {
     await invoke("autocut_start", {
       config: {
@@ -376,48 +374,44 @@ function acShow(st) {
       const where = s.rec_start == null ? "" : `${acTime(s.rec_start)} – ${acTime(s.rec_end)}`;
       const len = s.state === "waiting" ? "" : fmtTime(s.recorded);
       tr.innerHTML = `<td>第 ${s.n} 段</td><td><span class="ac-state"></span></td><td>${where}</td><td>${len}</td><td>${s.rec_end == null ? "" : s.masks}</td><td class="ac-chain-cell"></td><td class="ac-share-cell"></td><td class="ac-actions"></td>`;
-      acPill(tr.querySelector(".ac-state"), label, cls, s.state === "rendering" ? s.progress : null);
-      if (s.error) tr.querySelector(".ac-state").title = s.error;
+      const stateEl = tr.querySelector(".ac-state");
+      acPill(stateEl, label, cls, s.state === "rendering" ? s.progress : null);
+      if (s.error) stateEl.title = s.error;
       const actions = tr.querySelector(".ac-actions");
       if (s.output) {
-        const open = document.createElement("button");
-        open.className = "ghost small";
-        open.textContent = "開啟";
-        open.onclick = () => invoke("autocut_reveal", { path: s.output });
-        actions.append(open);
+        actions.append(mkEl("button", { type: "button", className: "ghost small", textContent: "開啟", on: { click: () => invoke("autocut_reveal", { path: s.output }) } }));
       }
       acChainCell(tr.querySelector(".ac-chain-cell"), s, st.running);
       // 壓 BAR：展開下面「壓 BAR」那一段
-      const barBtn = document.createElement("button");
-      barBtn.type = "button";
-      barBtn.className = "ghost small";
       const nb = window.acBarCount?.(s.n) || 0;
-      barBtn.textContent = nb ? `壓 BAR（${nb}）` : "壓 BAR";
-      barBtn.onclick = () => window.acOpenBars?.(s.n);
-      actions.append(barBtn);
+      actions.append(mkEl("button", { type: "button", className: "ghost small", textContent: nb ? `壓 BAR（${nb}）` : "壓 BAR", on: { click: () => window.acOpenBars?.(s.n) } }));
       acShareCell(tr.querySelector(".ac-share-cell"), s.n);
       // 完整但沒出（關了自動出片）、出片失敗、靜圖更新後：讓使用者自己按
       if (st.running && (s.state === "complete" || s.state === "failed" || (s.state === "done" && s.stale))) {
-        const btn = document.createElement("button");
-        btn.className = "small";
-        btn.textContent = s.state === "complete" ? "出片" : "重新出片";
-        btn.onclick = () => invoke("autocut_render", { n: s.n }).catch((e) => acMessage(String(e)));
-        actions.append(btn);
+        actions.append(mkEl("button", {
+          type: "button",
+          className: "small",
+          textContent: s.state === "complete" ? "出片" : "重新出片",
+          on: { click: () => invoke("autocut_render", { n: s.n }).catch((e) => acMessage(String(e))) },
+        }));
       } else if (st.running && s.state === "done") {
         // 已經出好、設定也沒變：還是可以手動重出（例如換了 BAR 圖但檔名一樣）
-        const btn = document.createElement("button");
-        btn.className = "ghost small";
-        btn.textContent = "重新出片";
-        btn.onclick = async () => {
-          const ok = await dialog.ask(`第 ${s.n} 段已經出好了，要重新出片嗎？\n會覆蓋「第${s.n}段.mp4」，有串接的話也會重新串接。`, {
-            title: "重新出片",
-            kind: "warning",
-            okLabel: "重新出片",
-            cancelLabel: "取消",
-          });
-          if (ok) invoke("autocut_render", { n: s.n }).catch((e) => acMessage(String(e)));
-        };
-        actions.append(btn);
+        actions.append(mkEl("button", {
+          type: "button",
+          className: "ghost small",
+          textContent: "重新出片",
+          on: {
+            click: async () => {
+              const ok = await dialog.ask(`第 ${s.n} 段已經出好了，要重新出片嗎？\n會覆蓋「第${s.n}段.mp4」，有串接的話也會重新串接。`, {
+                title: "重新出片",
+                kind: "warning",
+                okLabel: "重新出片",
+                cancelLabel: "取消",
+              });
+              if (ok) invoke("autocut_render", { n: s.n }).catch((e) => acMessage(String(e)));
+            },
+          },
+        }));
       }
       return tr;
     }),
@@ -440,26 +434,22 @@ function acShow(st) {
   $("acAllResume").hidden = !(st.running && st.all_held && st.all_progress == null);
 
   $("acFiles").replaceChildren(
-    ...st.files.map((f) => {
-      const li = document.createElement("li");
-      li.innerHTML = `<span class="name"></span><span class="muted"></span>`;
-      li.querySelector(".name").textContent = f.name;
-      li.querySelector(".name").title = f.name;
-      li.querySelector(".muted").textContent = f.state === "done" ? `${fmtTime(f.frames / (30000 / 1001))}` : AC_FILE_STATES[f.state] || f.state;
-      return li;
-    }),
+    ...st.files.map((f) => mkEl(
+      "li",
+      null,
+      mkEl("span", { className: "name", textContent: f.name, title: f.name }),
+      mkEl("span", { className: "muted", textContent: f.state === "done" ? fmtTime(f.frames / (30000 / 1001)) : AC_FILE_STATES[f.state] || f.state }),
+    )),
   );
 
   const stages = st.stages.slice(-40);
   const total = st.stages.reduce((a, s) => a + s.secs, 0);
   $("acStages").replaceChildren(
     ...stages.map((s) => {
-      const li = document.createElement("li");
       const t = new Date(s.started).toLocaleTimeString("zh-TW", { hour12: false });
-      li.textContent = `${t} ${s.name}：${s.secs.toFixed(1)} 秒`;
-      return li;
+      return mkEl("li", { textContent: `${t} ${s.name}：${s.secs.toFixed(1)} 秒` });
     }),
-    ...(st.stages.length ? [Object.assign(document.createElement("li"), { textContent: `合計 ${(total / 60).toFixed(1)} 分鐘`, className: "muted" })] : []),
+    ...(st.stages.length ? [mkEl("li", { textContent: `合計 ${(total / 60).toFixed(1)} 分鐘`, className: "muted" })] : []),
   );
 }
 
@@ -510,98 +500,7 @@ async function acWriteChapters(chapters) {
   }
 }
 
-// ───────── 每段串接（正片 →（閃白）→ 影片（可以好幾支）→ promo） ─────────
-
-const AC_CHAIN_STATES = {
-  need_yt: ["等 YT", "bad"],
-  waiting: ["等正片", ""],
-  queued: ["排隊", "ok"],
-  rendering: ["串接中", "ok"],
-  done: ["完成", "done"],
-  stale: ["設定已改", "bad"],
-  failed: ["失敗", "bad"],
-};
-
-/** 一支要串的影片（YT 網址或檔案） */
-function acNewVideo(src = "yt") {
-  return { src, url: "", ytPath: "", file: "", startText: "", endText: "", start: null, end: null, flash: true, ytStatus: "" };
-}
-
-/** 預設：每段都接 45 秒 promo；第三、六段另外串一支 YT（閃白） */
-function acChainDefault(n) {
-  const yt = n === 3 || n === 6;
-  return { promo: 45, yt_mode: yt, videos: yt ? [acNewVideo()] : [] };
-}
-
-/** 影片檔：YT 下載好的檔，或直接選的檔案 */
-function acChainVideo(v) {
-  return v.src === "file" ? v.file : v.ytPath;
-}
-
-/** 還沒填網址、也沒選檔案 */
-function acVideoEmpty(v) {
-  return v.src === "file" ? !v.file : !v.url;
-}
-
-function acVideoStatus(v) {
-  if (v.src === "file") return v.file ? v.file.split(/[\\/]/).pop() : "";
-  return v.ytPath ? "已下載" : "";
-}
-
-let acChains = {};
-let acChainsDate = null;
-let acChainEls = {}; // 段號 → { tr, list, count }
-
-async function acLoadChains() {
-  const date = (acChainsDate = dateInput.value.trim());
-  const saved = await acDayLoad("acChains", null);
-  if (date !== acChainsDate) return; // 讀檔途中又換了日期
-  acChains = {};
-  for (const n of [1, 2, 3, 4, 5, 6]) {
-    const s = saved?.[n];
-    let c;
-    if (!s) c = acChainDefault(n);
-    else if (Array.isArray(s.videos)) c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.videos.map((v) => ({ ...acNewVideo(), ...v })) };
-    else {
-      // 0.6.18 以前：一段只有一支影片，欄位直接放在段上
-      const v = { ...acNewVideo(s.src || "yt"), url: s.url || "", ytPath: s.ytPath || s.path || "", file: s.file || "", startText: s.startText || "", endText: s.endText || "", start: s.start ?? null, end: s.end ?? null, flash: s.flash !== false };
-      c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.yt_mode || !acVideoEmpty(v) ? [v] : [] };
-    }
-    for (const v of c.videos) v.ytStatus = acVideoStatus(v);
-    acChains[n] = c;
-  }
-  acBuildChainRows();
-}
-
-function acSaveChains() {
-  acDaySave("acChains", acChains);
-}
-
-/** 送給 Rust 的設定；不接東西＝null。空白的那列不算；有填但還沒下載好的＝等著 */
-function acChainPayload(n) {
-  const c = acChains[n];
-  if (!c || !(c.promo || c.yt_mode)) return null;
-  const filled = c.yt_mode ? c.videos.filter((v) => !acVideoEmpty(v)) : [];
-  const ready = filled.filter((v) => acChainVideo(v));
-  return {
-    promo: c.promo,
-    yt_mode: c.yt_mode,
-    videos: ready.map((v) => ({ path: acChainVideo(v), start: v.start, end: v.end, flash: v.flash })),
-    waiting: ready.length < filled.length,
-  };
-}
-
-async function acPushChain(n, retry = false) {
-  acSaveChains();
-  try {
-    await invoke("autocut_set_chain", { n, chain: acChainPayload(n), retry });
-  } catch (e) {
-    acMessage(String(e));
-  }
-}
-
 /** 監看中可以改、馬上生效的設定（Rust 端 LiveOptions）。開始監看時也用同一份 */
-let acRunDate = "";
 async function acLiveOptions(date) {
   return {
     since: $("acSince").value.trim() || null,
@@ -619,7 +518,6 @@ async function acLiveOptions(date) {
 }
 
 /** 監看中改了上面那些設定：送給 Rust（半秒內連改只送一次）。11/07 以前只在開始監看時讀一次 */
-let acLiveTimer = null;
 function acPushLive() {
   if (!acStatus?.running) return;
   clearTimeout(acLiveTimer);
@@ -651,200 +549,9 @@ async function acEncoder() {
   if (settings.encoder && settings.encoder !== "auto") return settings.encoder;
   try {
     return (await invoke("detect_encoder", { force: false })).chosen;
-  } catch {
+  } catch (e) {
+    console.warn("偵測編碼器失敗，改用 x264", e);
     return "x264";
-  }
-}
-
-function acBuildChainRows() {
-  acChainEls = {};
-  $("acChains").replaceChildren(
-    ...[1, 2, 3, 4, 5, 6].map((n) => {
-      const c = acChains[n];
-      const tr = document.createElement("tr");
-      tr.dataset.chain = n;
-      tr.innerHTML = `<td>第 ${n} 段</td>
-        <td><select class="ac-promo"><option value="0">不接</option><option value="20">20 秒</option><option value="45">45 秒</option></select></td>
-        <td><input type="checkbox" class="ac-yt switch" /></td>
-        <td class="ac-videos-cell"><div class="ac-video-list"></div>
-          <button type="button" class="ghost small ac-video-add">＋ 新增影片</button></td>`;
-      const q = (s) => tr.querySelector(s);
-      q(".ac-promo").value = String(c.promo);
-      q(".ac-yt").checked = c.yt_mode;
-      q(".ac-promo").onchange = () => {
-        c.promo = Number(q(".ac-promo").value);
-        acPushChain(n);
-      };
-      q(".ac-yt").onchange = () => {
-        c.yt_mode = q(".ac-yt").checked;
-        if (c.yt_mode && !c.videos.length) c.videos.push(acNewVideo());
-        acBuildVideoItems(n);
-        acPushChain(n);
-      };
-      q(".ac-video-add").onclick = () => {
-        c.videos.push(acNewVideo());
-        c.yt_mode = true;
-        q(".ac-yt").checked = true;
-        acBuildVideoItems(n);
-        acPushChain(n);
-        acChainEls[n].list.lastElementChild?.querySelector(".ac-url")?.focus();
-      };
-      acChainEls[n] = { tr, list: q(".ac-video-list") };
-      acBuildVideoItems(n);
-      return tr;
-    }),
-  );
-  acLabelCells($("acChains"));
-}
-
-/** 一段裡的影片列表：每支一列，照順序接在正片後面 */
-function acBuildVideoItems(n) {
-  const c = acChains[n];
-  const el = acChainEls[n];
-  el.tr.classList.toggle("ac-chain-off", !c.yt_mode);
-  el.list.replaceChildren(
-    ...c.videos.map((v, i) => {
-      const item = document.createElement("div");
-      item.className = "ac-video-item";
-      item.innerHTML = `<span class="ac-video-no">${i + 1}</span>
-        <select class="ac-src"><option value="yt">YT</option><option value="file">檔案</option></select>
-        <input class="ac-url" spellcheck="false" placeholder="https://youtu.be/…" />
-        <button type="button" class="ghost small ac-pick">選擇檔案</button>
-        <input class="ac-start ac-time" spellcheck="false" placeholder="開頭" title="從這裡開始，支援小數秒（如 0:00、6:57.3；空白＝從頭）" />
-        <input class="ac-end ac-time" spellcheck="false" placeholder="結尾" title="到這裡結束，支援小數秒（如 6:57.3、0657.25；空白＝到最後）" />
-        <label class="ac-flash-label" title="接在前一支後面時閃白"><input type="checkbox" class="ac-flash switch" />閃白</label>
-        <span class="ac-yt-status muted"></span>
-        <button type="button" class="ghost small danger ac-video-del" title="刪掉這支">刪除</button>`;
-      const q = (s) => item.querySelector(s);
-      acVideoEls.set(v, q(".ac-yt-status"));
-      q(".ac-src").value = v.src;
-      q(".ac-url").value = v.url;
-      q(".ac-start").value = v.startText;
-      q(".ac-end").value = v.endText;
-      q(".ac-flash").checked = v.flash;
-      const syncSrc = () => {
-        q(".ac-url").classList.toggle("hidden", v.src === "file");
-        q(".ac-pick").classList.toggle("hidden", v.src !== "file");
-      };
-      syncSrc();
-      q(".ac-src").onchange = () => {
-        v.src = q(".ac-src").value;
-        syncSrc();
-        acYtStatus(v, acVideoStatus(v));
-        acPushChain(n);
-      };
-      q(".ac-pick").onclick = async () => {
-        const path = await pickVideo();
-        if (!path) return;
-        v.file = path;
-        acYtStatus(v, acVideoStatus(v));
-        acPushChain(n);
-      };
-      q(".ac-flash").onchange = () => {
-        v.flash = q(".ac-flash").checked;
-        acPushChain(n);
-      };
-      q(".ac-url").onchange = () => {
-        v.url = q(".ac-url").value.trim();
-        v.ytPath = "";
-        acPushChain(n);
-        if (v.url) acDownloadYt(n, v);
-        else acYtStatus(v, "");
-      };
-      for (const [sel, key] of [
-        [".ac-start", "start"],
-        [".ac-end", "end"],
-      ]) {
-        const baseTitle = q(sel).title;
-        q(sel).onchange = () => {
-          q(sel).value = acDigitsTime(q(sel).value, "pos");
-          const text = q(sel).value.trim();
-          const parsed = text ? parsePreciseTime(text) : null;
-          if (text && parsed == null) {
-            q(sel).classList.add("bad");
-            q(sel).title = `時間格式看不懂：「${text}」，請輸入像 6:57.5、0657.25 或 00:06:57.3`;
-            return;
-          }
-          v[key] = parsed;
-          v[`${key}Text`] = text;
-          q(sel).classList.remove("bad");
-          q(sel).title = baseTitle;
-          acPushChain(n);
-        };
-      }
-      q(".ac-video-del").onclick = () => {
-        c.videos.splice(i, 1);
-        if (!c.videos.length) c.yt_mode = false;
-        el.tr.querySelector(".ac-yt").checked = c.yt_mode;
-        acBuildVideoItems(n);
-        acPushChain(n);
-      };
-      acYtStatus(v, v.ytStatus);
-      return item;
-    }),
-  );
-  if (!c.videos.length) el.list.append(Object.assign(document.createElement("div"), { className: "muted ac-video-empty", textContent: "不串影片。按「＋ 新增影片」加一支；可以加好幾支，照順序接。" }));
-}
-
-const acVideoEls = new WeakMap(); // 影片 → 它的「影片狀態」欄（不存進 localStorage）
-
-function acYtStatus(v, text) {
-  v.ytStatus = text;
-  const el = acVideoEls.get(v);
-  if (el) el.textContent = text;
-}
-
-// YT 一次下載一支
-let acYtQueue = Promise.resolve();
-let acYtActive = null;
-listen("yt-progress", ({ payload }) => {
-  if (acYtActive) acYtStatus(acYtActive, `下載中 ${payload.percent.toFixed(0)}%`);
-});
-
-function acDownloadYt(n, v) {
-  const url = v.url;
-  acYtStatus(v, "排隊下載…");
-  acYtQueue = acYtQueue.then(async () => {
-    if (v.url !== url || !acChains[n].videos.includes(v)) return; // 排隊時網址改了、刪掉了
-    acYtActive = v;
-    acYtStatus(v, "下載中…");
-    try {
-      const path = await invoke("download_youtube", { url });
-      if (v.url !== url) return;
-      v.ytPath = path;
-      acYtStatus(v, "已下載");
-      acPushChain(n);
-    } catch (e) {
-      acYtStatus(v, `★ ${e}`);
-    } finally {
-      acYtActive = null;
-    }
-  });
-}
-
-/** 段落表的「串接」欄 */
-function acChainCell(td, s, running) {
-  const ch = s.chain;
-  if (!ch) return;
-  let [label, cls] = AC_CHAIN_STATES[ch.state] || [ch.state, ""];
-  if (ch.state === "rendering" && ch.progress != null) label += ` ${Math.round(ch.progress * 100)}%`;
-  const span = document.createElement("span");
-  acPill(span, label, cls, ch.state === "rendering" ? ch.progress : null);
-  if (ch.error) span.title = ch.error;
-  td.append(span);
-  if (ch.output && (ch.state === "done" || ch.state === "stale")) {
-    const open = document.createElement("button");
-    open.className = "ghost small";
-    open.textContent = "開啟";
-    open.onclick = () => invoke("autocut_reveal", { path: ch.output });
-    td.append(open);
-  }
-  if (running && (ch.state === "failed" || ch.state === "stale")) {
-    const btn = document.createElement("button");
-    btn.className = "small";
-    btn.textContent = "重新串接";
-    btn.onclick = () => acPushChain(s.n, true);
-    td.append(btn);
   }
 }
 
@@ -864,11 +571,6 @@ document.querySelectorAll("[data-clear-field]").forEach((btn) => {
   });
 });
 
-// 換日期＝換一組串接設定
-dateInput.addEventListener("change", () => {
-  if (dateInput.value.trim() !== acChainsDate) acLoadChains();
-});
-
 // 文稿頁更新後（打字、按「今天」、匯入、跨日）側錄資料夾跟著換日期
 window.onDocRefreshed = () => {
   if (settings) acFillDirs();
@@ -883,7 +585,7 @@ window.onSettingsChanged = () => {
 };
 (async function acInit() {
   for (const el of [...document.querySelectorAll("[data-ac-pick], [data-ac-clear]"), dateInput, $("todayBtn")]) el.dataset.acTitle = el.title || "";
-  while (!settings) await new Promise((r) => setTimeout(r, 100));
+  while (!settings || typeof acLoadChains !== "function") await new Promise((r) => setTimeout(r, 100));
   acFillDirs();
   await acLoadChains();
   acShow(await invoke("autocut_status"));

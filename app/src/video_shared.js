@@ -1,0 +1,398 @@
+// 影片頁共用：Tauri API、時間格式、提示音與提示框、素材快取、工具與 Promo 檢查、硬體編碼報告。
+// 和 app.js 共用全域的 invoke、$、mkEl、settings、settingsForm、settingsFieldChanged。
+
+const { listen } = window.__TAURI__.event;
+const dialog = window.__TAURI__.dialog;
+const { convertFileSrc } = window.__TAURI__.core;
+
+const ENCODER_NAMES = { x264: "CPU", nvenc: "NVIDIA", qsv: "Intel", amf: "AMD", mf: "Windows 硬體加速" };
+
+const VIDEO_EXTENSIONS = ["mp4", "mov", "mkv", "m4v", "avi", "mxf", "webm"];
+const OUTPUT = { width: 1920, height: 1080, fps: "30000/1001" };
+/** 整條 timeline 大約放幾張縮圖 */
+const TIMELINE_THUMBS = 36;
+/** 點切點、巡切點時，切點前後各播幾秒（跟微調器的「播放這個接點」一樣） */
+const CUT_PREVIEW_SECS = 3;
+
+/**
+ * 所有素材，key → { path, info: ProbeInfo, start, end }。
+ * 單集：積木 id；全集：s1～s6（文稿頁多加段落就有 s7…）；兩邊共用：promo20、promo45（來自設定）。
+ */
+const store = {};
+const probeCache = new Map();
+const thumbCache = new Map();
+
+function fmtTime(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(Math.floor(s / 3600))}:${p(Math.floor((s / 60) % 60))}:${p(s % 60)}`;
+}
+
+/** 精確到小數兩位：00:15:20.43 */
+function fmtPrecise(sec) {
+  const cs = Math.max(0, Math.round(sec * 100));
+  const p = (n) => String(n).padStart(2, "0");
+  const s = Math.floor(cs / 100);
+  return `${p(Math.floor(s / 3600))}:${p(Math.floor((s / 60) % 60))}:${p(s % 60)}.${p(cs % 100)}`;
+}
+
+/**
+ * 解析切點時間，全形數字與冒號也可；格式不對回傳 null。
+ *   0456 → 4 分 56 秒、015620 → 1 小時 56 分 20 秒（純數字從右邊每兩位一組：秒、分、時）
+ *   04:56、1:56:20、0456.5、04:56.43 也可以
+ */
+function parsePreciseTime(text) {
+  const t = String(text ?? "")
+    .replace(/[\uFF10-\uFF19\uFF1A\uFF0E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/\s+/g, "");
+  let parts;
+  let frac = 0;
+  if (/^\d+(\.\d+)?$/.test(t)) {
+    const [digits, dec] = t.split(".");
+    if (digits.length > 6) return null;
+    const padded = digits.padStart(Math.ceil(digits.length / 2) * 2, "0");
+    parts = padded.match(/\d\d/g).map(Number);
+    frac = dec ? parseFloat(`0.${dec}`) : 0;
+  } else if (/^\d+(:\d{1,2}){1,2}(\.\d+)?$/.test(t)) {
+    const [main, dec] = t.split(".");
+    parts = main.split(":").map(Number);
+    frac = dec ? parseFloat(`0.${dec}`) : 0;
+  } else {
+    return null;
+  }
+  // 分、秒超過 59 多半是打錯（例如 0475），不要默默換算
+  if (parts.slice(1).some((n) => n > 59) || (parts.length > 1 && parts[parts.length - 1] > 59)) return null;
+  return parts.reduce((acc, n) => acc * 60 + n, 0) + frac;
+}
+
+/** 「1:02:03.5」「29:55」「95」→ 秒；看不懂回傳 null */
+function acParseTime(s) {
+  const parts = s.trim().split(":");
+  if (!parts.length || parts.length > 3 || parts.some((p) => !/^\d+(\.\d+)?$/.test(p))) return null;
+  return parts.reduce((a, p) => a * 60 + parseFloat(p), 0);
+}
+
+function acFmtTime(t) {
+  // 先四捨五入到 0.1 秒再拆分：1799.98 秒要顯示 30:00.0，不是 29:60.0
+  const s = Math.round(Math.max(0, t) * 10) / 10;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = (s % 60).toFixed(1).padStart(4, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
+/** 剪輯時間碼「00;16;01;20」「00:16:01:20」→ 秒（29.97fps；用 ; 的是掉格時間碼）；其他格式交給 acParseTime */
+function acParseMaskTime(s) {
+  const t = s.trim();
+  const m = t.match(/^(\d+)[:;](\d+)[:;](\d+)([:;.,])(\d+)$/);
+  if (m && (t.includes(";") || m[4] === ":")) {
+    const [h, mi, se, ff] = [m[1], m[2], m[3], m[5]].map(Number);
+    if (mi > 59 || se > 59 || ff > 29) return null;
+    const minutes = h * 60 + mi;
+    let frames = (minutes * 60 + se) * 30 + ff;
+    if (t.includes(";")) frames -= 2 * (minutes - Math.floor(minutes / 10));
+    return frames / (30000 / 1001);
+  }
+  return acParseTime(t);
+}
+
+/** 「16:01.6-16:10.8, 00;17;00;00-00;17;05;00」→ [[秒, 秒], …]；有一段看不懂回傳 null */
+function acParseRanges(text) {
+  const out = [];
+  for (const part of text.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean)) {
+    const [a, b, extra] = part.split(/\s*[-~～–]\s*/);
+    const s = acParseMaskTime(a || "");
+    const e = acParseMaskTime(b || "");
+    if (extra != null || s == null || e == null || e <= s) return null;
+    out.push([s, e]);
+  }
+  return out;
+}
+
+// --- 完成提示：提示框＋提示音 ---
+// 提示音用 Web Audio 即時合成（正弦／三角波＋音量包絡），不用音效檔。每個音：[相對開始秒數, Hz, 長度秒, 波形]
+
+const CHIMES = {
+  chime: { name: "叮咚", notes: [[0, 1046.5, 0.5, "sine"], [0.16, 784, 0.7, "sine"]] },
+  bell: { name: "清脆鈴聲", notes: [[0, 1318.5, 0.9, "sine"], [0, 2637, 0.5, "sine"]] },
+  rise: { name: "上揚三音", notes: [[0, 523.3, 0.25, "triangle"], [0.11, 659.3, 0.25, "triangle"], [0.22, 784, 0.5, "triangle"]] },
+  pop: { name: "柔和泡泡", notes: [[0, 587.3, 0.18, "sine"], [0.09, 880, 0.3, "sine"]] },
+  done: { name: "完成小號", notes: [[0, 523.3, 0.14, "triangle"], [0.14, 523.3, 0.14, "triangle"], [0.28, 784, 0.6, "triangle"]] },
+};
+
+let audioCtx = null;
+let noticeAbort = null;
+
+function playChime(id = settings?.notify_sound_id, volume = settings?.notify_volume ?? 60) {
+  const chime = CHIMES[id] || CHIMES.chime;
+  try {
+    audioCtx ||= new AudioContext();
+    const now = audioCtx.currentTime + 0.02;
+    const peak = Math.max(0, Math.min(1, volume / 100)) * 0.35;
+    for (const [at, freq, len, type] of chime.notes) {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, now + at);
+      gain.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0001), now + at + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + at + len);
+      osc.connect(gain).connect(audioCtx.destination);
+      osc.start(now + at);
+      osc.stop(now + at + len + 0.05);
+    }
+  } catch (e) {
+    // 沒有音效裝置也不影響使用
+    console.debug("無法播放提示音", e);
+  }
+}
+
+/**
+ * 跳出完成提示框（設定關掉時不跳，回傳 false）。有 okText 就是詢問框，回傳使用者是否按了確定。
+ * 提示音和提示框分開設定：只開提示音時照樣會響。
+ */
+function showNotice({ title, message, okText = "好", cancelText = null, input = null }) {
+  if (settings?.notify_sound) playChime();
+  if (!settings?.notify_popup) return Promise.resolve(false);
+  noticeAbort?.abort();
+  noticeAbort = new AbortController();
+  const { signal } = noticeAbort;
+  const field = $("noticeInput");
+  $("noticeField").classList.toggle("hidden", !input);
+  if (input) {
+    $("noticeInputLabel").textContent = input.label;
+    field.value = input.value ?? "";
+  }
+  const box = $("notice");
+  $("noticeTitle").textContent = title;
+  $("noticeMessage").textContent = message;
+  const ok = $("noticeOk");
+  const cancel = $("noticeCancel");
+  ok.textContent = okText;
+  cancel.textContent = cancelText || "";
+  cancel.classList.toggle("hidden", !cancelText);
+  // 重播勾勾動畫
+  const check = box.querySelector(".notice-check");
+  check.replaceWith(check.cloneNode(true));
+  box.classList.remove("hidden");
+  if (input) {
+    field.focus();
+    field.select();
+  } else ok.focus();
+  return new Promise((resolve) => {
+    const close = (answer) => {
+      noticeAbort?.abort();
+      noticeAbort = null;
+      box.classList.add("hidden");
+      resolve(answer);
+    };
+    ok.addEventListener("click", () => close(input ? { value: field.value.trim() } : true), { signal });
+    field.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Enter") ok.click();
+      },
+      { signal },
+    );
+    cancel.addEventListener("click", () => close(false), { signal });
+    box.addEventListener(
+      "click",
+      (e) => {
+        if (e.target === box) close(false);
+      },
+      { signal },
+    );
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Escape") close(false);
+      },
+      { signal },
+    );
+  });
+}
+
+{
+  const select = $("notifySoundSelect");
+  select.replaceChildren(...Object.entries(CHIMES).map(([id, c]) => new Option(c.name, id)));
+  select.addEventListener("change", () => playChime(select.value, +settingsForm.elements.notify_volume.value));
+  $("notifySoundTest").addEventListener("click", () =>
+    playChime(select.value, +settingsForm.elements.notify_volume.value),
+  );
+}
+
+function baseName(path) {
+  return path.split(/[\\/]/).pop();
+}
+
+function usedDuration(c) {
+  const start = Math.min(c.start ?? 0, c.info.duration);
+  const end = Math.min(c.end ?? c.info.duration, c.info.duration);
+  return Math.max(0, end - start);
+}
+
+/** 素材說明只留長度：輸出一律重新編碼成 1080p 29.97，格式不用看；格式衝突由快速模式那行提示。 */
+function describe(info) {
+  const audio = info.has_audio ? "" : " · 無聲音";
+  return `${fmtTime(info.duration)}${audio}`;
+}
+
+async function probe(path) {
+  if (!probeCache.has(path)) probeCache.set(path, await invoke("probe_video", { path }));
+  return probeCache.get(path);
+}
+
+function pickVideo() {
+  return dialog.open({ multiple: false, filters: [{ name: "影片", extensions: VIDEO_EXTENSIONS }] });
+}
+
+/** 設定素材（path 為空就移除），完成後重畫兩個 panel。 */
+async function setClip(key, path, extra = {}) {
+  if (!path) delete store[key];
+  else store[key] = { path, info: await probe(path), start: null, end: null, ...extra };
+  panels.forEach((p) => p.refresh());
+  return store[key];
+}
+
+// --- 工具狀態 ---
+
+$("toolsWarning").addEventListener("click", (e) => {
+  if (e.target.closest("button")) document.querySelector('.tab[data-page="settings"]').click();
+});
+
+async function refreshTools() {
+  const s = await invoke("tools_status");
+  const ok = s.ffmpeg && s.ffprobe;
+  const row = (name, path) =>
+    mkEl("div", null, `${path ? "✓" : "✗"} ${name}：`, mkEl("span", { className: "muted", textContent: path || "未安裝" }));
+  $("toolsStatus").replaceChildren(
+    row("ffmpeg", s.ffmpeg),
+    row("ffprobe", s.ffprobe),
+    row("yt-dlp", s.ytdlp),
+    ...(s.ffmpeg_outdated
+      ? [mkEl("div", { className: "tools-outdated", textContent: "⚠ ffmpeg 有新的相容版本（支援較舊的 NVIDIA 顯示卡），請按「重新下載全部」" })]
+      : []),
+  );
+  const warn = $("toolsWarning");
+  warn.replaceChildren(
+    s.ffmpeg_outdated
+      ? "影片工具需要更新（讓舊的 NVIDIA 顯示卡也能硬體加速）。"
+      : "還沒有影片工具（ffmpeg、yt-dlp）。",
+    mkEl("button", { id: "gotoToolsBtn2", className: "small", textContent: "前往設定下載" }),
+  );
+  warn.classList.toggle("hidden", !!ok && !s.ffmpeg_outdated);
+  $("installToolsBtn").textContent = ok && s.ytdlp ? "重新下載全部" : "下載工具";
+  $("installToolsBtn").disabled = !s.can_install;
+  $("updateYtdlpBtn").disabled = !s.can_install;
+  if (!s.can_install) $("toolsMsg").textContent = "這個系統不支援自動下載，請自行安裝 ffmpeg 和 yt-dlp";
+  return s;
+}
+
+async function installTools(which) {
+  const btns = [$("installToolsBtn"), $("updateYtdlpBtn")];
+  btns.forEach((b) => (b.disabled = true));
+  const progress = $("toolsProgress");
+  progress.classList.remove("hidden");
+  const unlisten = await listen("tools-progress", ({ payload: p }) => {
+    progress.value = p.total ? p.downloaded / p.total : 0;
+    const mb = (n) => (n / 1048576).toFixed(0);
+    $("toolsMsg").textContent = `下載 ${p.label}：${mb(p.downloaded)}${p.total ? ` / ${mb(p.total)}` : ""} MB`;
+  });
+  try {
+    await invoke("install_tools", { which });
+    $("toolsMsg").textContent = "下載完成";
+    if (which !== "ytdlp") {
+      $("encoderReport").textContent = "偵測中…";
+      invoke("detect_encoder", { force: true })
+        .then(showEncoderReport)
+        .catch((e) => ($("encoderReport").textContent = `⚠ 偵測失敗：${e}`));
+    }
+  } catch (e) {
+    $("toolsMsg").textContent = `⚠ ${e}`;
+  } finally {
+    unlisten();
+    progress.classList.add("hidden");
+    btns.forEach((b) => (b.disabled = false));
+    await refreshTools();
+  }
+}
+
+$("installToolsBtn").addEventListener("click", () => installTools("all"));
+$("updateYtdlpBtn").addEventListener("click", () => installTools("ytdlp"));
+
+// 設定頁的檔案／資料夾選擇按鈕
+document.querySelectorAll("[data-pick]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const path = await pickVideo();
+    if (!path) return;
+    settingsForm.elements[btn.dataset.pick].value = path;
+    settingsFieldChanged();
+  });
+});
+document.querySelectorAll("[data-pick-dir]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const dir = await dialog.open({ directory: true, multiple: false });
+    if (!dir) return;
+    settingsForm.elements[btn.dataset.pickDir].value = dir;
+    settingsFieldChanged();
+  });
+});
+
+// --- Promo（檔案在設定裡指定） ---
+
+async function refreshPromos() {
+  for (const [key, secs, path] of [
+    ["promo20", 20, settings.promo_20_path],
+    ["promo45", 45, settings.promo_45_path],
+  ]) {
+    const labels = document.querySelectorAll(`.${key}-info`);
+    const show = (text) => labels.forEach((l) => (l.textContent = text));
+    if (!path) {
+      show(`⚠ 還沒指定 ${secs} 秒 promo，請到設定選擇檔案`);
+      if (store[key]) await setClip(key, null);
+      continue;
+    }
+    try {
+      if (store[key]?.path !== path) await setClip(key, path);
+      show(`${secs} 秒：${baseName(path)}（${fmtTime(store[key].info.duration)}）`);
+    } catch (e) {
+      show(`⚠ ${secs} 秒 promo：${e}`);
+    }
+  }
+}
+
+// --- 硬體編碼偵測結果（設定頁） ---
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+function showEncoderReport(r) {
+  const lines = r.attempts.map((a) =>
+    mkEl(
+      "div",
+      null,
+      `${a.ok ? "✓" : "✗"} ${a.label}`,
+      a.ok ? "：可以使用" : ["：", mkEl("span", { className: "muted", textContent: a.error || "失敗" })],
+    ),
+  );
+  if (r.chosen === "x264") lines.push(mkEl("div", { textContent: "→ 都無法使用，改用 CPU 編碼" }));
+  else if (r.attempts.length < 4) lines.push(mkEl("div", { className: "muted", textContent: "（找到可用的就不再往下測）" }));
+  $("encoderReport").replaceChildren(
+    mkEl("div", null, mkEl("strong", { textContent: `目前使用：${ENCODER_NAMES[r.chosen]}` })),
+    ...lines,
+  );
+}
+
+$("redetectEncoderBtn").addEventListener("click", async () => {
+  const btn = $("redetectEncoderBtn");
+  btn.disabled = true;
+  $("encoderReport").textContent = "偵測中…";
+  try {
+    showEncoderReport(await invoke("detect_encoder", { force: true }));
+  } catch (e) {
+    $("encoderReport").textContent = `⚠ ${e}`;
+  } finally {
+    btn.disabled = false;
+  }
+});

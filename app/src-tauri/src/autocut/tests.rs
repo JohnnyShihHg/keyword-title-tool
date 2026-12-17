@@ -1,0 +1,508 @@
+use super::ai::neighbour_verdict;
+use super::chain_all::clip_of;
+use super::commands::{autocut_day_load, autocut_day_save};
+use super::gemini;
+use super::job::anchor;
+use super::mxf_cache::{cleanup_mxf_cache, is_cached_on_disk, master_files};
+use super::render::{has_dual_nvenc, overlay_crop_rgba, OverlayCrop};
+use super::replan::{master_final_settled, master_tail_nonprogram};
+use super::smart::{probe_stream, smart_render};
+use super::stills_share::{on_network, stills_add};
+use super::watcher::{clock_of, is_output_name, since_clock, still_recording_error, wait_stable};
+use super::{AutocutConfig, Shared, TitlesSource, MASTER_SETTLE};
+use keyword_title_core::autocut::{image, plan, secs, FrameInfo, Layout, FPS, H, W};
+use keyword_title_core::video::{Encoder, Join, RenderSpec};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+mod day_file_tests {
+    use super::*;
+
+    #[test]
+    fn day_settings_round_trip_and_reject_odd_names() {
+        let dir = std::env::temp_dir().join(format!("kwt-day-{}", std::process::id()));
+        let d = dir.to_str().unwrap().to_string();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            autocut_day_load(d.clone(), s("20261120"), s("acMasks")).unwrap(),
+            None
+        );
+        autocut_day_save(d.clone(), s("20261120"), s("acMasks"), s(r#"{"1":[]}"#)).unwrap();
+        autocut_day_save(d.clone(), s("20261120"), s("acMasks"), s(r#"{"2":[]}"#)).unwrap();
+        assert_eq!(
+            autocut_day_load(d.clone(), s("20261120"), s("acMasks"))
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"2":[]}"#)
+        );
+        assert!(dir.join(".autocut").join("acMasks-20261120.json").is_file());
+        assert!(!dir
+            .join(".autocut")
+            .join("acMasks-20261120.json.tmp")
+            .exists());
+        for (date, kind) in [
+            ("today", "acMasks"),
+            ("2026112", "acMasks"),
+            ("20261120", "../x"),
+            ("20261120", ""),
+        ] {
+            assert!(
+                autocut_day_save(d.clone(), s(date), s(kind), s("{}")).is_err(),
+                "{date} {kind}"
+            );
+        }
+        assert!(autocut_day_save(s(" "), s("20261120"), s("acMasks"), s("{}")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn since_accepts_minutes_or_seconds() {
+        let (len, shift) = (17_984usize, 17_623usize);
+        let a = vec![
+            (PathBuf::from(r"\\srv\ch03\b.mp4"), 0.0, secs(len)),
+            (PathBuf::from(r"\\srv\ch03\c.mp4"), secs(len), secs(len)),
+        ];
+        let b = vec![
+            (PathBuf::from(r"\\srv\ch03\a.mp4"), 0.0, secs(shift)),
+            (PathBuf::from(r"\\srv\ch03\b.mp4"), secs(shift), secs(len)),
+            (
+                PathBuf::from(r"\\srv\ch03\c.mp4"),
+                secs(shift + len),
+                secs(len),
+            ),
+        ];
+        for f in [0usize, 1234, len - 1, len, len + 77, 2 * len - 5] {
+            assert_eq!(anchor(&a, f), anchor(&b, f + shift), "frame {f}");
+        }
+        assert_eq!(anchor(&a, 1234), "b.mp4@1234");
+        assert_eq!(
+            since_clock(Some("21:50")),
+            Some((21 * 3600 + 50 * 60, false))
+        );
+        assert_eq!(
+            since_clock(Some("2150")),
+            Some((21 * 3600 + 50 * 60, false))
+        );
+        assert_eq!(
+            since_clock(Some("21:55:40")),
+            Some((21 * 3600 + 55 * 60 + 40, true))
+        );
+        assert_eq!(
+            since_clock(Some("21：55：40")),
+            Some((21 * 3600 + 55 * 60 + 40, true))
+        );
+        assert_eq!(since_clock(Some("")), None);
+        assert_eq!(since_clock(Some("9:5")), None);
+        assert_eq!(since_clock(None), None);
+        assert_eq!(clock_of("20261109215113"), Some(21 * 3600 + 51 * 60 + 13));
+    }
+
+    #[test]
+    fn network_paths() {
+        assert!(on_network(Path::new(r"\\server\yt上傳\1028關鍵\替換畫面")));
+        assert!(on_network(Path::new(r"\\?\UNC\server\share")));
+        assert!(!on_network(Path::new(r"\\?\C:\Users\user\Downloads")));
+        assert!(!on_network(Path::new("/tmp/stills")));
+    }
+
+    #[test]
+    fn adding_stills_moves_local_files() {
+        let tmp = std::env::temp_dir().join(format!("ktt-move-{}", std::process::id()));
+        let (dl, stills) = (tmp.join("下載"), tmp.join("靜圖"));
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::create_dir_all(&stills).unwrap();
+        std::fs::write(dl.join("靜幀導出01.jpg"), b"x").unwrap();
+        let out = stills_add(
+            stills.display().to_string(),
+            3,
+            vec![dl.join("靜幀導出01.jpg").display().to_string()],
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(Path::new(&out[0]).is_file());
+        assert!(!dl.join("靜幀導出01.jpg").exists(), "下載資料夾不留原檔");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn output_names_are_not_recordings() {
+        assert!(is_output_name("第1段.mp4"));
+        assert!(is_output_name("全集.mp4"));
+        assert!(!is_output_name("第一段.mp4"));
+        assert!(!is_output_name("1022-1NEW.mp4"));
+    }
+
+    /// 12/11：-2、-3 先寫完，-1 晚 3 分鐘才寫完。母帶不照順序匯出，每個都要等大小穩定
+    #[test]
+    fn masters_wait_until_written_whatever_the_order() {
+        let mxf = Path::new(r"\\server\share\關鍵22\CM22OK-1211-4968-1.MXF");
+        let mp4 = Path::new(r"\\server\share\2026_12_11\錄影_20261211215000.mp4");
+        assert!(wait_stable(false, mxf), "母帶排前面也要等");
+        assert!(wait_stable(true, mxf));
+        assert!(!wait_stable(false, mp4), "側錄前面的檔一定錄完了");
+        assert!(wait_stable(true, mp4));
+    }
+
+    #[test]
+    fn master_files_of_the_day_across_folders() {
+        let root = std::env::temp_dir().join(format!("ktt-master-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, name) in [
+            ("關鍵22", "CM22OK-1210-4967-2.MXF"),
+            ("關鍵22", "CM22OK-1210-4967-1.MXF"),
+            ("關鍵22", "CM22OK-1209-4960-1.MXF"),
+            ("關鍵22", "notes.txt"),
+            ("關鍵23/1210", "CM23OK-1210-4971-02.MXF"),
+            ("關鍵23/1210", "CM23OK-1210-4971-01.MXF"),
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), b"x").unwrap();
+        }
+        let names = |d: &Path, date: &str| -> Vec<String> {
+            master_files(d, date).into_iter().map(|f| f.0).collect()
+        };
+        assert_eq!(
+            names(&root, "1210"),
+            [
+                "CM22OK-1210-4967-1.MXF",
+                "CM22OK-1210-4967-2.MXF",
+                "CM23OK-1210-4971-01.MXF",
+                "CM23OK-1210-4971-02.MXF"
+            ]
+        );
+        assert_eq!(names(&root.join("關鍵23"), "1210").len(), 2);
+        assert!(names(&root, "1211").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn master_final_settled_waits_for_unscanned_or_recent_masters() {
+        let m03 = "CM23OK-1210-4971-03.MXF";
+        let m04 = "CM23OK-1210-4971-04.MXF";
+        let old = Some(MASTER_SETTLE);
+        let young = Some(MASTER_SETTLE - Duration::from_secs(1));
+
+        // 只有 -03：還沒滿 MASTER_SETTLE 要繼續等；滿了才能結算
+        assert!(!master_final_settled(&[(m03, young)], &[m03], false));
+        assert!(master_final_settled(&[(m03, old)], &[m03], false));
+
+        // -03 與 -04 都在資料夾：只掃到 -03 時不可結算；都掃到且都超過 MASTER_SETTLE 才結算
+        assert!(!master_final_settled(
+            &[(m03, old), (m04, old)],
+            &[m03],
+            false
+        ));
+        assert!(!master_final_settled(
+            &[(m03, old), (m04, young)],
+            &[m03, m04],
+            false
+        ));
+        assert!(master_final_settled(
+            &[(m03, old), (m04, old)],
+            &[m03, m04],
+            false
+        ));
+        assert!(!master_final_settled(&[(m03, None)], &[m03], false));
+    }
+
+    #[test]
+    fn master_final_settled_bypasses_age_in_batch_mode() {
+        let m03 = "CM23OK-1210-4971-03.MXF";
+        let m04 = "CM23OK-1210-4971-04.MXF";
+        // 整批模式不用等 MASTER_SETTLE，但仍要資料夾裡所有母帶都掃完（防 12/10 只掃到 03 就出半段）
+        assert!(!master_final_settled(
+            &[(m03, None), (m04, None)],
+            &[m03],
+            true
+        ));
+        assert!(master_final_settled(
+            &[(m03, None), (m04, Some(Duration::from_secs(1)))],
+            &[m03, m04],
+            true
+        ));
+    }
+
+    #[test]
+    fn master_tail_nonprogram_requires_5s_nonprogram_tail() {
+        let need = (5.0 * FPS) as usize;
+        let frame = |program: bool| FrameInfo {
+            program,
+            layout: Layout::Full,
+            luma: 100.0,
+            cut_diff: 0.0,
+            tmpl: -1,
+            iou: 0.0,
+            label_lines: 0,
+            sims: Vec::new(),
+        };
+
+        // 片尾不足 5 秒 → 不算結束
+        let short = vec![frame(false); need - 1];
+        assert!(!master_tail_nonprogram(&short, 0));
+
+        // 剛滿 5 秒非節目 → 算結束
+        let ok = vec![frame(false); need];
+        assert!(master_tail_nonprogram(&ok, 0));
+
+        // 5 秒裡大部分還是節目畫面（低於 EDGE_NONPROGRAM）→ 不算結束
+        let mut mixed = vec![frame(false); need];
+        for f in mixed.iter_mut().take(need / 2) {
+            f.program = true;
+        }
+        assert!(!master_tail_nonprogram(&mixed, 0));
+
+        // 只允許極少數雜訊格符合 EDGE_NONPROGRAM（例如最後 5 秒內有 1 格誤判為 program）
+        let mut almost = vec![frame(false); need];
+        almost[0].program = true;
+        assert_eq!(
+            master_tail_nonprogram(&almost, 0),
+            (need - 1) as f32 >= need as f32 * plan::EDGE_NONPROGRAM
+        );
+    }
+
+    #[test]
+    fn manual_mask_does_not_reuse_neighbour_studio_answer() {
+        let ours = "參考「穿著粉色洋裝的女子在堆滿包裝貨物的倉庫中展示 B300 機頭」、讀到 「政論節目畫面播出女子在倉庫展示貨物的影片」（看得到本節目的攝影棚，不接）";
+        assert_eq!(neighbour_verdict(false, ours), None);
+        assert_eq!(
+            neighbour_verdict(true, "同一場").map(|v| v.0),
+            Some(Some(true))
+        );
+    }
+
+    #[test]
+    fn unfinished_recording_is_not_a_scan_error() {
+        let err = "掃描失敗：[mov,mp4,m4a,3gp,3g2,mj2 @ 000001e0d3e60940] moov atom not found\n\
+                   [in#0 @ 000001e0d3e610c0] Error opening input: Invalid data found when processing input\n\
+                   Error opening input file \\\\server\\share\\split001.mp4.";
+        assert!(still_recording_error(err));
+        assert!(!still_recording_error(
+            "掃描失敗：No such file or directory"
+        ));
+    }
+
+    #[test]
+    fn titles_source_json() {
+        let c: AutocutConfig = serde_json::from_str(
+            r#"{"watch_dir":"a","output_dir":"b","titles":{"kind":"Sync","value":"20261022"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(c.titles, TitlesSource::Sync(ref d) if d == "20261022"));
+        assert!(c.auto_render && c.make_all && c.only.is_none());
+    }
+
+    #[test]
+    fn dual_nvenc_detection_distinguishes_p5000_and_p2000() {
+        assert!(has_dual_nvenc("NVIDIA Quadro P5000"));
+        assert!(has_dual_nvenc("NVIDIA GeForce RTX 4090"));
+        assert!(!has_dual_nvenc("NVIDIA Quadro P2000"));
+        assert!(!has_dual_nvenc("NVIDIA GeForce GTX 1060 6GB"));
+    }
+
+    #[test]
+    fn overlay_crop_finds_even_aligned_bbox() {
+        let empty = image::RgbaImage::new(100, 60);
+        assert_eq!(overlay_crop_rgba(&empty), OverlayCrop::Empty);
+
+        let mut img = image::RgbaImage::new(100, 60);
+        img.put_pixel(11, 7, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(25, 19, image::Rgba([255, 0, 0, 128]));
+        assert_eq!(overlay_crop_rgba(&img), OverlayCrop::Rect(10, 6, 16, 14));
+
+        let full = image::RgbaImage::from_pixel(100, 60, image::Rgba([0, 0, 0, 255]));
+        assert_eq!(overlay_crop_rgba(&full), OverlayCrop::Full);
+    }
+
+    #[test]
+    fn mxf_cache_cleanup_removes_old_day_and_part_files() {
+        let root = std::env::temp_dir().join(format!("ktt-mxf-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("CM22OK-1215-01.MXF"), b"today").unwrap();
+        std::fs::write(root.join("CM22OK-1215-01.MXF.meta"), b"5").unwrap();
+        std::fs::write(root.join("CM22OK-1214-01.MXF"), b"old").unwrap();
+        std::fs::write(root.join("CM22OK-1215-02.MXF.part"), b"half").unwrap();
+
+        assert!(is_cached_on_disk(&root, "CM22OK-1215-01.MXF", 5));
+        assert!(!is_cached_on_disk(&root, "CM22OK-1215-01.MXF", 99));
+
+        cleanup_mxf_cache(&root, "1215");
+        assert!(root.join("CM22OK-1215-01.MXF").is_file());
+        assert!(root.join("CM22OK-1215-01.MXF.meta").is_file());
+        assert!(!root.join("CM22OK-1214-01.MXF").exists());
+        assert!(!root.join("CM22OK-1215-02.MXF.part").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ai_retry_delay_handles_503_429_and_retry_after() {
+        assert_eq!(
+            gemini::retry_delay(503, 0, None),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            gemini::retry_delay(503, 1, None),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            gemini::retry_delay(503, 2, None),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(gemini::retry_delay(503, 3, None), None);
+        assert_eq!(
+            gemini::retry_delay(503, 0, Some("12")),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            gemini::retry_delay(503, 0, Some("999")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            gemini::retry_delay(429, 0, None),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            gemini::retry_delay(500, 0, None),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            gemini::retry_delay(502, 0, None),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            gemini::retry_delay(504, 0, None),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(gemini::retry_delay(400, 0, None), None);
+        assert_eq!(gemini::retry_delay(403, 0, None), None);
+        assert!(gemini::is_transient_error(
+            "Gemini 回應 503：This model is currently experiencing high demand."
+        ));
+        assert!(gemini::is_transient_error("Gemini 回應 429：quota"));
+        assert!(!gemini::is_transient_error("Gemini 回應 400：bad request"));
+        assert!(!gemini::is_transient_error("已停止"));
+    }
+}
+
+mod smart_render_tests {
+    use super::*;
+
+    /// 拿真的各段成品合成全集（只重編閃白附近），跟整支重編的全集比對用。很慢、要有素材，預設不跑：
+    ///   KTT_SMART_DIR=<有第1段…第6段.mp4 的資料夾> KTT_PROMO20=… KTT_PROMO45=… KTT_TOOLS_DIR=<ffmpeg 資料夾>
+    ///   KTT_SMART_OUT=<輸出檔> cargo test -p keyword-title-tool smart_render_real -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn smart_render_real_full_episode() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let dir = PathBuf::from(env("KTT_SMART_DIR"));
+        let tools = PathBuf::from(env("KTT_TOOLS_DIR"));
+        let (ffmpeg, ffprobe) = (tools.join("ffmpeg.exe"), tools.join("ffprobe.exe"));
+        let out = env("KTT_SMART_OUT");
+        let mut clips = Vec::new();
+        for n in 1..=6 {
+            let p = dir.join(format!("第{n}段.mp4")).display().to_string();
+            clips.push(
+                clip_of(&ffprobe, &p, &format!("第 {n} 段"), Join::Flash, None, None).unwrap(),
+            );
+            if n == 1 {
+                let p20 = env("KTT_PROMO20");
+                clips.push(clip_of(&ffprobe, &p20, "Promo 20 秒", Join::Cut, None, None).unwrap());
+            }
+        }
+        let p45 = env("KTT_PROMO45");
+        clips.push(clip_of(&ffprobe, &p45, "Promo 45 秒", Join::Cut, None, None).unwrap());
+        let spec = RenderSpec {
+            clips,
+            transition: 0.5,
+            width: W,
+            height: H,
+            fps: "30000/1001".into(),
+            encoder: Encoder::Nvenc,
+            output: out.clone(),
+        };
+        let work = PathBuf::from(&out).with_extension("smart");
+        let shared = Shared::default();
+        let t = Instant::now();
+        let r = smart_render(
+            &|m| println!("{m}"),
+            &shared,
+            (&ffmpeg, &ffprobe),
+            &spec,
+            &work,
+            false,
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&work);
+        println!("smart_render: {r:?} in {:.1}s", t.elapsed().as_secs_f64());
+        assert_eq!(r, Ok(true));
+        // 12/08：畫面整條晚了 21 毫秒（清單第一個檔的聲音前置被當成起點）
+        let got = probe_stream(&ffprobe, &out).unwrap();
+        assert_eq!(got.start, 0.0, "畫面要從 0 開始");
+    }
+
+    /// 模擬影片頁全集：吃 6 支已串接成品（每支皆結尾裁切砍片尾／閃白切點）＋ Promo 20/45，驗證聰明直拷正確性與速度。
+    ///   KTT_TRIM_CLIPS="1.mp4=1610.7|2.mp4=1075.6|..." KTT_PROMO20=... KTT_PROMO45=... KTT_TOOLS_DIR=... KTT_SMART_OUT=...
+    #[test]
+    #[ignore]
+    fn smart_render_real_trimmed_full_episode() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let tools = PathBuf::from(env("KTT_TOOLS_DIR"));
+        let (ffmpeg, ffprobe) = (tools.join("ffmpeg.exe"), tools.join("ffprobe.exe"));
+        let out = env("KTT_SMART_OUT");
+        let mut clips = Vec::new();
+        for (idx, item) in env("KTT_TRIM_CLIPS").split('|').enumerate() {
+            let (p, end_s) = item.split_once('=').expect("path=end_secs");
+            let end: f64 = end_s.parse().expect("end secs");
+            clips.push(
+                clip_of(
+                    &ffprobe,
+                    p,
+                    &format!("第 {} 段", idx + 1),
+                    Join::Flash,
+                    None,
+                    Some(end),
+                )
+                .unwrap(),
+            );
+            if idx == 0 {
+                let p20 = env("KTT_PROMO20");
+                clips.push(clip_of(&ffprobe, &p20, "Promo 20 秒", Join::Cut, None, None).unwrap());
+            }
+        }
+        let p45 = env("KTT_PROMO45");
+        clips.push(clip_of(&ffprobe, &p45, "Promo 45 秒", Join::Cut, None, None).unwrap());
+        let spec = RenderSpec {
+            clips,
+            transition: 0.5,
+            width: W,
+            height: H,
+            fps: "30000/1001".into(),
+            encoder: Encoder::Nvenc,
+            output: out.clone(),
+        };
+        let work = PathBuf::from(&out).with_extension("smart");
+        let shared = Shared::default();
+        let t = Instant::now();
+        let r = smart_render(
+            &|m| println!("{m}"),
+            &shared,
+            (&ffmpeg, &ffprobe),
+            &spec,
+            &work,
+            false,
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&work);
+        println!(
+            "smart_render_trimmed: {r:?} in {:.1}s",
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(r, Ok(true));
+        let got = probe_stream(&ffprobe, &out).unwrap();
+        assert_eq!(got.start, 0.0, "畫面要從 0 開始");
+    }
+}

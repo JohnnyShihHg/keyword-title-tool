@@ -1,7 +1,7 @@
 // 自動切段頁「壓 BAR」：舊標題出現在標題條的時段，整張蓋上新的 BAR 圖（1920×1080 透明 PNG）。
-// 每段一個可收合的區塊，裡面可以疊加好幾條。時段在 Rust 端用標題條 OCR 自動找、對準到格（autocut.rs 的 bar_ranges）；
+// 每段一個可收合的區塊，裡面可以疊加好幾條。時段在 Rust 端用標題條 OCR 自動找、對準到格（autocut/job.rs 的 bar_ranges）；
 // 填了手動時段就用手動的。設定依日期存在 localStorage＋成品資料夾的備份（autocut.js 的 acDayLoad／acDaySave），改了就送給監看中的 Rust（autocut_set_bars）。
-// 和 autocut.js 共用全域的 invoke、$、settings、listen、dialog、dateInput、convertFileSrc、acStatus、acCurrentTitles。
+// 和 video_shared.js／autocut.js 共用全域的 invoke、$、mkEl、settings、listen、dialog、dateInput、convertFileSrc、acFmtTime、acParseRanges、acStatus、acCurrentTitles。
 
 let acBars = {}; // 段號 → [{ old, image, manual }]（manual 是畫面上打的字：「29:55-31:18, 32:00-32:10」）
 let acBarsDate = null;
@@ -18,36 +18,6 @@ async function acLoadBars() {
 
 function acSaveBars() {
   acDaySave("acBars", acBars);
-}
-
-/** 「1:02:03.5」「29:55」「95」→ 秒；看不懂回傳 null */
-function acParseTime(s) {
-  const parts = s.trim().split(":");
-  if (!parts.length || parts.length > 3 || parts.some((p) => !/^\d+(\.\d+)?$/.test(p))) return null;
-  return parts.reduce((a, p) => a * 60 + parseFloat(p), 0);
-}
-
-function acFmtTime(t) {
-  // 先四捨五入到 0.1 秒再拆分：1799.98 秒要顯示 30:00.0，不是 29:60.0
-  const s = Math.round(Math.max(0, t) * 10) / 10;
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = (s % 60).toFixed(1).padStart(4, "0");
-  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
-}
-
-/** 手動時段「29:55-31:18, 00;05;10;23-00;05;14;28」→ [[秒, 秒], …]；有一段看不懂就回傳 null。
- *  剪輯時間碼跟手動遮罩一樣看得懂（acParseMaskTime 在 masks.js） */
-function acParseRanges(text) {
-  const out = [];
-  for (const part of text.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean)) {
-    const [a, b, extra] = part.split(/\s*[-~～–]\s*/);
-    const s = acParseMaskTime(a || "");
-    const e = acParseMaskTime(b || "");
-    if (extra != null || s == null || e == null || e <= s) return null;
-    out.push([s, e]);
-  }
-  return out;
 }
 
 /** 有圖、而且有舊標題或手動時段的才算數（跟 Rust 端同一個規則，狀態裡 bars[i] 的順序靠這個對上） */
@@ -82,13 +52,13 @@ function acBuildBars() {
       details.innerHTML = `<summary><span class="ac-bar-name">第 ${n} 段</span><span class="ac-bar-count"></span><span class="spacer"></span>
         <button type="button" class="ghost small ac-bar-add">＋ 新增 BAR</button></summary><div class="ac-bar-list"></div>`;
       const el = { details, count: details.querySelector(".ac-bar-count"), list: details.querySelector(".ac-bar-list"), items: [] };
-      details.querySelector(".ac-bar-add").onclick = (e) => {
+      details.querySelector(".ac-bar-add").addEventListener("click", (e) => {
         e.preventDefault(); // 不要觸發收合
         (acBars[n] ||= []).push({ old: "", image: "", manual: "" });
         acSaveBars();
         details.open = true;
         acBuildBarItems(n);
-      };
+      });
       acBarEls[n] = el;
       acBuildBarItems(n);
       return details;
@@ -118,29 +88,28 @@ function acBuildBarItems(n) {
         thumb.replaceChildren();
         thumb.title = b.image ? `${b.image}\n點一下換別張` : "點一下選 BAR 圖（1920×1080 透明 PNG）";
         if (b.image) {
-          const img = document.createElement("img");
-          img.src = convertFileSrc(b.image);
-          img.alt = b.image.split(/[\\/]/).pop();
-          img.onerror = () => thumb.replaceChildren(img.alt);
+          const img = mkEl("img", { src: convertFileSrc(b.image), alt: b.image.split(/[\\/]/).pop() });
+          img.addEventListener("error", () => thumb.replaceChildren(img.alt));
           thumb.append(img);
-        } else thumb.append(Object.assign(document.createElement("span"), { textContent: "選 BAR 圖" }));
+        } else thumb.append(mkEl("span", { textContent: "選 BAR 圖" }));
       };
       drawThumb();
-      thumb.onclick = async () => {
+      thumb.addEventListener("click", async () => {
         const path = await dialog.open({ multiple: false, defaultPath: b.image ? b.image.replace(/[\\/][^\\/]*$/, "") : undefined, filters: [{ name: "PNG", extensions: ["png"] }] });
         if (!path) return;
         b.image = path;
         drawThumb();
         acPushBars(n);
-      };
-      q(".ac-bar-old").value = b.old;
-      q(".ac-bar-old").onchange = () => {
-        b.old = q(".ac-bar-old").value;
+      });
+      const oldInput = q(".ac-bar-old");
+      oldInput.value = b.old;
+      oldInput.addEventListener("change", () => {
+        b.old = oldInput.value;
         acPushBars(n);
-      };
+      });
       const manual = q(".ac-bar-manual");
       manual.value = b.manual || "";
-      manual.onchange = () => {
+      manual.addEventListener("change", () => {
         manual.value = acDigitsRanges(manual.value, "tc");
         const ok = acParseRanges(manual.value) != null;
         manual.classList.toggle("bad", !ok);
@@ -148,18 +117,18 @@ function acBuildBarItems(n) {
         if (!ok) return;
         b.manual = manual.value;
         acPushBars(n);
-      };
-      q(".ac-bar-del").onclick = () => {
+      });
+      q(".ac-bar-del").addEventListener("click", () => {
         bars.splice(i, 1);
         if (!bars.length) delete acBars[n];
         acBuildBarItems(n);
         acPushBars(n);
-      };
+      });
       el.items.push({ bar: b, chips: q(".ac-bar-chips") });
       return item;
     }),
   );
-  if (!bars.length) el.list.append(Object.assign(document.createElement("div"), { className: "muted ac-bar-empty", textContent: "還沒有 BAR。按「＋ 新增 BAR」加一條；同一段可以加好幾條。" }));
+  if (!bars.length) el.list.append(mkEl("div", { className: "muted ac-bar-empty", textContent: "還沒有 BAR。按「＋ 新增 BAR」加一條；同一段可以加好幾條。" }));
   acUpdateBarChips();
 }
 

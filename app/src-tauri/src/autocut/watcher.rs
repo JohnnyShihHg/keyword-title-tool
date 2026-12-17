@@ -1,0 +1,566 @@
+//! 監看主迴圈：輪詢資料夾、等檔案寫入穩定、載入靜圖與文稿。
+
+use super::gemini;
+use super::mxf_cache::{is_master, master_files, MxfCache};
+use super::scan::{load_seams, Scanned};
+use super::stills_share::{still_dirs, still_files};
+use super::{
+    file_mtime_millis, read_titles_file, AutocutConfig, Bar, FileStatus, ManualMask, Render,
+    Shared, TitlesSource, MASTER_STABLE, POLL, STABLE,
+};
+use keyword_title_core::autocut::seam::Seam;
+use keyword_title_core::autocut::stills::StillSet;
+use keyword_title_core::autocut::titles::{parse_titles, Titles};
+use keyword_title_core::autocut::{frame, image};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+pub(super) struct Watcher {
+    pub(super) app: AppHandle,
+    pub(super) shared: Arc<Shared>,
+    pub(super) cfg: AutocutConfig,
+    pub(super) ffmpeg: PathBuf,
+    pub(super) work: PathBuf,
+    pub(super) logo: image::GrayImage,
+    pub(super) stills: StillSet,
+    stills_key: String,
+    pub(super) signature: String,
+    pub(super) titles: Titles,
+    pub(super) scanned: Vec<Scanned>,
+    sizes: HashMap<String, (u64, Instant)>,
+    pub(super) refined: HashMap<usize, Option<usize>>,
+    failed: HashMap<String, u64>,
+    pub(super) dirty: bool,
+    last_titles: String,
+    pub(super) last_bars: HashMap<usize, Vec<Bar>>,
+    pub(super) last_manual: HashMap<usize, Vec<ManualMask>>,
+    last_auto_render: bool,
+    pub(super) lookback: usize,
+    pub(super) lookback_avail: usize,
+    pub(super) lookback_listed: usize,
+    last_since: Option<String>,
+    pub(super) bar_edges: HashMap<(usize, usize, bool), usize>,
+    pub(super) ai: Option<gemini::Gemini>,
+    pub(super) ai_cache: HashMap<String, (bool, String)>,
+    pub(super) ai_hold_since: HashMap<usize, Instant>,
+    pub(super) ai_hold_released: HashSet<usize>,
+    pub(super) ai_retry_at: Option<Instant>,
+    pub(super) rerendered: HashSet<(usize, String)>,
+    pub(super) seams: HashMap<String, Seam>,
+    pub(super) last_trims: Vec<usize>,
+    mxf_cache: MxfCache,
+}
+
+impl Watcher {
+    pub(super) fn new(
+        app: AppHandle,
+        shared: Arc<Shared>,
+        cfg: AutocutConfig,
+        ffmpeg: PathBuf,
+    ) -> Result<Watcher, String> {
+        let logo = image::load_from_memory(include_bytes!("../../assets/bumper_logo.png"))
+            .map_err(|e| format!("讀不到 Logo 樣板：{e}"))?;
+        let work = Path::new(&cfg.output_dir).join(".autocut");
+        let key = match (&cfg.ai_key, &cfg.ai_key_file) {
+            (Some(k), _) if !k.trim().is_empty() => Some(k.trim().to_string()),
+            (_, Some(f)) => Some(
+                std::fs::read_to_string(f)
+                    .map_err(|e| format!("讀不到 AI 金鑰檔：{e}"))?
+                    .trim()
+                    .to_string(),
+            )
+            .filter(|k| !k.is_empty()),
+            _ => None,
+        };
+        let model = cfg
+            .ai_model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "gemini-3.5-flash-lite".into());
+        let ai_cache = gemini::load_cache(&work.join("ai.tsv"));
+        let seams = load_seams(&work.join("seams.tsv"));
+        let mxf_cache = MxfCache::new(&work, &cfg.date_tag, shared.clone());
+        Ok(Watcher {
+            seams,
+            last_trims: Vec::new(),
+            mxf_cache,
+            ai: key.map(|k| gemini::Gemini::new(k, model, shared.stop.clone())),
+            ai_cache,
+            ai_hold_since: HashMap::new(),
+            ai_hold_released: HashSet::new(),
+            ai_retry_at: None,
+            app,
+            shared,
+            cfg,
+            ffmpeg,
+            work,
+            logo: frame::logo_template(&logo),
+            stills: StillSet::default(),
+            stills_key: String::new(),
+            signature: String::new(),
+            titles: Titles::new(),
+            scanned: Vec::new(),
+            sizes: HashMap::new(),
+            refined: HashMap::new(),
+            failed: HashMap::new(),
+            dirty: true,
+            last_titles: String::new(),
+            last_bars: HashMap::new(),
+            last_manual: HashMap::new(),
+            last_auto_render: true,
+            lookback: 0,
+            lookback_avail: 0,
+            lookback_listed: 0,
+            last_since: None,
+            bar_edges: HashMap::new(),
+            rerendered: HashSet::new(),
+        })
+    }
+
+    pub(super) fn log(&self, line: impl Into<String>) {
+        self.shared.log(&self.app, line);
+    }
+
+    pub(super) fn run(&mut self) -> Result<(), String> {
+        self.log(format!("開始監看 {}", self.cfg.watch_dir));
+        match &self.ai {
+            Some(g) => self.log(format!(
+                "AI 補判：開啟（{}，已判斷過 {} 處）",
+                g.model,
+                self.ai_cache.len()
+            )),
+            None => self.log("AI 補判：關閉（沒有設定金鑰）"),
+        }
+        while !self.shared.stopped() {
+            match self.poll().or_else(|e| {
+                if self.shared.stopped() {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }) {
+                // 整批模式：資料夾裡的檔都處理過且不再需要重規劃才結束
+                Ok(all_done) if self.cfg.batch && all_done && !self.dirty => break,
+                Ok(_) => {}
+                Err(e) => {
+                    *self.shared.message.lock().unwrap() = e.clone();
+                    self.log(format!("★ {e}"));
+                    self.shared.publish(&self.app);
+                    if self.cfg.batch {
+                        break;
+                    }
+                }
+            }
+            let t = Instant::now();
+            while t.elapsed() < POLL && !self.shared.stopped() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        for p in self.shared.plan.lock().unwrap().iter_mut() {
+            if p.state == "recording" || p.state == "seeking" {
+                p.state = "incomplete";
+            }
+        }
+        self.write_report();
+        self.log("已停止監看");
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<bool, String> {
+        self.load_stills()?;
+        self.load_titles()?;
+        let bars = self.shared.bars.lock().unwrap().clone();
+        if bars != self.last_bars {
+            self.last_bars = bars;
+            self.dirty = true;
+        }
+        if let Some(live) = self.shared.live.lock().unwrap().take() {
+            let (old_key, old_model) = (self.cfg.ai_key.clone(), self.cfg.ai_model.clone());
+            live.apply(&mut self.cfg);
+            if self.cfg.ai_key != old_key || self.cfg.ai_model != old_model {
+                let key = self
+                    .cfg
+                    .ai_key
+                    .clone()
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                let model = self
+                    .cfg
+                    .ai_model
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "gemini-3.5-flash-lite".into());
+                self.ai = key.map(|k| gemini::Gemini::new(k, model, self.shared.stop.clone()));
+                self.ai_hold_since.clear();
+                self.ai_hold_released.clear();
+                self.ai_retry_at = None;
+                self.log(if self.ai.is_some() {
+                    "AI 金鑰／模型換了，之後用新的"
+                } else {
+                    "AI 金鑰清掉了，之後不問 AI"
+                });
+            }
+            self.dirty = true;
+        }
+        if self.cfg.since != self.last_since {
+            self.last_since = self.cfg.since.clone();
+            self.lookback = 0;
+        }
+        let auto = self.shared.auto_render.load(Ordering::SeqCst);
+        if auto != self.last_auto_render {
+            self.last_auto_render = auto;
+            self.dirty = true;
+        }
+        let manual = self.shared.manual_masks.lock().unwrap().clone();
+        if manual != self.last_manual {
+            self.last_manual = manual;
+            self.dirty = true;
+        }
+        if !self.dirty && self.ai_retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.ai_retry_at = None;
+            self.dirty = true;
+        }
+        // 出片途中判斷改了（例如手動遮罩先打時間、出片已經開始才選靜圖）：重新規劃讓它自動重出
+        if self.shared.auto_render.load(Ordering::SeqCst) && !self.dirty {
+            let renders = self.shared.renders.lock().unwrap();
+            let plan = self.shared.plan.lock().unwrap();
+            let stale = plan.iter().any(|p| {
+                !self.ai_hold_since.contains_key(&p.n)
+                    && p.job.as_ref().is_some_and(|j| {
+                        matches!(renders.get(&p.n), Some(Render::Done { fingerprint, .. }) if fingerprint != &j.fingerprint)
+                            && !self.rerendered.contains(&(p.n, j.fingerprint.clone()))
+                    })
+            });
+            if stale {
+                self.dirty = true;
+            }
+        }
+        let files = self.list_files()?;
+        let ready_masters: Vec<(String, PathBuf, u64)> = files
+            .iter()
+            .enumerate()
+            .filter(|(k, (name, path, size))| {
+                is_master(path)
+                    && (self.cfg.batch
+                        || !wait_stable(k + 1 == files.len(), path)
+                        || self.stable(name, path, *size))
+            })
+            .map(|(_, f)| f.clone())
+            .collect();
+        self.mxf_cache.prefetch(&ready_masters);
+        let mut statuses: Vec<FileStatus> = Vec::new();
+        let mut ready = true;
+        for (k, (name, path, size)) in files.iter().enumerate() {
+            if self.shared.stopped() {
+                return Ok(false);
+            }
+            // 側錄照時間順序錄，母帶不照順序匯出（12/11 的 -1 比 -2/-3 晚寫完），每個都要等大小穩定
+            let finished = self.cfg.batch
+                || !wait_stable(k + 1 == files.len(), path)
+                || self.stable(name, path, *size);
+            if !ready || !finished {
+                ready = false;
+                statuses.push(FileStatus {
+                    name: name.clone(),
+                    state: if finished { "waiting" } else { "recording" },
+                    frames: 0,
+                });
+                continue;
+            }
+            if self.failed.get(name) == Some(size) {
+                ready = false;
+                statuses.push(FileStatus {
+                    name: name.clone(),
+                    state: "error",
+                    frames: 0,
+                });
+                continue;
+            }
+            let have = self
+                .scanned
+                .get(k)
+                .is_some_and(|s| &s.name == name && s.size == *size);
+            if !have {
+                self.scanned.truncate(k);
+                *self.shared.files.lock().unwrap() = statuses
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(FileStatus {
+                        name: name.clone(),
+                        state: "scanning",
+                        frames: 0,
+                    }))
+                    .collect();
+                self.shared.publish(&self.app);
+                let local_path = self.mxf_cache.get_or_fetch(&self.app, name, path, *size);
+                match self.scan(name, &local_path, *size) {
+                    Ok(s) => self.scanned.push(s),
+                    // 最後一個檔其實還在錄（moov atom not found）：重等大小穩定再掃
+                    Err(e)
+                        if k + 1 == files.len()
+                            && !self.cfg.batch
+                            && !self.shared.stopped()
+                            && still_recording_error(&e) =>
+                    {
+                        self.sizes.remove(name);
+                        statuses.push(FileStatus {
+                            name: name.clone(),
+                            state: "recording",
+                            frames: 0,
+                        });
+                        *self.shared.files.lock().unwrap() = statuses;
+                        self.shared.publish(&self.app);
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        if !self.shared.stopped() {
+                            self.failed.insert(name.clone(), *size);
+                        }
+                        *self.shared.files.lock().unwrap() = statuses
+                            .iter()
+                            .cloned()
+                            .chain(std::iter::once(FileStatus {
+                                name: name.clone(),
+                                state: "error",
+                                frames: 0,
+                            }))
+                            .collect();
+                        return Err(format!("{name}：{e}"));
+                    }
+                }
+                self.dirty = true;
+            }
+            statuses.push(FileStatus {
+                name: name.clone(),
+                state: "done",
+                frames: self.scanned[k].frames.len(),
+            });
+            *self.shared.files.lock().unwrap() = statuses.clone();
+            if self.dirty {
+                self.replan();
+            }
+        }
+        let done = statuses.iter().filter(|s| s.state == "done").count();
+        if self.scanned.len() > done {
+            self.scanned.truncate(done);
+            self.dirty = true;
+        }
+        let all_done = statuses
+            .iter()
+            .all(|s| s.state == "done" || s.state == "error");
+        *self.shared.files.lock().unwrap() = statuses;
+        if self.dirty {
+            self.replan();
+        }
+        self.shared.publish(&self.app);
+        Ok(all_done)
+    }
+
+    fn stable(&mut self, name: &str, path: &Path, size: u64) -> bool {
+        let wait = if is_master(path) {
+            MASTER_STABLE
+        } else {
+            STABLE
+        };
+        let e = self
+            .sizes
+            .entry(name.to_string())
+            .or_insert((size, Instant::now()));
+        if e.0 != size {
+            *e = (size, Instant::now());
+        }
+        size > 0 && e.1.elapsed() >= wait
+    }
+
+    fn list_files(&mut self) -> Result<Vec<(String, PathBuf, u64)>, String> {
+        let masters = master_files(Path::new(&self.cfg.watch_dir), self.cfg.date_tag.trim());
+        if !masters.is_empty() {
+            self.lookback_avail = 0;
+            self.lookback_listed = 0;
+            return Ok(masters);
+        }
+        let rd =
+            std::fs::read_dir(&self.cfg.watch_dir).map_err(|e| format!("讀不到側錄資料夾：{e}"))?;
+        let mut all: Vec<(String, PathBuf, u64)> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let ok = Path::new(&name).extension().is_some_and(|x| {
+                    x.eq_ignore_ascii_case("mp4") || x.eq_ignore_ascii_case("mxf")
+                });
+                ok.then(|| (name, e.path(), e.metadata().map_or(0, |m| m.len())))
+            })
+            .collect();
+        if all
+            .iter()
+            .any(|f| keyword_title_core::autocut::cache::name_timestamp(&f.0).is_some())
+        {
+            all.retain(|f| keyword_title_core::autocut::cache::name_timestamp(&f.0).is_some());
+            all.sort_by_key(|f| {
+                (
+                    keyword_title_core::autocut::cache::name_timestamp(&f.0),
+                    f.0.clone(),
+                )
+            });
+            let start = |f: &(String, PathBuf, u64)| {
+                keyword_title_core::autocut::cache::name_timestamp(&f.0).and_then(|t| clock_of(&t))
+            };
+            let from = match since_clock(self.cfg.since.as_deref()) {
+                Some((sec, true)) => all
+                    .iter()
+                    .rposition(|f| start(f).is_some_and(|t| t <= sec))
+                    .unwrap_or(0),
+                Some((sec, false)) => all
+                    .iter()
+                    .position(|f| start(f).is_some_and(|t| t >= sec))
+                    .unwrap_or(all.len()),
+                None => 0,
+            };
+            self.lookback_avail = from;
+            self.lookback_listed = self.lookback.min(from);
+            all.drain(..from.saturating_sub(self.lookback));
+        } else {
+            all.retain(|f| !is_output_name(&f.0));
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(all)
+    }
+
+    fn load_stills(&mut self) -> Result<(), String> {
+        let dir = if self.cfg.stills_dir.trim().is_empty() {
+            self.cfg.watch_dir.clone()
+        } else {
+            self.cfg.stills_dir.clone()
+        };
+        let mut files: Vec<(String, PathBuf, String)> = Vec::new();
+        for (sub, p) in still_dirs(Path::new(&dir)).map_err(|e| format!("讀不到靜圖資料夾：{e}"))?
+        {
+            for p in still_files(&p) {
+                let Ok(m) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let mtime = file_mtime_millis(&p);
+                let file = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let name = if sub.is_empty() {
+                    file
+                } else {
+                    format!("{sub}/{file}")
+                };
+                files.push((name, p, format!("{}:{mtime}", m.len())));
+            }
+        }
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        let key: String = files.iter().map(|f| format!("{}|{}\n", f.0, f.2)).collect();
+        if key == self.stills_key {
+            return Ok(());
+        }
+        let first = self.stills_key.is_empty() && self.signature.is_empty();
+        let set = self.shared.stage(&self.app, "讀取靜圖", || {
+            let images: Vec<(String, String, image::RgbImage)> = files
+                .iter()
+                .filter_map(|(name, p, _)| match image::open(p) {
+                    Ok(img) => Some((name.clone(), p.display().to_string(), img.to_rgb8())),
+                    Err(e) => {
+                        self.log(format!("★ 讀不到靜圖 {name}：{e}"));
+                        None
+                    }
+                })
+                .collect();
+            StillSet::build(images)
+        });
+        self.stills_key = key;
+        let sig = set.signature();
+        let bound = set.stills.iter().filter(|s| s.segment.is_some()).count();
+        self.log(format!(
+            "靜圖 {} 張（指定段落 {bound} 張）、來源字樣板 {} 個",
+            set.stills.len(),
+            set.templates.len()
+        ));
+        self.stills = set;
+        self.dirty = true;
+        self.ai_hold_released.clear();
+        if sig != self.signature {
+            if !first {
+                self.log("靜圖改過，重新掃描已掃過的檔（OCR 沿用）");
+            }
+            self.signature = sig;
+            self.scanned.clear();
+            self.refined.clear();
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn load_titles(&mut self) -> Result<(), String> {
+        let text = match &self.cfg.titles {
+            TitlesSource::Text(_) => self.shared.titles_text.lock().unwrap().clone(),
+            TitlesSource::File(p) => read_titles_file(Path::new(p))?,
+            TitlesSource::Sync(date) => {
+                let settings = crate::get_settings(self.app.clone());
+                let p = keyword_title_core::sync::file_path(&settings, date)
+                    .ok_or("共用資料夾設定不完整，讀不到文稿")?;
+                read_titles_file(&p)?
+            }
+        };
+        if text != self.last_titles {
+            self.titles = parse_titles(&text);
+            self.last_titles = text;
+            self.dirty = true;
+            self.ai_hold_released.clear();
+            if self.titles.is_empty() {
+                self.log("★ 文稿裡找不到任何一段標題");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 「從幾點開始看」→ (當天第幾秒, 有沒有填到秒)。「21:50」「2150」＝到分；「21:55:40」「215540」＝到秒；看不懂＝None
+pub(super) fn since_clock(since: Option<&str>) -> Option<(u32, bool)> {
+    let d: String = since?.trim().replace([':', '：'], "");
+    if !d.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| d.get(r).and_then(|x| x.parse::<u32>().ok());
+    match d.len() {
+        4 => Some(((n(0..2)?).min(23) * 3600 + n(2..4)?.min(59) * 60, false)),
+        6 => Some((
+            (n(0..2)?).min(23) * 3600 + n(2..4)?.min(59) * 60 + n(4..6)?.min(59),
+            true,
+        )),
+        _ => None,
+    }
+}
+
+/// 側錄檔名時間（`name_timestamp` 的 20261109215113）→ 當天第幾秒
+pub(super) fn clock_of(t: &str) -> Option<u32> {
+    let n = |r: std::ops::Range<usize>| t.get(r).and_then(|x| x.parse::<u32>().ok());
+    Some(n(8..10)? * 3600 + n(10..12)? * 60 + n(12..14)?)
+}
+
+/// 這個檔要不要等大小穩定才掃：側錄只有最後一個（前面的一定錄完了）；母帶每個都要（不照順序匯出）
+pub(super) fn wait_stable(last: bool, path: &Path) -> bool {
+    last || is_master(path)
+}
+
+/// ffmpeg 讀不到 mp4 的索引（moov）：錄影中的檔要錄完才會寫索引
+pub(super) fn still_recording_error(err: &str) -> bool {
+    err.contains("moov atom not found")
+}
+
+pub(super) fn is_output_name(name: &str) -> bool {
+    name == "全集.mp4"
+        || name
+            .strip_prefix('第')
+            .and_then(|s| s.strip_suffix("段.mp4"))
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+}
