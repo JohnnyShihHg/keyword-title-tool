@@ -365,3 +365,64 @@ fn file_names() {
     );
     assert_eq!(sanitize_file_name("a/b:c?. "), "a_b_c_");
 }
+
+#[test]
+fn cut_strip_window_clamps_and_shifts_at_edges() {
+    assert_eq!(cut_strip_window(100.0, 2.5, 600.0), (97.5, 5.0));
+    // 靠近片頭：起點貼齊 0，仍保留完整 5 秒視窗
+    assert_eq!(cut_strip_window(1.0, 2.5, 600.0), (0.0, 5.0));
+    // 靠近片尾：往前移，不超出總長
+    assert_eq!(cut_strip_window(599.5, 2.5, 600.0), (595.0, 5.0));
+    // 影片比視窗短：取整支長度
+    assert_eq!(cut_strip_window(1.5, 2.5, 3.0), (0.0, 3.0));
+}
+
+#[test]
+fn cut_strip_args_use_hybrid_seek_and_mjpeg_pipe() {
+    let args = cut_strip_video_args("clip.mp4", 97.5, 5.0, 29.97, 180);
+    let i_pos = args.iter().position(|a| a == "-i").unwrap();
+    // -i 前先粗跳 95.5，-i 後再精準跳 2
+    assert_eq!(&args[i_pos - 2..i_pos], ["-ss", "95.5"]);
+    assert_eq!(&args[i_pos + 2..i_pos + 4], ["-ss", "2"]);
+    assert!(args.windows(2).any(|w| w == ["-vcodec", "mjpeg"]));
+    assert_eq!(args.last().unwrap(), "pipe:1");
+
+    // 起點小於 2 秒時不放前置 -ss
+    let near_start = cut_strip_video_args("clip.mp4", 0.5, 4.0, 60.0, 180);
+    let i_pos2 = near_start.iter().position(|a| a == "-i").unwrap();
+    assert!(!near_start[..i_pos2].contains(&"-ss".to_string()));
+    assert!(near_start.iter().any(|a| a.starts_with("fps=30.0000,")));
+}
+
+#[test]
+fn split_jpeg_stream_handles_stuffed_bytes_and_multiple_frames() {
+    // 模擬兩張含 APP0、SOS（含 FF 00 byte-stuffing）與 EOI 的 JPEG
+    let frame1: Vec<u8> = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE0, 0x00, 0x04, 0xFF, 0xD9, // APP0 內含假 EOI（應依長度跳過）
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, // SOS header
+        0x12, 0xFF, 0x00, 0x34, // 壓縮資料（含 FF 00）
+        0xFF, 0xD9, // 真 EOI
+    ];
+    let frame2: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0xAB, 0xFF, 0xD9];
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&frame1);
+    stream.extend_from_slice(&frame2);
+
+    let frames = split_jpeg_stream(&stream);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0], frame1.as_slice());
+    assert_eq!(frames[1], frame2.as_slice());
+}
+
+#[test]
+fn audio_waveform_peaks_normalizes_buckets() {
+    // 4 個 sample：0、16384（0.5）、-32768（1.0）、8192（0.25），分 2 根
+    let samples: [i16; 4] = [0, 16384, -32768, 8192];
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let peaks = audio_waveform_peaks(&bytes, 2);
+    assert_eq!(peaks.len(), 2);
+    assert!((peaks[0] - 0.5).abs() < 1e-6);
+    assert!((peaks[1] - 1.0).abs() < 1e-6);
+    assert!(audio_waveform_peaks(&[], 10).is_empty());
+}

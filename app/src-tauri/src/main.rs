@@ -190,6 +190,7 @@ fn main() {
             video::install_tools,
             video::probe_video,
             video::video_thumbnails,
+            video::video_cut_strip,
             video::detect_encoder,
             video::download_youtube,
             video::render_video,

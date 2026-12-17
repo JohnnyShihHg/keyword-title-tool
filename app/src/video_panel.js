@@ -10,6 +10,8 @@ const SLOT_CLASS = { main: "clip-main", yt: "clip-yt", promo: "clip-promo" };
  * @param defaultName 檔名欄空白時的預設檔名
  * @param hooks.setEnd(item, end) 切點微調器改了某段的結束點時呼叫（寫回該段的設定並重算）
  * @param hooks.resetEnd(item) 還原自動切點；hooks.isManual(item) 這段是不是手動切點
+ * @param hooks.isReady(item) 這段切點是否已就緒（偵測中回傳 false，避免預抽到還沒算好的位置）
+ * @param hooks.autoOpenTrim 放好素材後自動展開第一個切點的秒拉檢視器（全集啟用）
  */
 function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
   const el = (name) => $(`${prefix}${name}`);
@@ -20,6 +22,8 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
   let lastOutputStamp = 0;
   let overwriteArmed = null;
   let drawSeq = 0;
+  let prefetchSeq = 0;
+  let stripSeq = 0;
 
   function baseSpec(seq, extra = {}) {
     return {
@@ -71,6 +75,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     draw(plan);
     updatePreviewBtn();
     loadThumbs(plan.seq);
+    prefetchCutStrips();
   };
 
   const sumUsed = (seq) => seq.reduce((sum, item) => sum + usedDuration(store[item.key]), 0);
@@ -129,24 +134,41 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
           ? cached.map((src) => (src ? mkEl("img", { src }) : mkEl("div")))
           : [mkEl("span", { className: "muted", textContent: "縮圖讀取中…" })]),
       );
-      const block = mkEl("div", {
-        className: `clip ${SLOT_CLASS[item.kind]}`,
-        style: { flexGrow: widthOf(used) },
-        title: `${item.label}：${baseName(clip.path)}（${fmtTime(used)}）`,
-        on: {
-          click: (ev) => {
-            const rect = block.getBoundingClientRect();
-            const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
-            endCut();
-            tlGoto(i, clipRange(item).start + frac * used, false);
+      const handle =
+        hooks.setEnd && item.kind !== "promo"
+          ? mkEl("div", {
+              className: "clip-handle",
+              title: "按住左右拖拉調整切點；點一下開啟秒拉檢視",
+            })
+          : null;
+      const block = mkEl(
+        "div",
+        {
+          className: `clip ${SLOT_CLASS[item.kind]}`,
+          style: { flexGrow: widthOf(used) },
+          title: `${item.label}：${baseName(clip.path)}（${fmtTime(used)}）`,
+          on: {
+            click: (ev) => {
+              if (ev.target.closest(".clip-handle")) return;
+              const rect = block.getBoundingClientRect();
+              const frac = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+              endCut();
+              tlGoto(i, clipRange(item).start + frac * used, false);
+            },
           },
         },
-      }, mkEl("div", { className: "clip-name", textContent: `${item.label} · ${fmtTime(used)}` }), thumbs, mkEl("div", { className: "playhead hidden" }));
+        mkEl("div", { className: "clip-name", textContent: `${item.label} · ${fmtTime(used)}` }),
+        thumbs,
+        mkEl("div", { className: "playhead hidden" }),
+        handle,
+      );
+      if (handle) attachHandleDrag(handle, block, item);
       tl.blocks.push(block);
       timeline.append(block);
       ruler.append(mkEl("span", { style: { flexGrow: widthOf(used) }, textContent: fmtTime(placements[i].visible_at) }));
     });
     ruler.append(mkEl("span", { className: "ruler-end", textContent: fmtTime(total) }));
+    syncTrimAfterDraw();
   }
 
   async function loadThumbs(seq) {
@@ -189,6 +211,27 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     });
   }
 
+  function preloadNext(i) {
+    const pre = el("PlayerPreload");
+    const next = tl.seq[i + 1];
+    const nextClip = next && store[next.key];
+    if (!pre || !nextClip) return;
+    const { start } = clipRange(next);
+    if (pre.dataset.path !== nextClip.path) {
+      pre.dataset.path = nextClip.path;
+      pre.src = convertFileSrc(nextClip.path);
+      pre.addEventListener(
+        "loadedmetadata",
+        () => {
+          if (pre.dataset.path === nextClip.path) pre.currentTime = start;
+        },
+        { once: true },
+      );
+    } else if (pre.readyState >= 1 && Math.abs(pre.currentTime - start) > 0.2) {
+      pre.currentTime = start;
+    }
+  }
+
   async function tlGoto(i, seconds, play) {
     const item = tl.seq[i];
     if (!item || !store[item.key]) return tlStop();
@@ -199,6 +242,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     await loadInto(player, store[item.key].path);
     player.currentTime = seconds;
     tl.switching = false;
+    preloadNext(i);
     // 播放被下一次跳轉打斷（AbortError）是正常的，記在 console 就好
     if (play) await player.play().catch((e) => console.debug("play 被打斷", e));
     tlTick();
@@ -254,6 +298,8 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     return tl.seq.slice(1).map((item, k) => ({
       at: contentAt(tl.placements[k + 1]),
       from: tl.seq[k].label,
+      fromKey: tl.seq[k].key,
+      canTrim: !!hooks.setEnd && tl.seq[k].kind !== "promo",
       to: item.label,
       flash: item.join !== "cut",
     }));
@@ -271,8 +317,17 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     const cuts = cutList();
     el("TourBtn").classList.toggle("hidden", !cuts.length);
     cuts.forEach((c, k) => {
-      const title = `${fmtPrecise(c.at)} ${c.from} → ${c.to}（${c.flash ? "閃白" : "直接接"}）：點一下播前後各 ${CUT_PREVIEW_SECS} 秒`;
-      const onClick = () => playCut(k);
+      const title = c.canTrim
+        ? `${fmtPrecise(c.at)} ${c.from} → ${c.to}（${c.flash ? "閃白" : "直接接"}）：點一下立刻檢視並拖拉切點`
+        : `${fmtPrecise(c.at)} ${c.from} → ${c.to}（${c.flash ? "閃白" : "直接接"}）：點一下播前後各 ${CUT_PREVIEW_SECS} 秒`;
+      const onClick = () => {
+        if (c.canTrim) {
+          endCut();
+          panel.openTrim(c.fromKey);
+        } else {
+          playCut(k);
+        }
+      };
       ticks.append(mkEl("div", {
         className: `out-tick${c.flash ? "" : " cut"}`,
         style: { left: `${(c.at / Math.max(tl.total, 0.01)) * 100}%` },
@@ -290,9 +345,10 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     markCut();
   }
 
-  /** 正在看的切點（刻度、按鈕）標出來 */
+  /** 正在看的切點（播放巡切點或秒拉微調器開著的切點）標出來 */
   function markCut() {
-    const k = tl.cut ?? -1;
+    const cuts = cutList();
+    const k = tl.cut != null ? tl.cut : trim.key ? cuts.findIndex((c) => c.fromKey === trim.key) : -1;
     el("OutTicks").querySelectorAll(".out-tick").forEach((t, i) => t.classList.toggle("active", i === k));
     el("Cuts").querySelectorAll(".out-cut").forEach((c, i) => c.classList.toggle("active", i === k));
     el("TourBtn").textContent = tl.tour ? "■ 停止巡切點" : "▶ 切點巡一遍";
@@ -416,14 +472,6 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     if (idx >= 0) tlGoto(idx, seconds, false);
   };
 
-  /** 播放器目前停在 key 那個檔案的第幾秒（原始檔時間）；播放器不在那個檔案就回傳 null。 */
-  panel.playerTimeIn = (key) => {
-    const player = el("Player");
-    const clip = store[key];
-    if (!clip || player.classList.contains("hidden") || player.dataset.path !== clip.path) return null;
-    return player.currentTime;
-  };
-
   // --- 逐格／逐秒：播放器的拖拉條一格跨好幾秒，抓不準切點 ---
   function currentFps() {
     const player = el("Player");
@@ -469,12 +517,90 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     );
   }
 
-  // --- 切點微調器：固定看「某段結尾 → 下一段開頭」，±1 格／秒直接移動切點 ---
-  const trim = { key: null };
+  // --- 切點微調器（秒拉膠捲條＋音訊波形）：預抽切點前後 ±2.5 秒影格放記憶體，拖拉與 ±1 格 0ms 即時換圖 ---
+  const trim = { key: null, strip: null, reqSeq: 0, fetchingKey: null, dragging: false, userClosed: false, playTimer: 0 };
+
+  function trimmableItems() {
+    return tl.seq.filter((it) => hooks.setEnd && it.kind !== "promo" && store[it.key]);
+  }
 
   function trimItem() {
     const idx = tl.seq.findIndex((it) => it.key === trim.key);
     return idx < 0 ? null : { idx, item: tl.seq[idx], next: tl.seq[idx + 1] || null };
+  }
+
+  function stripCacheKey(clip, nextClip, nextStart) {
+    return `${clip.path}|${nextClip?.path || ""}|${nextClip ? nextStart.toFixed(2) : ""}`;
+  }
+
+  function stripCovers(strip, target, duration) {
+    if (!strip || !strip.frames?.length) return false;
+    const hi = strip.start + strip.duration;
+    const atStart = strip.start <= 0.01 && target <= hi;
+    const atEnd = hi >= duration - 0.05 && target >= strip.start;
+    return atStart || atEnd || (target >= strip.start + 0.02 && target <= hi - 0.02);
+  }
+
+  function putCutStrip(key, strip) {
+    cutStripCache.delete(key);
+    cutStripCache.set(key, strip);
+    if (cutStripCache.size > CUT_STRIP_CACHE_LIMIT) {
+      cutStripCache.delete(cutStripCache.keys().next().value);
+    }
+  }
+
+  function getCutStrip(clip, nextClip, nextStart, center, { force = false } = {}) {
+    const key = stripCacheKey(clip, nextClip, nextStart);
+    const cached = cutStripCache.get(key);
+    if (!force && stripCovers(cached, center, clip.info.duration)) {
+      return Promise.resolve(cached);
+    }
+    const pendingKey = `${key}|${Math.round(center * 10)}`;
+    if (cutStripPending.has(pendingKey)) return cutStripPending.get(pendingKey);
+    const job = invoke("video_cut_strip", {
+      path: clip.path,
+      center,
+      radius: CUT_STRIP_RADIUS_SECS,
+      duration: clip.info.duration,
+      fps: clip.info.fps || 29.97,
+      hasAudio: !!clip.info.has_audio,
+      nextPath: nextClip?.path ?? null,
+      nextAt: nextClip ? nextStart + 0.001 : null,
+    })
+      .then((strip) => {
+        strip._id = ++stripSeq;
+        if (strip.frames?.length) putCutStrip(key, strip);
+        return strip;
+      })
+      .finally(() => {
+        cutStripPending.delete(pendingKey);
+      });
+    cutStripPending.set(pendingKey, job);
+    return job;
+  }
+
+  async function prefetchCutStrips() {
+    if (!hooks.setEnd) return;
+    const mySeq = ++prefetchSeq;
+    const items = trimmableItems();
+    for (const item of items) {
+      if (mySeq !== prefetchSeq) return;
+      if (hooks.isReady && !hooks.isReady(item)) continue;
+      const idx = tl.seq.findIndex((it) => it.key === item.key);
+      if (idx < 0) continue;
+      const clip = store[item.key];
+      const next = tl.seq[idx + 1] || null;
+      const nextClip = next && store[next.key];
+      const nextStart = nextClip ? clipRange(next).start : 0;
+      const { end } = clipRange(item);
+      const cached = cutStripCache.get(stripCacheKey(clip, nextClip, nextStart));
+      if (stripCovers(cached, end, clip.info.duration)) continue;
+      try {
+        await getCutStrip(clip, nextClip, nextStart, end);
+      } catch (e) {
+        console.debug("背景預抽切點膠捲條失敗", item.key, e);
+      }
+    }
   }
 
   function showFrame(video, path, t) {
@@ -491,36 +617,219 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     });
   }
 
-  async function renderTrim() {
+  function drawWaveform(canvas, peaks) {
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(200, Math.round(canvas.clientWidth || 360));
+    const cssH = 42;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const mid = cssH / 2;
+    ctx.strokeStyle = "rgba(128, 128, 128, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, mid);
+    ctx.lineTo(cssW, mid);
+    ctx.stroke();
+    if (!peaks?.length) return;
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#3d7cff";
+    ctx.fillStyle = accent;
+    const barW = cssW / peaks.length;
+    const drawW = Math.max(1, barW - 0.5);
+    peaks.forEach((p, i) => {
+      // 平方根壓縮讓低音量的尾音細節也看得見
+      const h = Math.max(1, Math.sqrt(Math.max(0, Math.min(1, p))) * (cssH - 4));
+      ctx.fillRect(i * barW, mid - h / 2, drawW, h);
+    });
+  }
+
+  function renderStripTrack(strip) {
+    const stripEl = el("TrimStrip");
+    const filmEl = el("TrimFilm");
+    const waveEl = el("TrimWave");
+    el("TrimRangeLabel").textContent = `${fmtPrecise(strip.start)} ～ ${fmtPrecise(strip.start + strip.duration)}（拖拉紅線秒調）`;
+    if (stripEl.dataset.stripId === String(strip._id)) return;
+    stripEl.dataset.stripId = String(strip._id);
+    const n = strip.frames.length;
+    const slots = Math.min(CUT_STRIP_FILM_SLOTS, n);
+    const imgs = [];
+    for (let i = 0; i < slots; i++) {
+      const idx = Math.min(n - 1, Math.floor(((i + 0.5) * n) / slots));
+      imgs.push(mkEl("img", { src: strip.frames[idx], alt: "", draggable: false }));
+    }
+    filmEl.replaceChildren(...imgs);
+    drawWaveform(waveEl, strip.peaks);
+  }
+
+  /** 用記憶體裡的膠捲條即時更新預覽圖與紅線位置（0ms，不碰 <video> seek） */
+  function paintTrimFromStrip(strip, t, end, fps) {
+    renderStripTrack(strip);
+    const frameTime = Math.max(0, end - 0.5 / fps);
+    const idx = Math.max(0, Math.min(strip.frames.length - 1, Math.round((frameTime - strip.start) / strip.step)));
+    const outImg = el("TrimOutImg");
+    outImg.src = strip.frames[idx];
+    outImg.classList.remove("hidden");
+    el("TrimOut").classList.add("hidden");
+    el("TrimLoading").classList.add("hidden");
+
+    const inImg = el("TrimInImg");
+    const inVid = el("TrimIn");
+    if (strip.next_frame) {
+      inImg.src = strip.next_frame;
+      inImg.classList.remove("hidden");
+      inVid.classList.add("hidden");
+    } else {
+      inImg.classList.add("hidden");
+    }
+
+    const frac = strip.duration > 0 ? Math.max(0, Math.min(1, (end - strip.start) / strip.duration)) : 0.5;
+    const pct = `${(frac * 100).toFixed(2)}%`;
+    el("TrimLine").style.left = pct;
+    el("TrimMask").style.left = pct;
+    el("TrimTag").textContent = fmtPrecise(end);
+    el("TrimAt").textContent = fmtPrecise(end);
+    el("TrimNote").textContent = `（最後一格約 ${fmtPrecise(end - 1 / fps)}，${t.next?.join === "flash" ? "接閃白" : "直接接"}）`;
+  }
+
+  function updateTrimHeader(t) {
+    const list = trimmableItems();
+    const pos = list.findIndex((it) => it.key === t.item.key);
+    el("TrimTitle").textContent = `${t.item.label} → ${t.next ? t.next.label : "（片尾）"}`;
+    el("TrimIndex").textContent = list.length > 1 && pos >= 0 ? `切點 ${pos + 1}/${list.length}` : "";
+    const editor = el("TrimEditor");
+    const prevBtn = editor.querySelector('[data-trim="prev-cut"]');
+    const nextBtn = editor.querySelector('[data-trim="next-cut"]');
+    if (prevBtn) {
+      prevBtn.classList.toggle("hidden", list.length <= 1);
+      prevBtn.disabled = pos <= 0;
+    }
+    if (nextBtn) {
+      nextBtn.classList.toggle("hidden", list.length <= 1);
+      nextBtn.disabled = pos < 0 || pos >= list.length - 1;
+    }
+    editor.querySelector('[data-trim="reset"]').classList.toggle("hidden", !hooks.isManual?.(t.item));
+  }
+
+  async function renderTrim({ center = null, force = false } = {}) {
     const t = trimItem();
     if (!t || !store[t.item.key]) return panel.closeTrim();
     const clip = store[t.item.key];
     const fps = clip.info.fps || 29.97;
     const { end } = clipRange(t.item);
-    el("TrimTitle").textContent = `${t.item.label} → ${t.next ? t.next.label : "（片尾）"}`;
+    const nextClip = t.next && store[t.next.key];
+    const nextStart = nextClip ? clipRange(t.next).start : 0;
+    const targetCenter = center ?? end;
+
+    updateTrimHeader(t);
     el("TrimAt").textContent = fmtPrecise(end);
     el("TrimNote").textContent = `（最後一格約 ${fmtPrecise(end - 1 / fps)}，${t.next?.join === "flash" ? "接閃白" : "直接接"}）`;
-    el("TrimEditor").querySelector('[data-trim="reset"]').classList.toggle("hidden", !hooks.isManual?.(t.item));
+    el("TrimIn").closest("figure").classList.toggle("hidden", !nextClip);
+
+    // 正在為同一段重新居中抽視窗時，不要被背景 draw() 重刷打斷
+    if (!force && trim.fetchingKey === t.item.key) {
+      markCut();
+      return;
+    }
+
+    const key = stripCacheKey(clip, nextClip, nextStart);
+    const cached = cutStripCache.get(key);
+    if (!force && stripCovers(cached, targetCenter, clip.info.duration)) {
+      trim.strip = cached;
+      el("TrimStripWrap").classList.remove("hidden");
+      paintTrimFromStrip(cached, t, end, fps);
+      markCut();
+      return;
+    }
+
+    const req = ++trim.reqSeq;
+    trim.fetchingKey = t.item.key;
+    el("TrimLoading").classList.remove("hidden");
+    try {
+      const strip = await getCutStrip(clip, nextClip, nextStart, targetCenter, { force });
+      if (req !== trim.reqSeq || trim.key !== t.item.key) return;
+      trim.fetchingKey = null;
+      if (strip.frames?.length) {
+        trim.strip = strip;
+        el("TrimStripWrap").classList.remove("hidden");
+        const latest = trimItem();
+        if (latest) paintTrimFromStrip(strip, latest, clipRange(latest.item).end, fps);
+        markCut();
+        return;
+      }
+    } catch (e) {
+      if (req === trim.reqSeq) trim.fetchingKey = null;
+      console.debug("讀取切點膠捲條失敗，改用播放器檢視", e);
+    }
+    if (req !== trim.reqSeq || trim.key !== t.item.key) return;
+
+    // 備援：若無法抽膠捲條，退回原本的 <video> 顯示
+    trim.strip = null;
+    el("TrimLoading").classList.add("hidden");
+    el("TrimStripWrap").classList.add("hidden");
+    el("TrimOutImg").classList.add("hidden");
+    el("TrimOut").classList.remove("hidden");
     const jobs = [showFrame(el("TrimOut"), clip.path, end - 0.5 / fps)];
-    const nextClip = t.next && store[t.next.key];
-    el("TrimIn").classList.toggle("hidden", !nextClip);
-    if (nextClip) jobs.push(showFrame(el("TrimIn"), nextClip.path, clipRange(t.next).start + 0.001));
+    if (nextClip) {
+      el("TrimInImg").classList.add("hidden");
+      el("TrimIn").classList.remove("hidden");
+      jobs.push(showFrame(el("TrimIn"), nextClip.path, nextStart + 0.001));
+    }
     await Promise.all(jobs);
+    markCut();
   }
 
-  panel.openTrim = (key) => {
+  function syncTrimAfterDraw() {
+    const list = trimmableItems();
+    if (!list.length) {
+      trim.userClosed = false;
+      if (trim.key) panel.closeTrim();
+      return;
+    }
+    if (trim.key) {
+      if (!list.some((it) => it.key === trim.key)) {
+        panel.openTrim(list[0].key, { focus: false });
+      } else if (!trim.dragging) {
+        renderTrim();
+      }
+      return;
+    }
+    if (hooks.autoOpenTrim && !trim.userClosed) {
+      const ready = list.find((it) => !hooks.isReady || hooks.isReady(it));
+      if (ready) panel.openTrim(ready.key, { focus: false });
+    }
+  }
+
+  panel.openTrim = (key, { focus = true } = {}) => {
     const item = tl.seq.find((it) => it.key === key);
     if (!item || !hooks.setEnd || item.kind === "promo") return;
+    trim.userClosed = false;
     trim.key = key;
     el("TrimEditor").classList.remove("hidden");
-    el("TrimEditor").focus({ preventScroll: true });
+    if (focus) el("TrimEditor").focus({ preventScroll: true });
+    markCut();
     renderTrim();
   };
 
-  panel.closeTrim = () => {
+  panel.closeTrim = (byUser = false) => {
+    if (byUser) trim.userClosed = true;
     trim.key = null;
+    trim.strip = null;
+    clearInterval(trim.playTimer);
     el("TrimEditor").classList.add("hidden");
+    markCut();
   };
+
+  function stepCut(delta) {
+    const list = trimmableItems();
+    const pos = list.findIndex((it) => it.key === trim.key);
+    const next = list[pos + delta];
+    if (next) panel.openTrim(next.key);
+  }
 
   async function moveTrim(kind) {
     const t = trimItem();
@@ -530,42 +839,183 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     const { start, end } = clipRange(t.item);
     const next = Math.min(clip.info.duration, Math.max(start + 1 / fps, end + stepDelta(kind, fps)));
     if (next === end) return;
+    // 在快取視窗內先 0ms 換圖，不等 hook 重算完
+    if (trim.strip && stripCovers(trim.strip, next, clip.info.duration)) {
+      paintTrimFromStrip(trim.strip, t, next, fps);
+    }
     await hooks.setEnd(t.item, next);
     await renderTrim();
+  }
+
+  async function playCurrentTrimCut() {
+    const t = trimItem();
+    if (!t) return;
+    const { start, end } = clipRange(t.item);
+    const playFrom = Math.max(start, end - CUT_PREVIEW_SECS);
+    clearInterval(trim.playTimer);
+    await tlGoto(t.idx, playFrom, true);
+    const stopAt = Date.now() + (end - playFrom + CUT_PREVIEW_SECS) * 1000;
+    trim.playTimer = setInterval(() => {
+      if (Date.now() >= stopAt || el("Player").paused) {
+        el("Player").pause();
+        clearInterval(trim.playTimer);
+        trim.playTimer = 0;
+      }
+    }, 100);
+  }
+
+  // 膠捲條＋波形軌道拖拉：拖曳中直接切記憶體影格（0ms），放開後才寫回並於貼邊時重抽視窗
+  {
+    const stripEl = el("TrimStrip");
+    let dragEnd = null;
+    const endAtClientX = (clientX) => {
+      const t = trimItem();
+      const s = trim.strip;
+      if (!t || !s || !store[t.item.key]) return null;
+      const clip = store[t.item.key];
+      const fps = clip.info.fps || 29.97;
+      const { start } = clipRange(t.item);
+      const rect = stripEl.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(rect.width, 1)));
+      const raw = s.start + frac * s.duration;
+      const snapped = Math.round(raw * fps) / fps;
+      return { t, clip, fps, end: Math.min(clip.info.duration, Math.max(start + 1 / fps, snapped)) };
+    };
+    stripEl.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || !trim.strip?.frames?.length) return;
+      const hit = endAtClientX(ev.clientX);
+      if (!hit) return;
+      stripEl.setPointerCapture(ev.pointerId);
+      trim.dragging = true;
+      dragEnd = hit.end;
+      paintTrimFromStrip(trim.strip, hit.t, hit.end, hit.fps);
+    });
+    stripEl.addEventListener("pointermove", (ev) => {
+      if (!trim.dragging) return;
+      const hit = endAtClientX(ev.clientX);
+      if (!hit) return;
+      dragEnd = hit.end;
+      paintTrimFromStrip(trim.strip, hit.t, hit.end, hit.fps);
+    });
+    const finishDrag = async () => {
+      if (!trim.dragging) return;
+      trim.dragging = false;
+      const committed = dragEnd;
+      dragEnd = null;
+      const t = trimItem();
+      if (!t || committed == null) return;
+      const clip = store[t.item.key];
+      const s = trim.strip;
+      await hooks.setEnd(t.item, committed);
+      const nearLeft = s && s.start > 0.01 && committed - s.start < CUT_STRIP_EDGE_MARGIN_SECS;
+      const nearRight = s && s.start + s.duration < clip.info.duration - 0.05 && s.start + s.duration - committed < CUT_STRIP_EDGE_MARGIN_SECS;
+      await renderTrim(nearLeft || nearRight ? { center: committed, force: true } : {});
+    };
+    stripEl.addEventListener("pointerup", finishDrag);
+    stripEl.addEventListener("pointercancel", finishDrag);
+  }
+
+  /** Timeline 段尾把手：按住左右拖拉直接改切點，點一下開啟秒拉檢視器 */
+  function attachHandleDrag(handle, block, item) {
+    handle.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.stopPropagation();
+      const clip = store[item.key];
+      if (!clip) return;
+      const fps = clip.info.fps || 29.97;
+      const { start, end: origEnd } = clipRange(item);
+      const origUsed = Math.max(0.1, origEnd - start);
+      const blockW = Math.max(40, block.getBoundingClientRect().width);
+      // 用這段在時間軸上的實際秒數／像素換算拖曳距離，放慢到合理手感
+      const secPerPx = origUsed / blockW;
+      const startX = ev.clientX;
+      let moved = false;
+      let curEnd = origEnd;
+      let tip = null;
+
+      handle.setPointerCapture(ev.pointerId);
+      handle.classList.add("dragging");
+
+      const onMove = (e) => {
+        const dx = e.clientX - startX;
+        if (!moved && Math.abs(dx) < HANDLE_DRAG_THRESHOLD_PX) return;
+        moved = true;
+        const raw = origEnd + dx * secPerPx;
+        const snapped = Math.round(raw * fps) / fps;
+        curEnd = Math.min(clip.info.duration, Math.max(start + 1 / fps, snapped));
+        if (!tip) {
+          tip = mkEl("div", { className: "clip-handle-tip" });
+          document.body.appendChild(tip);
+        }
+        tip.textContent = `${item.label} 切點 ${fmtPrecise(curEnd)}`;
+        tip.style.left = `${Math.min(innerWidth - 180, Math.max(8, e.clientX - 70))}px`;
+        tip.style.top = `${Math.max(8, e.clientY - 34)}px`;
+        // 若秒拉檢視器正好開在這段且在快取視窗內，連同預覽圖即時連動
+        if (trim.key === item.key && trim.strip && stripCovers(trim.strip, curEnd, clip.info.duration)) {
+          const t = trimItem();
+          if (t) paintTrimFromStrip(trim.strip, t, curEnd, fps);
+        }
+      };
+
+      const onEnd = async () => {
+        handle.classList.remove("dragging");
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onEnd);
+        handle.removeEventListener("pointercancel", onEnd);
+        tip?.remove();
+        if (!moved) {
+          panel.openTrim(item.key);
+          return;
+        }
+        if (curEnd !== origEnd) {
+          await hooks.setEnd(item, curEnd);
+        }
+        panel.openTrim(item.key);
+      };
+
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", onEnd);
+      handle.addEventListener("pointercancel", onEnd);
+    });
   }
 
   el("TrimEditor").addEventListener("click", async (ev) => {
     const act = ev.target.closest("[data-trim]")?.dataset.trim;
     if (!act) return;
-    if (act === "close") return panel.closeTrim();
+    if (act === "close") return panel.closeTrim(true);
+    if (act === "prev-cut") return stepCut(-1);
+    if (act === "next-cut") return stepCut(1);
+    if (act === "win-prev" || act === "win-next") {
+      const t = trimItem();
+      if (!t || !store[t.item.key]) return;
+      const clip = store[t.item.key];
+      const base = trim.strip ? trim.strip.start + trim.strip.duration / 2 : clipRange(t.item).end;
+      const shifted = Math.max(0, Math.min(clip.info.duration, base + (act === "win-prev" ? -CUT_STRIP_SHIFT_SECS : CUT_STRIP_SHIFT_SECS)));
+      return renderTrim({ center: shifted, force: true });
+    }
     if (act === "reset") {
       const t = trimItem();
       if (t) await hooks.resetEnd?.(t.item);
       return renderTrim();
     }
-    if (act === "play") {
-      const t = trimItem();
-      if (!t) return;
-      const { start, end } = clipRange(t.item);
-      const playFrom = Math.max(start, end - 3);
-      await tlGoto(t.idx, playFrom, true);
-      // 播過接點 3 秒後自動停
-      const stopAt = Date.now() + (end - playFrom + 3) * 1000;
-      const timer = setInterval(() => {
-        if (Date.now() >= stopAt || el("Player").paused) {
-          el("Player").pause();
-          clearInterval(timer);
-        }
-      }, 100);
-      return;
-    }
+    if (act === "play") return playCurrentTrimCut();
     moveTrim(act);
   });
-  // 焦點在微調器上時 ← → 逐格、Shift 逐秒
+  // 焦點在微調器上時：← → 逐格、Shift 逐秒、空白鍵播接點、[ / ] 切上／下個切點
   el("TrimEditor").addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    moveTrim(arrowStep(e));
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      moveTrim(arrowStep(e));
+    } else if (e.key === " ") {
+      e.preventDefault();
+      playCurrentTrimCut();
+    } else if (e.key === "[") {
+      e.preventDefault();
+      stepCut(-1);
+    } else if (e.key === "]") {
+      e.preventDefault();
+      stepCut(1);
+    }
   });
 
   el("PlayTimelineBtn").addEventListener("click", () => {

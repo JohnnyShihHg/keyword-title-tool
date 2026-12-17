@@ -408,6 +408,7 @@ select { font: inherit; color: var(--text); background: var(--input-bg); border:
 .block-warn { color: var(--warn); font-size: 12px; }
 .block.dragging { opacity: .4; }
 .block.drop-target { outline: 2px dashed var(--accent); }
+.block .time { width: 116px; }
 .block .yt-url { min-width: 160px; }
 .block-add-flash { border-color: var(--text); }
 
@@ -427,7 +428,7 @@ select { font: inherit; color: var(--text); background: var(--input-bg); border:
 .seg-mode.hidden { display: none; }
 .seg-mode-btn { transition: none; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; font-size: 13px; }
 .seg-mode-btn.active { background: var(--border); color: var(--text); font-weight: 500; }
-.seg-trim-time { width: 90px; }
+.seg-trim-time { width: 116px; }
 .seg-trim-info.warn { color: var(--warn); }
 
 /* 播放器逐格／逐秒 */
@@ -511,10 +512,10 @@ input { padding: 6px 10px; }
 .acc > summary { display: none; }
 .acc:not([open]) { display: none; }
 
-/* 寬視窗（照樣板）：左欄素材＋Timeline、右欄播放器＋輸出卡片 */
+/* 寬視窗：左欄精簡素材清單＋Timeline，右欄擴大給切點秒拉預覽與波形 */
 .acc-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(360px, 440px);
+  grid-template-columns: minmax(0, 1fr) clamp(460px, 46%, 680px);
   grid-template-areas: "src side" "timeline side";
   grid-template-rows: auto 1fr;
   align-items: start;
@@ -569,12 +570,70 @@ input { padding: 6px 10px; }
 .clip-promo .clip-name { background: var(--clip-promo); color: var(--clip-promo-text); }
 
 .full-segments { gap: 0; }
-.seg-row { padding: 10px 4px; border-bottom: 1px solid var(--line); row-gap: 6px; }
-.seg-row .seg-info { color: var(--text); font-weight: 500; }
+.seg-row { display: flex; flex-direction: column; align-items: stretch; gap: 5px; padding: 8px 4px; border-bottom: 1px solid var(--line); }
+.seg-row-main, .seg-row-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.seg-row-main .vlabel { width: 52px; }
+.seg-file-btn {
+  flex: 1 1 140px;
+  min-width: 0;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  color: var(--text);
+  font-weight: 500;
+  font-size: 13px;
+  cursor: pointer;
+}
+.seg-file-btn.empty { color: var(--muted); font-weight: 400; border-style: dashed; border-color: var(--border); }
+.seg-file-btn:hover { border-color: var(--accent); color: var(--accent); filter: none; }
+.seg-row-controls { padding-left: 58px; font-size: 12px; }
 .seg-row .vlabel { color: var(--muted); }
-.flash-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); }
+.flash-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); font-size: 12px; }
 .seg-row:last-child { border-bottom: none; }
-.seg-trim-info:not(.warn):not(:empty) { color: var(--ok); }
+.seg-trim-info:not(.warn):not(:empty) { color: var(--ok); font-variant-numeric: tabular-nums; }
+
+/* Timeline 段尾可拖曳切點把手 */
+.clip-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  transition: background .12s;
+}
+.clip-handle::after {
+  content: "";
+  width: 3px;
+  height: 28px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .65);
+  box-shadow: 0 0 2px rgba(0, 0, 0, .6);
+}
+.clip-handle:hover, .clip-handle.dragging {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.clip-handle-tip {
+  position: fixed;
+  z-index: 220;
+  pointer-events: none;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--panel);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .25);
+}
 
 .block { border-radius: 10px; }
 
@@ -585,18 +644,74 @@ input { padding: 6px 10px; }
 @keyframes landed { 0% { background: color-mix(in srgb, var(--accent) 22%, transparent); } 100% { background: transparent; } }
 @media (prefers-reduced-motion: reduce) { .fly-chip { display: none; } .seg-row.landed, .block.landed { animation: none; } }
 
-/* 切點微調器：左邊切點前最後一格、右邊接上來的第一格，±1 格／秒直接移動切點 */
+/* 切點微調器：左右即時影格對照＋可拖拉膠捲條與音訊波形，0ms 秒拉切點 */
 .trim-editor { display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); outline: none; }
-.trim-head { display: flex; align-items: center; gap: 8px; }
+.trim-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.trim-index { font-size: 12px; font-variant-numeric: tabular-nums; }
 .trim-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .trim-frames figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
-.trim-frames video { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 8px; object-fit: contain; }
-.trim-frames figure:first-child video { box-shadow: 0 0 0 2px var(--accent); }
+.trim-frame-box { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 8px; overflow: hidden; }
+.trim-frames figure:first-child .trim-frame-box { box-shadow: 0 0 0 2px var(--accent); }
+.trim-frame-box video, .trim-frame-box img { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
+.trim-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); color: #fff; font-size: 12px; }
 .trim-frames figcaption { font-size: 12px; color: var(--muted); text-align: center; }
+
+/* 切點膠捲條＋音訊波形＋可拖曳紅線 */
+.trim-strip-wrap { display: flex; flex-direction: column; gap: 4px; }
+.trim-strip-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.trim-range-label { font-size: 12px; font-variant-numeric: tabular-nums; text-align: center; flex: 1; }
+.trim-strip {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #111;
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: none;
+}
+.trim-film { display: flex; height: 54px; width: 100%; background: #000; }
+.trim-film img { flex: 1 1 0; min-width: 0; height: 100%; object-fit: cover; display: block; pointer-events: none; border-right: 1px solid rgba(0, 0, 0, .4); }
+.trim-wave { display: block; width: 100%; height: 42px; background: var(--bg); border-top: 1px solid var(--border); pointer-events: none; }
+.trim-cut-mask {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  background: rgba(0, 0, 0, .45);
+  pointer-events: none;
+}
+.trim-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--danger);
+  box-shadow: 0 0 6px var(--danger);
+  pointer-events: none;
+}
+.trim-tag {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .trim-cut { font-size: 13px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .trim-steps, .trim-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .timeline .flash, .timeline .cut { cursor: pointer; }
 .timeline .flash:hover, .timeline .cut:hover { filter: drop-shadow(0 0 4px var(--accent)); }
+@media (max-width: 900px) {
+  .seg-row-controls { padding-left: 0; }
+}
 
 /* --- 自動切段 ---
    參考 Apple／Samsung 的設定頁：一欄置中、區塊標題＋說明、圓角清單卡片、軟色膠囊狀態；

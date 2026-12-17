@@ -145,6 +145,215 @@ pub fn thumbnail_times(duration: f64, count: usize) -> Vec<f64> {
     (0..count).map(|i| step * (i as f64 + 0.5)).collect()
 }
 
+/// 切點膠捲條混合跳轉時先往前多跳的秒數：跨過關鍵影格間距，確保起點精準不漂移
+const CUT_STRIP_PRE_SEEK_SECS: f64 = 2.0;
+/// 切點膠捲條單次抽取視窗上限（秒），避免誤傳過大區間耗盡記憶體
+const CUT_STRIP_MAX_WINDOW_SECS: f64 = 10.0;
+/// 切點膠捲條最高抽格率：超過 30fps（如 60fps）仍以 30fps 抽格，兼顧流暢與記憶體
+const CUT_STRIP_MAX_FPS: f64 = 30.0;
+/// 切點膠捲條音訊波形取樣率：看說話尾音包絡只需 2kHz 單聲道（5 秒僅約 20KB）
+const CUT_STRIP_AUDIO_RATE: u32 = 2000;
+/// 切點膠捲條縮圖高度下限／上限（像素）
+const CUT_STRIP_MIN_HEIGHT: u32 = 90;
+const CUT_STRIP_MAX_HEIGHT: u32 = 360;
+
+/// 算出切點附近抽取視窗 `(start, window_dur)`，貼近開頭或結尾時自動平移以維持完整寬度。
+pub fn cut_strip_window(center: f64, radius: f64, duration: f64) -> (f64, f64) {
+    if !(duration > 0.0 && radius > 0.0) {
+        return (0.0, 0.0);
+    }
+    let want = (radius * 2.0).min(CUT_STRIP_MAX_WINDOW_SECS).min(duration);
+    let max_start = (duration - want).max(0.0);
+    let start = (center - want / 2.0).clamp(0.0, max_start);
+    (start, want)
+}
+
+/// 單次 ffmpeg 連續抽出切點附近所有影格（MJPEG 串流到 stdout）。
+/// 先用 `-ss` 放在 `-i` 前做快速粗跳，再用 `-i` 後的 `-ss` 做精準跳轉，兼顧速度與格準度。
+pub fn cut_strip_video_args(
+    path: &str,
+    start: f64,
+    duration: f64,
+    fps: f64,
+    height: u32,
+) -> Vec<String> {
+    let start = start.max(0.0);
+    let duration = duration.clamp(0.05, CUT_STRIP_MAX_WINDOW_SECS);
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps.clamp(1.0, CUT_STRIP_MAX_FPS)
+    } else {
+        30000.0 / 1001.0
+    };
+    let height = height.clamp(CUT_STRIP_MIN_HEIGHT, CUT_STRIP_MAX_HEIGHT);
+    let fast = (start - CUT_STRIP_PRE_SEEK_SECS).max(0.0);
+    let fine = (start - fast).max(0.0);
+
+    let mut args = strings(&["-hide_banner", "-v", "error"]);
+    if fast > 0.0 {
+        args.extend(["-ss".into(), secs(fast)]);
+    }
+    args.extend(["-i".into(), path.to_string()]);
+    if fine > 0.0 {
+        args.extend(["-ss".into(), secs(fine)]);
+    }
+    args.extend([
+        "-t".into(),
+        secs(duration),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        format!("fps={fps:.4},scale=-2:{height}:flags=fast_bilinear"),
+        "-q:v".into(),
+        "7".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+/// 單次 ffmpeg 抽出切點附近單聲道低取樣率 PCM，用來畫音訊波形。
+pub fn cut_strip_audio_args(path: &str, start: f64, duration: f64) -> Vec<String> {
+    let start = start.max(0.0);
+    let duration = duration.clamp(0.05, CUT_STRIP_MAX_WINDOW_SECS);
+    vec![
+        "-hide_banner".into(),
+        "-v".into(),
+        "error".into(),
+        "-ss".into(),
+        secs(start),
+        "-i".into(),
+        path.to_string(),
+        "-t".into(),
+        secs(duration),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        CUT_STRIP_AUDIO_RATE.to_string(),
+        "-f".into(),
+        "s16le".into(),
+        "pipe:1".into(),
+    ]
+}
+
+/// 把 `image2pipe -vcodec mjpeg` 串流依 JPEG 標記（SOI `FF D8` … EOI `FF D9`）切成一張張完整 JPEG。
+pub fn split_jpeg_stream(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 1 < len {
+        if bytes[i] != 0xFF || bytes[i + 1] != 0xD8 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 2;
+        let mut end = None;
+        while i + 1 < len {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < len && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            match marker {
+                // EOI：這張圖結束
+                0xD9 => {
+                    end = Some(i);
+                    break;
+                }
+                // 沒有長度欄位的獨立標記（RST0..7、SOI、TEM）
+                0x00 | 0x01 | 0xD0..=0xD8 => {}
+                // SOS：跳過標頭後掃過壓縮資料直到下一個非填補、非 RST 標記
+                0xDA => {
+                    if i + 2 > len {
+                        break;
+                    }
+                    let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                    if seg_len < 2 || i + seg_len > len {
+                        break;
+                    }
+                    i += seg_len;
+                    while i + 1 < len {
+                        if bytes[i] != 0xFF {
+                            i += 1;
+                            continue;
+                        }
+                        let mut k = i;
+                        while k < len && bytes[k] == 0xFF {
+                            k += 1;
+                        }
+                        if k >= len {
+                            i = len;
+                            break;
+                        }
+                        let next = bytes[k];
+                        // 0x00 是壓縮資料裡的 byte-stuffing，RSTn 仍在掃描段內
+                        if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                            i = k + 1;
+                            continue;
+                        }
+                        // 碰到下一個標記（通常是 0xD9 EOI），交給外層迴圈處理
+                        i = k - 1;
+                        break;
+                    }
+                }
+                // 一般標記段：跳過 2-byte 長度指定的位元組數
+                _ => {
+                    if i + 2 > len {
+                        break;
+                    }
+                    let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                    if seg_len < 2 || i + seg_len > len {
+                        break;
+                    }
+                    i += seg_len;
+                }
+            }
+        }
+        if let Some(e) = end {
+            out.push(&bytes[start..e]);
+        }
+    }
+    out
+}
+
+/// 把 s16le 單聲道 PCM 壓成 `bars` 根 0.0～1.0 的音量峰值（給切點音訊波形用）。
+pub fn audio_waveform_peaks(pcm_s16le: &[u8], bars: usize) -> Vec<f32> {
+    let sample_count = pcm_s16le.len() / 2;
+    if sample_count == 0 || bars == 0 {
+        return Vec::new();
+    }
+    let bars = bars.min(sample_count);
+    let mut peaks = Vec::with_capacity(bars);
+    for b in 0..bars {
+        let s0 = b * sample_count / bars;
+        let s1 = ((b + 1) * sample_count / bars)
+            .max(s0 + 1)
+            .min(sample_count);
+        let mut peak: u32 = 0;
+        for idx in s0..s1 {
+            let sample = i16::from_le_bytes([pcm_s16le[idx * 2], pcm_s16le[idx * 2 + 1]]);
+            peak = peak.max(sample.unsigned_abs() as u32);
+        }
+        // i16 最小值 -32768 的絕對值為 32768，正規化到 0.0..=1.0
+        peaks.push((peak as f32 / 32768.0).min(1.0));
+    }
+    peaks
+}
+
 /// 截一張縮圖（輸出到 stdout 的 JPEG）。`-ss` 放在 `-i` 前面是快速跳轉。
 pub fn thumbnail_args(path: &str, at: f64, height: u32) -> Vec<String> {
     let mut args = strings(&["-hide_banner", "-v", "error", "-ss"]);

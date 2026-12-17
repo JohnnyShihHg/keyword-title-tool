@@ -29,5 +29,8 @@ if (-not (Test-Path node_modules\.bin\eslint.cmd)) {
     Step "安裝 eslint（第一次）" { npm ci --no-audit --no-fund }
 }
 Step "JS 檢查（eslint）" { npx --no-install eslint app/src }
+if (Test-Path app\tests) {
+    Step "JS 測試（node --test）" { node --test app/tests }
+}
 
 Write-Host "`n✔ 全部通過" -ForegroundColor Green

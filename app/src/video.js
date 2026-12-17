@@ -2,6 +2,9 @@
 // 依賴 app.js（invoke、$、mkEl、settings、settingsForm、settingsFieldChanged、segments、segName）、
 // sync.js（docAutoEdit）、video_shared.js、video_panel.js、video_single.js。
 
+// 切點時間比對誤差門檻：1 毫秒遠小於 29.97fps 一格（約 33ms），避免浮點誤差誤判為手動修改
+const MANUAL_CUT_TOLERANCE_SECS = 0.001;
+
 const full = createPanel(
   "full",
   () => {
@@ -47,10 +50,16 @@ const full = createPanel(
       if (usesCutAt(n)) {
         const f = segFlash[n];
         const c = f?.list[f.pick];
-        return !!c && Math.abs((store[item.key]?.end ?? 0) - c.cut) > 0.001;
+        return !!c && Math.abs((store[item.key]?.end ?? 0) - c.cut) > MANUAL_CUT_TOLERANCE_SECS;
       }
       return segTrim[n].manualEnd != null;
     },
+    // 正在偵測閃白的段先不要預抽膠捲條，等抓到閃白切點再抽
+    isReady: (item) => {
+      const n = item.segment;
+      return !n || segFlash[n]?.state !== "running";
+    },
+    autoOpenTrim: true,
   },
 );
 
@@ -126,15 +135,20 @@ async function applySegTrim(n) {
   }
   if (row) {
     row.timeInput?.classList.toggle("invalid", !t.ok);
+    // 左欄文字保持精簡：切點模式時間已在輸入框，只顯示錯誤；砍片尾模式只顯示切至時間
     row.trimInfo.textContent = !clip || !t.on
       ? ""
       : !t.ok
         ? `⚠ ${t.error}`
         : usesCutAt(n)
-          ? `使用到 ${fmtPrecise(clip.end)}，後面 ${fmtPrecise(clip.info.duration - clip.end)} 不要`
-          : `${t.manualEnd != null ? "手動切點（微調過），" : ""}砍掉片尾 ${(clip.info.duration - clip.end).toFixed(2)} 秒，使用到 ${fmtPrecise(clip.end)}`;
+          ? ""
+          : `${t.manualEnd != null ? "手動 " : "切至 "}${fmtPrecise(clip.end)}`;
+    row.trimInfo.title = !clip || !t.on || !t.ok
+      ? ""
+      : `使用到 ${fmtPrecise(clip.end)}，略過尾段 ${fmtPrecise(clip.info.duration - clip.end)}`;
     row.trimInfo.classList.toggle("warn", !t.ok);
   }
+  renderFlashUi(n);
   full.refresh();
 }
 
@@ -151,36 +165,59 @@ function renderFlashUi(n) {
   if (!box) return;
   const f = segFlash[n];
   const clip = store[`s${n}`];
-  if (!clip || !segTrim[n].on || !usesCutAt(n) || !f) return box.replaceChildren();
+  if (!clip || !segTrim[n].on) return box.replaceChildren();
   const btn = (act, label, title = "") => mkEl("button", { className: "ghost small", dataset: { flash: act }, title, textContent: label });
+  const trimBtn = () => btn("show", "微調", "開啟右側切點秒拉檢視器");
+  if (!usesCutAt(n)) {
+    box.replaceChildren(segTrim[n].ok && clip.end != null ? trimBtn() : null);
+    return;
+  }
+  const hasManualCut = segTrim[n].ok && clip.end != null;
+  if (!f && !hasManualCut) return box.replaceChildren();
   // 往後找不到時，「上一個」退回剛剛那個
-  const prev = f.pick > 0 || (f.state === "none" && f.list.length) ? btn("prev", "◀ 上一個") : null;
-  if (f.state === "running") {
-    box.replaceChildren(mkEl("span", { className: "muted", textContent: `偵測閃白中…（從 ${fmtTime(f.from)} 往後找）` }));
+  const prev = f && (f.pick > 0 || (f.state === "none" && f.list.length)) ? btn("prev", "◀", "上一個閃白") : null;
+  if (f?.state === "running") {
+    box.replaceChildren(mkEl("span", { className: "muted", textContent: "偵測閃白中…" }));
+    return;
+  }
+  if (!f) {
+    box.replaceChildren(
+      mkEl("span", { className: "flash-pill", textContent: "手動", title: `手動切點 ${fmtPrecise(clip.end)}` }),
+      trimBtn(),
+    );
     return;
   }
   if (f.state === "error") {
-    box.replaceChildren(mkEl("span", { className: "warn", textContent: `⚠ ${f.error}` }), btn("retry", "重新偵測"));
+    box.replaceChildren(
+      ...(hasManualCut
+        ? [mkEl("span", { className: "flash-pill", textContent: "手動", title: `手動切點 ${fmtPrecise(clip.end)}` }), trimBtn()]
+        : [mkEl("span", { className: "warn", textContent: `⚠ ${f.error}` })]),
+      btn("retry", "重測", "重新偵測閃白"),
+    );
     return;
   }
   if (f.state === "none") {
     const fromStart = f.from > 0 ? btn("start", "從頭找", "帶子比 2 分半短時用") : null;
     box.replaceChildren(
-      mkEl("span", { className: "warn", textContent: `⚠ ${fmtTime(f.from)} 之後找不到${f.list.length ? "下一個" : ""}閃白，請手動輸入時間` }),
+      ...(hasManualCut
+        ? [mkEl("span", { className: "flash-pill", textContent: "手動", title: `手動切點 ${fmtPrecise(clip.end)}` }), trimBtn()]
+        : [mkEl("span", { className: "warn", textContent: "⚠ 找不到閃白", title: `${fmtTime(f.from)} 之後找不到閃白，請手動輸入時間` })]),
       prev,
       fromStart,
     );
     return;
   }
   const c = f.list[f.pick];
+  const isManual = hasManualCut && Math.abs(clip.end - c.cut) > MANUAL_CUT_TOLERANCE_SECS;
+  const pillText = isManual ? "手動" : `⚡ 閃白${f.list.length > 1 ? ` #${f.pick + 1}` : ""}`;
+  const pillTitle = isManual
+    ? `手動切點 ${fmtPrecise(clip.end)}（原偵測閃白 ${fmtPrecise(c.peak)}）`
+    : `偵測到閃白 ${fmtPrecise(c.peak)}，切在閃白中心（保留完整尾音）`;
   box.replaceChildren(
-    mkEl("span", {
-      className: "flash-pill",
-      textContent: `偵測到閃白 ${fmtPrecise(c.peak)}${f.list.length > 1 ? `（第 ${f.pick + 1} 個）` : ""}，切在閃白中心（保留完整尾音）`,
-    }),
-    btn("show", "微調切點", "看切點前最後一格和接上來的第一格，可以逐格移動切點"),
+    mkEl("span", { className: "flash-pill", textContent: pillText, title: pillTitle }),
+    trimBtn(),
     prev,
-    btn("next", "下一個 ▶", "抓錯了：從這個閃白之後繼續往後找"),
+    btn("next", "▶", "下一個閃白（抓錯時往後找）"),
   );
 }
 
@@ -210,7 +247,7 @@ async function announceFlashDone() {
   const segs = all.filter((n) => segTrim[n].on && usesCutAt(n));
   if (segs.some((n) => segFlash[n]?.state !== "found")) return;
   flashAnnounce = false;
-  const where = segs.map((n) => `第${segName(n)}段 ${fmtPrecise(segTrim[n].auto?.end ?? 0)}`).join("、");
+  const where = segs.map((n) => `第${segName(n)}段 ${fmtPrecise(store[`s${n}`]?.end ?? segTrim[n].auto?.end ?? 0)}`).join("、");
   const go = await showNotice({
     title: segs.length ? `${segName(all.length)}段都放好了，閃白判斷完成` : `${segName(all.length)}段都放好了`,
     message: segs.length ? `${where}，請問開始轉檔嗎？` : "請問開始轉檔嗎？",
@@ -253,6 +290,7 @@ async function detectSegFlash(n, { from, next = false } = {}) {
 async function loadSegment(n, path) {
   const row = segRows[n];
   row.info.textContent = "讀取中…";
+  row.info.classList.remove("empty");
   segTrim[n].text = "";
   segTrim[n].auto = null;
   segTrim[n].manualEnd = null;
@@ -261,8 +299,10 @@ async function loadSegment(n, path) {
   try {
     const c = await setClip(`s${n}`, path);
     row.info.textContent = `${baseName(path)} · ${describe(c.info)}`;
+    row.info.classList.remove("empty");
   } catch (e) {
     row.info.textContent = `⚠ ${e}`;
+    row.info.classList.remove("empty");
   }
   await applySegTrim(n);
   renderFlashUi(n);
@@ -277,68 +317,68 @@ function makeFullSegRow(n) {
   const name = segName(n);
   segTrim[n] = newSegTrim(n);
   const cutAt = defaultSegMode(n) === "cut";
-  const info = mkEl("span", { className: "vinfo muted seg-info", textContent: "尚未選擇" });
+  const info = mkEl("button", {
+    type: "button",
+    className: "vinfo seg-info seg-file-btn empty",
+    textContent: "點此選擇影片…",
+    title: "點一下選擇或更換影片（也可直接從資料夾拖進來）",
+    on: {
+      click: async () => {
+        const p = await pickVideo();
+        if (p) loadSegment(n, p);
+      },
+    },
+  });
   const trimInfo = mkEl("span", { className: "vinfo muted seg-trim-info" });
   const onBox = mkEl("input", { type: "checkbox", className: "seg-trim-on", checked: true });
+  const normalizeTimeInput = () => {
+    const raw = timeInput.value;
+    // 沒改到自動偵測值就不覆寫，保留小數兩位以下的精確秒數
+    if (segTrim[n].auto && segTrim[n].auto.text === raw) return;
+    const formatted = formatPreciseInput(raw);
+    if (formatted !== raw) {
+      timeInput.value = formatted;
+      segTrim[n].text = formatted;
+      applySegTrim(n);
+    }
+  };
   const timeInput = mkEl("input", {
     className: "time seg-trim-time",
     placeholder: "例 0456",
-    title: "自動抓閃白，也可手動輸入：0456＝4 分 56 秒、015620＝1 小時 56 分 20 秒；要更準可加小數，如 0456.43",
+    title: "自動抓閃白，也可手動輸入：0456＝4 分 56 秒、015620＝1 小時 56 分 20 秒；要更準可加小數，如 0456.43（輸入完會統一成 00:04:56.00 格式）",
     on: {
       input: () => {
+        if (segTrim[n].auto && segTrim[n].auto.text !== timeInput.value) segTrim[n].auto = null;
         segTrim[n].text = timeInput.value;
         applySegTrim(n);
       },
-    },
-  });
-  const usePosBtn = mkEl("button", {
-    className: "ghost small seg-use-pos",
-    title: "用「播放時間軸」播到要切的地方暫停，再按這顆",
-    textContent: "用目前播放位置",
-    on: {
-      click: async () => {
-        const t = full.playerTimeIn(`s${n}`);
-        if (t == null) {
-          segRows[n].trimInfo.textContent = `⚠ 請先用「播放時間軸」或點時間軸，播到第${name}段要切的地方`;
-          return;
-        }
-        timeInput.value = fmtPrecise(t);
-        segTrim[n].text = timeInput.value;
-        await applySegTrim(n);
+      blur: normalizeTimeInput,
+      keydown: (ev) => {
+        if (ev.key === "Enter") normalizeTimeInput();
       },
     },
   });
-  const cutAtBox = mkEl("span", { className: `seg-cut-at${cutAt ? "" : " hidden"}` }, "從 ", timeInput, " 以後都不要", usePosBtn);
-  const modeBox = mkEl("span", { className: "seg-mode", role: "radiogroup", title: "有接 YT（有閃白）選「切在閃白」，沒有就選「只砍片尾」" },
-    mkEl("button", { type: "button", className: `seg-mode-btn${cutAt ? " active" : ""}`, dataset: { mode: "cut" }, textContent: "切在閃白／時間點" }),
-    mkEl("button", { type: "button", className: `seg-mode-btn${cutAt ? "" : " active"}`, dataset: { mode: "tail" }, textContent: "只砍片尾" }),
+  const cutAtBox = mkEl("span", { className: `seg-cut-at${cutAt ? "" : " hidden"}` }, timeInput);
+  const modeBox = mkEl("span", { className: "seg-mode", role: "radiogroup", title: "有接 YT（有閃白）選「閃白／切點」，沒有就選「砍片尾」" },
+    mkEl("button", { type: "button", className: `seg-mode-btn${cutAt ? " active" : ""}`, dataset: { mode: "cut" }, textContent: "閃白／切點" }),
+    mkEl("button", { type: "button", className: `seg-mode-btn${cutAt ? "" : " active"}`, dataset: { mode: "tail" }, textContent: "砍片尾" }),
   );
   const flashBox = mkEl("span", { className: "seg-flash" });
-  const row = mkEl("div", { className: "vrow seg-row" },
-    mkEl("span", { className: "vlabel", textContent: `第${name}段` }),
-    mkEl("button", { className: "ghost", textContent: "選擇檔案…", on: { click: async () => { const p = await pickVideo(); if (p) loadSegment(n, p); } } }),
-    mkEl("button", {
-      className: "ghost small",
-      textContent: "移除",
-      on: {
-        click: async () => {
-          info.textContent = "尚未選擇";
-          delete segFlash[n];
-          await setClip(`s${n}`, null);
-          await applySegTrim(n);
-          renderFlashUi(n);
-        },
-      },
-    }),
-    mkEl("label", {
-      className: "seg-trim",
-      title: "切在閃白：從閃白（或指定時間點）以後都不要（YT 與片尾 promo）；只砍片尾：砍掉檔案最後的片尾 promo，秒數在設定裡調整",
-    }, onBox, " 砍掉片尾"),
-    modeBox,
-    cutAtBox,
-    info,
-    trimInfo,
-    flashBox,
+  const row = mkEl("div", { className: "seg-row" },
+    mkEl("div", { className: "seg-row-main" },
+      mkEl("span", { className: "vlabel", textContent: `第${name}段` }),
+      info,
+    ),
+    mkEl("div", { className: "seg-row-controls" },
+      mkEl("label", {
+        className: "seg-trim",
+        title: "閃白／切點：從閃白或指定時間點以後略過；砍片尾：扣掉最後的片尾 promo",
+      }, onBox, " 裁切"),
+      modeBox,
+      cutAtBox,
+      trimInfo,
+      flashBox,
+    ),
   );
   segRows[n] = { el: row, info, timeInput, flashBox, trimInfo };
 
@@ -367,7 +407,7 @@ function makeFullSegRow(n) {
     if (act === "start") detectSegFlash(n, { from: 0 });
     if (act === "prev" && f) useFlashCandidate(n, f.state === "none" ? f.pick : f.pick - 1);
     if (act === "next" && f) detectSegFlash(n, { from: f.list[f.pick].peak + 1, next: true });
-    if (act === "show" && f) full.openTrim(`s${n}`);
+    if (act === "show") full.openTrim(`s${n}`);
   });
   return row;
 }
@@ -395,7 +435,8 @@ async function clearFullSegments() {
     delete segFlash[n];
     segTrim[n] = newSegTrim(n);
     const row = segRows[n];
-    row.info.textContent = "尚未選擇";
+    row.info.textContent = "點此選擇影片…";
+    row.info.classList.add("empty");
     row.trimInfo.textContent = "";
     if (row.timeInput) row.timeInput.value = "";
     const box = row.el.querySelector(".seg-trim-on");
@@ -422,12 +463,15 @@ window.onClearVideo = async () => {
   });
   if (!ok) return;
   for (const p of ["single", "full"]) {
-    const player = $(`${p}Player`);
-    player.pause();
-    player.removeAttribute("src");
-    delete player.dataset.path;
-    player.load();
-    player.classList.add("hidden");
+    for (const suffix of ["Player", "PlayerPreload"]) {
+      const player = $(`${p}${suffix}`);
+      if (!player) continue;
+      player.pause();
+      player.removeAttribute("src");
+      delete player.dataset.path;
+      player.load();
+      player.classList.add("hidden");
+    }
   }
   if (isFull) await clearFullSegments();
   else clearBlocks();

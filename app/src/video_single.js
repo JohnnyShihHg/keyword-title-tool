@@ -1,6 +1,6 @@
 // 影片頁「單集」：積木清單、拖拉排序、時間軸與輸出設定。
 // 依賴 app.js（invoke、$、mkEl、lsLoad、lsSave、settings、lastRendered、segName）、
-// video_shared.js（listen、dialog、store、fmtPrecise、parsePreciseTime、baseName、usedDuration、describe、pickVideo、setClip）、
+// video_shared.js（listen、dialog、store、fmtPrecise、formatPreciseInput、parsePreciseTime、baseName、usedDuration、describe、pickVideo、setClip）、
 // video_panel.js（createPanel）。
 
 const BLOCKS_KEY = "keyword-title-blocks-v1";
@@ -253,6 +253,17 @@ function renderBlocks() {
                 mkEl("span", { className: "block-status vinfo muted", textContent: b.status || (b.type === "video" ? "尚未選擇" : "") }),
               ),
             ];
+      const commitTimeInput = (input) => {
+        if (!input.classList?.contains("time") || !input.dataset?.field) return;
+        const formatted = formatPreciseInput(input.value);
+        if (formatted !== input.value) {
+          input.value = formatted;
+          b[input.dataset.field] = formatted;
+          saveBlocks();
+        }
+        clearTimeout(b.trimTimer);
+        applyTrim(b);
+      };
       const card = mkEl(
         "div",
         {
@@ -285,6 +296,10 @@ function renderBlocks() {
                 clearTimeout(b.trimTimer);
                 b.trimTimer = setTimeout(() => applyTrim(b), 500);
               }
+            },
+            focusout: (ev) => commitTimeInput(ev.target),
+            keydown: (ev) => {
+              if (ev.key === "Enter") commitTimeInput(ev.target);
             },
             pointerdown: (ev) => {
               // 在輸入框、按鈕上按下是操作它們，不是搬積木

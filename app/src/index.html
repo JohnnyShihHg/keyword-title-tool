@@ -121,11 +121,43 @@
         <div class="v-side">
         <div class="preview-wrap v-player card">
           <div id="singleTrimEditor" class="trim-editor hidden" tabindex="-1" aria-label="切點微調">
-            <div class="trim-head"><strong id="singleTrimTitle"></strong><span class="spacer"></span>
-              <button type="button" class="ghost small" data-trim="close">完成</button></div>
+            <div class="trim-head">
+              <strong id="singleTrimTitle"></strong>
+              <span id="singleTrimIndex" class="trim-index muted"></span>
+              <span class="spacer"></span>
+              <button type="button" class="ghost small" data-trim="prev-cut" title="上一個切點（[）">◀ 上個</button>
+              <button type="button" class="ghost small" data-trim="next-cut" title="下一個切點（]）">下個 ▶</button>
+              <button type="button" class="ghost small" data-trim="close">收合</button>
+            </div>
             <div class="trim-frames">
-              <figure><video id="singleTrimOut" muted preload="auto"></video><figcaption id="singleTrimOutCap">切點前最後一格</figcaption></figure>
-              <figure><video id="singleTrimIn" muted preload="auto"></video><figcaption id="singleTrimInCap">接上來的第一格</figcaption></figure>
+              <figure>
+                <div class="trim-frame-box">
+                  <img id="singleTrimOutImg" alt="" class="hidden" />
+                  <video id="singleTrimOut" muted preload="auto"></video>
+                  <span id="singleTrimLoading" class="trim-loading hidden">載入影格中…</span>
+                </div>
+                <figcaption id="singleTrimOutCap">切點前最後一格</figcaption>
+              </figure>
+              <figure>
+                <div class="trim-frame-box">
+                  <img id="singleTrimInImg" alt="" class="hidden" />
+                  <video id="singleTrimIn" muted preload="auto"></video>
+                </div>
+                <figcaption id="singleTrimInCap">接上來的第一格</figcaption>
+              </figure>
+            </div>
+            <div id="singleTrimStripWrap" class="trim-strip-wrap">
+              <div class="trim-strip-head">
+                <button type="button" class="ghost small" data-trim="win-prev" title="檢視區往前移 2 秒">◀ -2s</button>
+                <span id="singleTrimRangeLabel" class="muted trim-range-label">拖拉紅線秒調切點</span>
+                <button type="button" class="ghost small" data-trim="win-next" title="檢視區往後移 2 秒">+2s ▶</button>
+              </div>
+              <div id="singleTrimStrip" class="trim-strip" role="slider" aria-label="拖拉調整切點位置">
+                <div id="singleTrimFilm" class="trim-film"></div>
+                <canvas id="singleTrimWave" class="trim-wave" height="42"></canvas>
+                <div id="singleTrimMask" class="trim-cut-mask"></div>
+                <div id="singleTrimLine" class="trim-line"><span id="singleTrimTag" class="trim-tag"></span></div>
+              </div>
             </div>
             <div class="trim-cut">切點 <span id="singleTrimAt" class="precise"></span><span id="singleTrimNote" class="muted"></span></div>
             <div class="trim-steps">
@@ -135,12 +167,13 @@
               <button type="button" class="ghost small" data-trim="+1s" title="Shift + →">1 秒 ▶▶</button>
             </div>
             <div class="trim-actions">
-              <button type="button" class="small" data-trim="play">▶ 播放這個接點（前後各 3 秒）</button>
+              <button type="button" class="small" data-trim="play" title="空白鍵">▶ 播放這個接點（前後各 3 秒）</button>
               <button type="button" class="ghost small hidden" data-trim="reset">還原自動切點</button>
             </div>
           </div>
           <div class="player-box">
             <video id="singlePlayer" class="hidden" controls preload="metadata"></video>
+            <video id="singlePlayerPreload" class="hidden" muted preload="auto" aria-hidden="true"></video>
             <div id="singleFlash" class="flash-overlay"></div>
           </div>
           <div id="singleOutBar" class="out-bar hidden">
@@ -223,11 +256,43 @@
         <div class="v-side">
         <div class="preview-wrap v-player card">
           <div id="fullTrimEditor" class="trim-editor hidden" tabindex="-1" aria-label="切點微調">
-            <div class="trim-head"><strong id="fullTrimTitle"></strong><span class="spacer"></span>
-              <button type="button" class="ghost small" data-trim="close">完成</button></div>
+            <div class="trim-head">
+              <strong id="fullTrimTitle"></strong>
+              <span id="fullTrimIndex" class="trim-index muted"></span>
+              <span class="spacer"></span>
+              <button type="button" class="ghost small" data-trim="prev-cut" title="上一個切點（[）">◀ 上個</button>
+              <button type="button" class="ghost small" data-trim="next-cut" title="下一個切點（]）">下個 ▶</button>
+              <button type="button" class="ghost small" data-trim="close">收合</button>
+            </div>
             <div class="trim-frames">
-              <figure><video id="fullTrimOut" muted preload="auto"></video><figcaption id="fullTrimOutCap">切點前最後一格</figcaption></figure>
-              <figure><video id="fullTrimIn" muted preload="auto"></video><figcaption id="fullTrimInCap">接上來的第一格</figcaption></figure>
+              <figure>
+                <div class="trim-frame-box">
+                  <img id="fullTrimOutImg" alt="" class="hidden" />
+                  <video id="fullTrimOut" muted preload="auto"></video>
+                  <span id="fullTrimLoading" class="trim-loading hidden">載入影格中…</span>
+                </div>
+                <figcaption id="fullTrimOutCap">切點前最後一格</figcaption>
+              </figure>
+              <figure>
+                <div class="trim-frame-box">
+                  <img id="fullTrimInImg" alt="" class="hidden" />
+                  <video id="fullTrimIn" muted preload="auto"></video>
+                </div>
+                <figcaption id="fullTrimInCap">接上來的第一格</figcaption>
+              </figure>
+            </div>
+            <div id="fullTrimStripWrap" class="trim-strip-wrap">
+              <div class="trim-strip-head">
+                <button type="button" class="ghost small" data-trim="win-prev" title="檢視區往前移 2 秒">◀ -2s</button>
+                <span id="fullTrimRangeLabel" class="muted trim-range-label">拖拉紅線秒調切點</span>
+                <button type="button" class="ghost small" data-trim="win-next" title="檢視區往後移 2 秒">+2s ▶</button>
+              </div>
+              <div id="fullTrimStrip" class="trim-strip" role="slider" aria-label="拖拉調整切點位置">
+                <div id="fullTrimFilm" class="trim-film"></div>
+                <canvas id="fullTrimWave" class="trim-wave" height="42"></canvas>
+                <div id="fullTrimMask" class="trim-cut-mask"></div>
+                <div id="fullTrimLine" class="trim-line"><span id="fullTrimTag" class="trim-tag"></span></div>
+              </div>
             </div>
             <div class="trim-cut">切點 <span id="fullTrimAt" class="precise"></span><span id="fullTrimNote" class="muted"></span></div>
             <div class="trim-steps">
@@ -237,12 +302,13 @@
               <button type="button" class="ghost small" data-trim="+1s" title="Shift + →">1 秒 ▶▶</button>
             </div>
             <div class="trim-actions">
-              <button type="button" class="small" data-trim="play">▶ 播放這個接點（前後各 3 秒）</button>
+              <button type="button" class="small" data-trim="play" title="空白鍵">▶ 播放這個接點（前後各 3 秒）</button>
               <button type="button" class="ghost small hidden" data-trim="reset">還原自動切點</button>
             </div>
           </div>
           <div class="player-box">
             <video id="fullPlayer" class="hidden" controls preload="metadata"></video>
+            <video id="fullPlayerPreload" class="hidden" muted preload="auto" aria-hidden="true"></video>
             <div id="fullFlash" class="flash-overlay"></div>
           </div>
           <div id="fullOutBar" class="out-bar hidden">

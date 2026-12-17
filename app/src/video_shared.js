@@ -13,6 +13,18 @@ const OUTPUT = { width: 1920, height: 1080, fps: "30000/1001" };
 const TIMELINE_THUMBS = 36;
 /** 點切點、巡切點時，切點前後各播幾秒（跟微調器的「播放這個接點」一樣） */
 const CUT_PREVIEW_SECS = 3;
+/** 切點膠捲條：切點前後各預抽 2.5 秒（總長 5 秒），涵蓋微調與看尾音的常見範圍 */
+const CUT_STRIP_RADIUS_SECS = 2.5;
+/** 拖拉放開時離膠捲條視窗邊緣不到此秒數，自動以新切點重抽一組視窗 */
+const CUT_STRIP_EDGE_MARGIN_SECS = 0.35;
+/** 膠捲條前後平移鈕每次移動的秒數 */
+const CUT_STRIP_SHIFT_SECS = 2.0;
+/** 膠捲條軌道上平鋪顯示幾張代表縮圖（其餘逐格影格留在記憶體供 0ms 秒換） */
+const CUT_STRIP_FILM_SLOTS = 10;
+/** 記憶體快取最多留幾組膠捲條（每組約 0.6～0.9MB），超過淘汰最舊的 */
+const CUT_STRIP_CACHE_LIMIT = 24;
+/** 拖拉 Timeline 切點把手超過幾像素才視為拖曳（以下視為點擊開啟微調器） */
+const HANDLE_DRAG_THRESHOLD_PX = 4;
 
 /**
  * 所有素材，key → { path, info: ProbeInfo, start, end }。
@@ -21,6 +33,8 @@ const CUT_PREVIEW_SECS = 3;
 const store = {};
 const probeCache = new Map();
 const thumbCache = new Map();
+const cutStripCache = new Map();
+const cutStripPending = new Map();
 
 function fmtTime(sec) {
   const s = Math.max(0, Math.round(sec));
@@ -34,6 +48,14 @@ function fmtPrecise(sec) {
   const p = (n) => String(n).padStart(2, "0");
   const s = Math.floor(cs / 100);
   return `${p(Math.floor(s / 3600))}:${p(Math.floor((s / 60) % 60))}:${p(s % 60)}.${p(cs % 100)}`;
+}
+
+/** 把輸入的切點時間（0456、4:56、04:56.5 等）統一成和自動偵測相同的格式（00:04:56.00）；格式不對保留原字串。 */
+function formatPreciseInput(text) {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return "";
+  const sec = parsePreciseTime(raw);
+  return sec == null ? raw : fmtPrecise(sec);
 }
 
 /**

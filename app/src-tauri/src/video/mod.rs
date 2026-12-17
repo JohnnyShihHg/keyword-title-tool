@@ -121,6 +121,139 @@ pub async fn video_thumbnails(
     .map_err(|e| e.to_string())?
 }
 
+/// 切點膠捲條音訊波形的柱狀數量：寬約 360～420px 的軌道畫 180 根約每根 2px，清晰又不佔傳輸量
+const CUT_STRIP_WAVEFORM_BARS: usize = 180;
+/// 切點膠捲條預設縮圖高度（像素）：180p（320×180）在側欄雙格預覽清晰且單張僅約 5KB
+const CUT_STRIP_DEFAULT_HEIGHT: u32 = 180;
+
+/// 切點附近膠捲條＋音訊波形：前端快取在記憶體，拖拉切點時 0ms 即時換圖。
+#[derive(Serialize)]
+pub struct CutStrip {
+    /// 實際抽出的第一格時間（秒）
+    pub start: f64,
+    /// 視窗總長（秒）
+    pub duration: f64,
+    /// 相鄰兩格時間間隔（秒）
+    pub step: f64,
+    /// 連續影格 JPEG data URL（`data:image/jpeg;base64,...`）
+    pub frames: Vec<String>,
+    /// 音訊波形峰值（0.0～1.0），涵蓋 `[start, start + duration]`
+    pub peaks: Vec<f32>,
+    /// 下一段開頭第一格 JPEG data URL（有傳 `next_path` 時才抽）
+    pub next_frame: Option<String>,
+}
+
+fn jpeg_data_url(bytes: &[u8]) -> String {
+    format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// 一次抽完切點前後 ±`radius` 秒的連續縮圖＋音訊波形（＋下一段第一格）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn video_cut_strip(
+    app: AppHandle,
+    path: String,
+    center: f64,
+    radius: f64,
+    duration: f64,
+    fps: f64,
+    has_audio: bool,
+    next_path: Option<String>,
+    next_at: Option<f64>,
+) -> Result<CutStrip, String> {
+    let ffmpeg = require_tool(&app, FFMPEG)?;
+    let (start, window) = video::cut_strip_window(center, radius, duration);
+    if window <= 0.0 {
+        return Ok(CutStrip {
+            start: 0.0,
+            duration: 0.0,
+            step: 1.0 / 29.97,
+            frames: Vec::new(),
+            peaks: Vec::new(),
+            next_frame: None,
+        });
+    }
+    let clamped_fps = if fps.is_finite() && fps > 0.0 {
+        fps.clamp(1.0, 30.0)
+    } else {
+        30000.0 / 1001.0
+    };
+    let height = CUT_STRIP_DEFAULT_HEIGHT;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        // 影像膠捲、音訊波形、下一段首格平行執行，總耗時只看單次影像解碼（約 0.2～0.4 秒）
+        let ffmpeg_a = ffmpeg.clone();
+        let path_a = path.clone();
+        let audio_job = has_audio.then(|| {
+            std::thread::spawn(move || {
+                command(&ffmpeg_a)
+                    .args(video::cut_strip_audio_args(&path_a, start, window))
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success() && !o.stdout.is_empty())
+                    .map(|o| video::audio_waveform_peaks(&o.stdout, CUT_STRIP_WAVEFORM_BARS))
+                    .unwrap_or_default()
+            })
+        });
+
+        let ffmpeg_n = ffmpeg.clone();
+        let next_job = next_path.map(|np| {
+            let at = next_at.unwrap_or(0.0).max(0.0);
+            std::thread::spawn(move || {
+                command(&ffmpeg_n)
+                    .args(video::thumbnail_args(&np, at, height))
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success() && !o.stdout.is_empty())
+                    .map(|o| jpeg_data_url(&o.stdout))
+            })
+        });
+
+        let video_out = command(&ffmpeg)
+            .args(video::cut_strip_video_args(
+                &path,
+                start,
+                window,
+                clamped_fps,
+                height,
+            ))
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
+
+        let peaks = audio_job.and_then(|h| h.join().ok()).unwrap_or_default();
+        let next_frame = next_job.and_then(|h| h.join().ok()).flatten();
+
+        if !video_out.status.success() && video_out.stdout.is_empty() {
+            let err = String::from_utf8_lossy(&video_out.stderr);
+            return Err(format!("讀取切點影格失敗：{}", key_error_lines(&err)));
+        }
+        let frames: Vec<String> = video::split_jpeg_stream(&video_out.stdout)
+            .into_iter()
+            .map(jpeg_data_url)
+            .collect();
+
+        Ok(CutStrip {
+            start,
+            duration: window,
+            step: 1.0 / clamped_fps,
+            frames,
+            peaks,
+            next_frame,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // --- 硬體編碼偵測 ---
 
 #[derive(Clone, Serialize)]
