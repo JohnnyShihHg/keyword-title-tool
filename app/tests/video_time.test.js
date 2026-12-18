@@ -42,3 +42,39 @@ test("手動輸入的切點時間會統一成和自動偵測相同的 00:00:00.0
   assert.equal(formatPreciseInput("abc"), "abc");
   assert.equal(formatPreciseInput("1234567"), "1234567");
 });
+
+test("閃白偵測上限會避開片尾 45 秒 promo（重現 12/17 第一段誤抓 promo 內白閃）", () => {
+  const { flashSearchUntil } = loadTimeFns();
+
+  // 20261217-1.mp4 總長 1657.768s，45 秒 promo 長 45.047s，裡面第 14.8s（1627.6s）有白閃
+  const until = flashSearchUntil(1657.768, 45.047);
+  assert.ok(until != null);
+  assert.ok(until < 1657.768 - 45.047, "上限必須早於片尾 promo 起點");
+  assert.ok(until < 1627.6, "不可掃進 promo 第 14.8 秒的白閃");
+
+  // 沒設 promo 或片長比 promo 短時不加限制
+  assert.equal(flashSearchUntil(1657.768, null), null);
+  assert.equal(flashSearchUntil(30, 45.047), null);
+});
+
+test("切點落在片尾 45 秒 promo 內會回報預計殘留秒數，正常砍片尾與小幅微調不誤報", () => {
+  const { promoTailOverlapSecs } = loadTimeFns();
+  const dur = 1657.768;
+  const tail = 45.047;
+  const promoStart = dur - tail; // 1612.721
+
+  // 重現 12/17 第一段切在 1627.5s（多留約 14.8 秒 45 秒 promo）
+  const bad = promoTailOverlapSecs(dur, 1627.5, tail);
+  assert.ok(bad != null && Math.abs(bad - 14.779) < 0.05);
+
+  // 取消勾選裁切（cutEnd = null）等同留下整段 45 秒 promo，也會跳警告
+  const uncut = promoTailOverlapSecs(dur, null, tail);
+  assert.ok(uncut != null && Math.abs(uncut - tail) < 0.05);
+
+  // 正常砍片尾或容許範圍內（±1 秒）手動微調不誤報
+  assert.equal(promoTailOverlapSecs(dur, promoStart, tail), null);
+  assert.equal(promoTailOverlapSecs(dur, promoStart + 1.0, tail), null);
+  assert.equal(promoTailOverlapSecs(dur, promoStart - 5.0, tail), null);
+  // 第三、六段切在前面閃白處（遠早於片尾 promo）不誤報
+  assert.equal(promoTailOverlapSecs(991.84, 286.0, tail), null);
+});

@@ -71,4 +71,76 @@ mod explain_tests {
             .starts_with("這台電腦沒有可用的 AMD"));
         assert_eq!(explain_encoder_error("something else"), "something else");
     }
+
+    #[test]
+    fn detect_flash_args_limits_scan_before_promo_tail() {
+        let bounded = super::super::detect_flash_args("seg1.mp4", 150.0, Some(1611.721), true);
+        assert!(bounded.windows(2).any(|w| w == ["-ss", "150.000"]));
+        assert!(bounded.windows(2).any(|w| w == ["-t", "1461.721"]));
+        assert!(bounded.windows(2).any(|w| w == ["-hwaccel", "auto"]));
+
+        let unbounded = super::super::detect_flash_args("seg1.mp4", 150.0, None, false);
+        assert!(!unbounded.iter().any(|a| a == "-t"));
+        assert!(!unbounded.iter().any(|a| a == "-hwaccel"));
+    }
+}
+
+/// 實測同資料夾 promo 自動切換（設定 KTT_TOOLS_DIR 與 KTT_PROMO_DIR）。
+#[test]
+#[ignore]
+fn resolve_promo_picks_optimal_variant_in_real_folder() {
+    let tools = PathBuf::from(std::env::var("KTT_TOOLS_DIR").expect("set KTT_TOOLS_DIR"));
+    let ffprobe = tools.join(exe_name(FFPROBE));
+    let dir = PathBuf::from(std::env::var("KTT_PROMO_DIR").expect("set KTT_PROMO_DIR"));
+    let p45_orig = dir.join("new_關鍵PROMO會員45秒.mp4").display().to_string();
+    let p45_30 = dir
+        .join("new_關鍵PROMO會員45秒(30FPS).mp4")
+        .display()
+        .to_string();
+    let p20_orig = dir.join("關鍵PROMO超級留言20秒.mp4").display().to_string();
+    let p20_30 = dir
+        .join("關鍵PROMO超級留言20秒(30FPS).mp4")
+        .display()
+        .to_string();
+
+    let jianying_sig = "h264|Main|1920x1080|yuv420p|30/1|aac|44100|2";
+    let tool_sig = "h264|Main|1920x1080|yuv420p|30000/1001|aac|48000|2";
+
+    // 1. 設定指到原版 59.94fps，放入剪映 30fps → 自動切到 (30FPS) 版
+    let r45_30 =
+        resolve_promo_variant(&ffprobe, None, &p45_orig, Some(jianying_sig), "30/1").unwrap();
+    println!(
+        "30fps input (cfg orig 45s) -> {} (switched={})",
+        r45_30.path, r45_30.switched
+    );
+    assert_eq!(r45_30.path, p45_30);
+    assert!(r45_30.switched);
+
+    let r20_30 =
+        resolve_promo_variant(&ffprobe, None, &p20_orig, Some(jianying_sig), "30/1").unwrap();
+    println!(
+        "30fps input (cfg orig 20s) -> {} (switched={})",
+        r20_30.path, r20_30.switched
+    );
+    assert_eq!(r20_30.path, p20_30);
+    assert!(r20_30.switched);
+
+    // 2. 設定指到 (30FPS) 版，放入本工具 29.97fps → 自動切到 59.94fps 原版（2:1 整數倍＋48kHz）
+    let r45_29 =
+        resolve_promo_variant(&ffprobe, None, &p45_30, Some(tool_sig), "30000/1001").unwrap();
+    println!(
+        "29.97fps input (cfg 30fps 45s) -> {} (switched={})",
+        r45_29.path, r45_29.switched
+    );
+    assert_eq!(r45_29.path, p45_orig);
+    assert!(r45_29.switched);
+
+    let r20_29 =
+        resolve_promo_variant(&ffprobe, None, &p20_30, Some(tool_sig), "30000/1001").unwrap();
+    println!(
+        "29.97fps input (cfg 30fps 20s) -> {} (switched={})",
+        r20_29.path, r20_29.switched
+    );
+    assert_eq!(r20_29.path, p20_orig);
+    assert!(r20_29.switched);
 }

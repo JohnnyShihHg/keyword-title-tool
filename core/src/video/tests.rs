@@ -426,3 +426,109 @@ fn audio_waveform_peaks_normalizes_buckets() {
     assert!((peaks[1] - 1.0).abs() < 1e-6);
     assert!(audio_waveform_peaks(&[], 10).is_empty());
 }
+
+#[test]
+fn resolve_output_fps_auto_detects_30_and_2997() {
+    let mut seg30 = clip("20261217-1.mp4", 900.0);
+    seg30.signature = Some("h264|Main|1920x1080|yuv420p|30/1|aac|44100|2".into());
+    let mut promo5994 = clip("promo45.mp4", 45.0);
+    promo5994.signature = Some("h264|Main|1920x1080|yuv420p|60000/1001|aac|48000|2".into());
+    let mut promo30 = clip("promo45_30fps.mp4", 45.0);
+    promo30.signature = Some("h264|Main|1920x1080|yuv420p|30/1|aac|44100|2".into());
+    let seg2997 = clip("seg1.mp4", 900.0);
+
+    // 30fps 正片＋59.94fps promo → 自動採用 30/1
+    assert_eq!(
+        resolve_output_fps(&spec(vec![seg30.clone(), promo5994.clone()])),
+        "30/1"
+    );
+    // 29.97fps 正片＋30fps promo → 正片較長，維持 30000/1001
+    assert_eq!(
+        resolve_output_fps(&spec(vec![seg2997.clone(), promo30])),
+        "30000/1001"
+    );
+    // 兩者時長相等時維持預設 30000/1001
+    assert_eq!(
+        resolve_output_fps(&spec(vec![seg2997, seg30])),
+        "30000/1001"
+    );
+    // 只有 59.94fps 素材時維持原 spec.fps
+    assert_eq!(resolve_output_fps(&spec(vec![promo5994])), "30000/1001");
+}
+
+#[test]
+fn promo_sibling_matching_strips_only_fps_tags() {
+    assert_eq!(
+        promo_base_stem("new_關鍵PROMO會員45秒(30FPS).mp4"),
+        promo_base_stem("new_關鍵PROMO會員45秒.mp4")
+    );
+    assert_eq!(
+        promo_base_stem("關鍵PROMO超級留言20秒(30FPS).mp4"),
+        promo_base_stem("關鍵PROMO超級留言20秒.mp4")
+    );
+    assert!(is_promo_sibling(
+        "new_關鍵PROMO會員45秒.mp4",
+        "new_關鍵PROMO會員45秒(30FPS).mp4"
+    ));
+    assert!(is_promo_sibling(
+        "new_關鍵PROMO會員45秒(30FPS).mp4",
+        "new_關鍵PROMO會員45秒（29.97FPS）.mp4"
+    ));
+    assert!(is_promo_sibling(
+        "new_關鍵PROMO會員45秒.mp4",
+        "new_關鍵PROMO會員45秒_30fps.mp4"
+    ));
+    // 不同秒數、舊版或非影片檔不會混在一起
+    assert!(!is_promo_sibling(
+        "new_關鍵PROMO會員45秒.mp4",
+        "關鍵PROMO超級留言20秒(30FPS).mp4"
+    ));
+    assert!(!is_promo_sibling(
+        "new_關鍵PROMO會員45秒.mp4",
+        "new_關鍵PROMO會員45秒_舊版.mp4"
+    ));
+    assert!(!is_promo_sibling(
+        "new_關鍵PROMO會員45秒.mp4",
+        "new_關鍵PROMO會員45秒(30FPS).txt"
+    ));
+}
+
+#[test]
+fn pick_best_promo_optimizes_for_30fps_and_2997fps_inputs() {
+    let p_orig = PromoCandidate {
+        path: "C:\\promo\\new_關鍵PROMO會員45秒.mp4".into(),
+        signature: "h264|Main|1920x1080|yuv420p|60000/1001|aac|48000|2".into(),
+    };
+    let p_30 = PromoCandidate {
+        path: "C:\\promo\\new_關鍵PROMO會員45秒(30FPS).mp4".into(),
+        signature: "h264|Main|1920x1080|yuv420p|30/1|aac|44100|2".into(),
+    };
+    let p_2997 = PromoCandidate {
+        path: "C:\\promo\\new_關鍵PROMO會員45秒(29.97FPS).mp4".into(),
+        signature: "h264|Main|1920x1080|yuv420p|30000/1001|aac|48000|2".into(),
+    };
+    let two = [p_orig.clone(), p_30.clone()];
+    let three = [p_orig.clone(), p_30.clone(), p_2997.clone()];
+
+    let jianying_30_sig = "h264|Main|1920x1080|yuv420p|30/1|aac|44100|2";
+    let tool_2997_sig = "h264|Main|1920x1080|yuv420p|30000/1001|aac|48000|2";
+
+    // 輸入是剪映 30fps：就算設定選的是原版 59.94fps，仍自動改用 (30FPS) 版（規格完全吻合，可直拷）
+    assert_eq!(
+        pick_best_promo(&p_orig.path, &two, Some(jianying_30_sig), "30/1"),
+        Some(&p_30)
+    );
+    // 輸入是工具 29.97fps，資料夾只有 30fps 與 59.94fps：選 59.94fps（2:1 整數倍抽格＋原生 48kHz）
+    assert_eq!(
+        pick_best_promo(&p_30.path, &two, Some(tool_2997_sig), "30000/1001"),
+        Some(&p_orig)
+    );
+    // 若資料夾另有 (29.97FPS) 版：輸入 29.97fps 直接選 (29.97FPS) 版（規格完全吻合）
+    assert_eq!(
+        pick_best_promo(&p_30.path, &three, Some(tool_2997_sig), "30000/1001"),
+        Some(&p_2997)
+    );
+    // 還沒放入任何主體影片時，維持使用者原本設定的檔案
+    assert_eq!(pick_best_promo(&p_30.path, &two, None, ""), Some(&p_30));
+    assert_eq!(pick_best_promo(&p_orig.path, &two, None, ""), Some(&p_orig));
+}

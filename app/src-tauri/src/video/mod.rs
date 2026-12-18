@@ -7,19 +7,22 @@ pub use tools::*;
 pub(crate) use tools::{find_tool, require_tool};
 
 use base64::Engine;
-use keyword_title_core::video::{self, Encoder, ProbeInfo, RenderSpec, YtdlpLine};
+use keyword_title_core::video::{self, Encoder, ProbeInfo, PromoCandidate, RenderSpec, YtdlpLine};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tools::{FFMPEG, FFPROBE, YTDLP};
 
 /// 失敗時只保留 stderr 最後幾行，避免無限累積記憶體並聚焦最後原因
 const STDERR_TAIL_LINES: usize = 12;
+
+type ProbeCache = Mutex<HashMap<String, (u64, u64, ProbeInfo)>>;
 
 #[derive(Default)]
 pub struct VideoState {
@@ -28,6 +31,7 @@ pub struct VideoState {
     running: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     encoder: Mutex<Option<EncoderReport>>,
+    probe_cache: Arc<ProbeCache>,
 }
 
 /// 開子程序。Windows 上要加 CREATE_NO_WINDOW，否則每次呼叫 ffmpeg 都會閃一個黑色命令列視窗。
@@ -69,6 +73,141 @@ pub async fn probe_video(app: AppHandle, path: String) -> Result<ProbeInfo, Stri
     tauri::async_runtime::spawn_blocking(move || probe_sync(&ffprobe, &path))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// 依輸入素材規格從同資料夾自動挑出最適合的 promo 版本。
+#[derive(Clone, Serialize)]
+pub struct ResolvedPromo {
+    pub path: String,
+    pub info: ProbeInfo,
+    /// 與設定頁指定的路徑不同（由系統依輸入檔案自動切換）
+    pub switched: bool,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+fn probe_cached(
+    cache: Option<&ProbeCache>,
+    ffprobe: &Path,
+    path: &str,
+) -> Result<ProbeInfo, String> {
+    let stamp = file_stamp(Path::new(path));
+    if let (Some(c), Some((mtime, len))) = (cache, stamp) {
+        if let Some((cm, cl, info)) = c.lock().unwrap().get(path) {
+            if *cm == mtime && *cl == len {
+                return Ok(info.clone());
+            }
+        }
+    }
+    let info = probe_sync(ffprobe, path)?;
+    if let (Some(c), Some((mtime, len))) = (cache, stamp) {
+        c.lock()
+            .unwrap()
+            .insert(path.to_string(), (mtime, len, info.clone()));
+    }
+    Ok(info)
+}
+
+/// 掃描 `configured_path` 同資料夾內的同系列 promo（檔名只差 FPS 標記），依輸入素材規格挑出輸出最佳化的檔案。
+pub(crate) fn resolve_promo_variant(
+    ffprobe: &Path,
+    cache: Option<&ProbeCache>,
+    configured_path: &str,
+    target_sig: Option<&str>,
+    target_fps: &str,
+) -> Result<ResolvedPromo, String> {
+    let base_info = probe_cached(cache, ffprobe, configured_path)?;
+    if target_sig.is_none() && target_fps.is_empty() {
+        return Ok(ResolvedPromo {
+            path: configured_path.to_string(),
+            info: base_info,
+            switched: false,
+        });
+    }
+    let cfg = Path::new(configured_path);
+    let Some(cfg_name) = cfg.file_name().and_then(|n| n.to_str()) else {
+        return Ok(ResolvedPromo {
+            path: configured_path.to_string(),
+            info: base_info,
+            switched: false,
+        });
+    };
+    let mut probed: Vec<(String, ProbeInfo)> = vec![(configured_path.to_string(), base_info)];
+    if let Some(dir) = cfg.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !video::is_promo_sibling(cfg_name, name) {
+                    continue;
+                }
+                let p_str = p.display().to_string();
+                if p_str.eq_ignore_ascii_case(configured_path) {
+                    continue;
+                }
+                if let Ok(info) = probe_cached(cache, ffprobe, &p_str) {
+                    probed.push((p_str, info));
+                }
+            }
+        }
+    }
+    let candidates: Vec<PromoCandidate> = probed
+        .iter()
+        .map(|(p, info)| PromoCandidate {
+            path: p.clone(),
+            signature: info.copy_signature.clone(),
+        })
+        .collect();
+    let best_path = video::pick_best_promo(configured_path, &candidates, target_sig, target_fps)
+        .map(|c| c.path.as_str())
+        .unwrap_or(configured_path);
+    let (path, info) = probed
+        .into_iter()
+        .find(|(p, _)| p == best_path)
+        .unwrap_or_else(|| unreachable!("best_path always comes from probed"));
+    let switched = !path.eq_ignore_ascii_case(configured_path);
+    Ok(ResolvedPromo {
+        path,
+        info,
+        switched,
+    })
+}
+
+#[tauri::command]
+pub async fn resolve_promo(
+    app: AppHandle,
+    state: State<'_, VideoState>,
+    path: String,
+    target_signature: Option<String>,
+    target_fps: String,
+) -> Result<ResolvedPromo, String> {
+    let ffprobe = require_tool(&app, FFPROBE)?;
+    let cache = state.probe_cache.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_promo_variant(
+            &ffprobe,
+            Some(&cache),
+            &path,
+            target_signature.as_deref(),
+            &target_fps,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 回傳 data URL（`data:image/jpeg;base64,...`），失敗的那張回傳空字串。
@@ -485,6 +624,8 @@ pub struct RenderResult {
     fast: bool,
     /// 走了聰明直拷（僅重編閃白與裁切附近，其餘畫面直接複製）
     smart: bool,
+    /// 實際輸出的幀率顯示文字（例如 `"29.97"` 或 `"30"`）
+    fps: String,
 }
 
 struct RunningGuard(Arc<AtomicBool>);
@@ -498,11 +639,14 @@ impl Drop for RunningGuard {
 pub async fn render_video(
     app: AppHandle,
     state: State<'_, VideoState>,
-    spec: RenderSpec,
+    mut spec: RenderSpec,
 ) -> Result<RenderResult, String> {
     let ffmpeg = require_tool(&app, FFMPEG)?;
     let ffprobe = find_tool(&app, FFPROBE);
     let fast = video::can_copy_video(&spec);
+    if !fast {
+        spec.fps = video::resolve_output_fps(&spec);
+    }
     let total = video::output_duration(&spec);
     let output = spec.output.clone();
     if let Some(dir) = Path::new(&output).parent() {
@@ -555,11 +699,12 @@ pub async fn render_video(
                     let _ = std::fs::remove_file(&output);
                     return Err("已取消".to_string());
                 }
-                if matches!(smart_res, Ok(true)) {
+                if let Ok(Some(smart_fps)) = smart_res {
                     return Ok(RenderResult {
                         output,
                         fast: false,
                         smart: true,
+                        fps: video::pretty_fps(&smart_fps),
                     });
                 }
                 let _ = std::fs::remove_file(&output);
@@ -607,10 +752,18 @@ pub async fn render_video(
             std::fs::write(&list, video::concat_list(&spec)).map_err(|e| e.to_string())?;
             let args = video::build_copy_args(&spec, &list.display().to_string());
             run_once(&args)?;
+            let fast_fps = spec
+                .clips
+                .first()
+                .and_then(|c| c.signature.as_deref())
+                .and_then(|sig| sig.split('|').nth(4))
+                .map(video::pretty_fps)
+                .unwrap_or_else(|| video::pretty_fps(&spec.fps));
             return Ok(RenderResult {
                 output,
                 fast: true,
                 smart: false,
+                fps: fast_fps,
             });
         }
 
@@ -628,6 +781,7 @@ pub async fn render_video(
             output,
             fast: false,
             smart: false,
+            fps: video::pretty_fps(&spec.fps),
         })
     })
     .await
@@ -697,39 +851,64 @@ pub fn path_exists(path: String) -> bool {
     Path::new(&path).exists()
 }
 
+pub(super) fn detect_flash_args(
+    path: &str,
+    from: f64,
+    until: Option<f64>,
+    hwaccel: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if hwaccel {
+        args.extend(["-hwaccel".into(), "auto".into()]);
+    }
+    args.extend(["-ss".into(), format!("{from:.3}"), "-i".into(), path.into()]);
+    if let Some(limit) = until {
+        args.extend(["-t".into(), format!("{:.3}", (limit - from).max(0.0))]);
+    }
+    args.extend([
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        "scale=64:36,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
+    args
+}
+
 /// 從 `from` 秒往後找第一個閃白（給全集第三、六段自動抓切點），找到就停掉 ffmpeg。
+/// `until` 為選填上限（秒），有指定時不掃進片尾 promo 區間，避免誤抓 45 秒 promo 內的白閃轉場。
 /// 畫面縮到 64×36 只算亮度；帶子三到五分鐘，通常掃一兩分鐘就找到。
 #[tauri::command]
 pub async fn detect_flash(
     app: AppHandle,
     path: String,
     from: f64,
+    until: Option<f64>,
 ) -> Result<Option<keyword_title_core::flash::FlashCandidate>, String> {
     use keyword_title_core::flash::{FlashScanner, YavgParser};
     let ffmpeg = require_tool(&app, FFMPEG)?;
     // 取到毫秒，傳給 -ss 的和加回每格時間的是同一個數
     let from = (from.max(0.0) * 1000.0).round() / 1000.0;
+    let until = until
+        .filter(|u| u.is_finite())
+        .map(|u| (u.max(0.0) * 1000.0).round() / 1000.0);
+    if until.is_some_and(|limit| limit <= from) {
+        return Ok(None);
+    }
     tauri::async_runtime::spawn_blocking(move || {
+        let within = |cut: f64| until.is_none_or(|limit| cut <= limit);
         let run =
             |hwaccel: bool| -> Result<Option<keyword_title_core::flash::FlashCandidate>, String> {
-                let mut cmd = command(&ffmpeg);
-                cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
-                if hwaccel {
-                    cmd.args(["-hwaccel", "auto"]);
-                }
-                let mut child = cmd
-                    .args([
-                        "-ss",
-                        &format!("{from:.3}"),
-                        "-i",
-                        &path,
-                        "-an",
-                        "-sn",
-                        "-dn",
-                        "-vf",
-                    ])
-                    .arg("scale=64:36,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-")
-                    .args(["-f", "null", "-"])
+                let mut child = command(&ffmpeg)
+                    .args(detect_flash_args(&path, from, until, hwaccel))
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -741,11 +920,16 @@ pub async fn detect_flash(
                 for line in BufReader::new(child.stdout.take().unwrap()).lines() {
                     let Ok(line) = line else { break };
                     if let Some(frame) = parser.push_line(&line) {
+                        if until.is_some_and(|limit| frame.0 > limit) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Ok(scanner.finish().filter(|hit| within(hit.cut)));
+                        }
                         frames += 1;
                         if let Some(hit) = scanner.push(frame) {
                             let _ = child.kill();
                             let _ = child.wait();
-                            return Ok(Some(hit));
+                            return Ok(within(hit.cut).then_some(hit));
                         }
                     }
                 }
@@ -757,7 +941,7 @@ pub async fn detect_flash(
                 if !status.success() && frames == 0 {
                     return Err(err.trim().to_string());
                 }
-                Ok(scanner.finish())
+                Ok(scanner.finish().filter(|hit| within(hit.cut)))
             };
         // 硬體解碼較快；有些顯卡／驅動開不起來就改用 CPU
         run(true)

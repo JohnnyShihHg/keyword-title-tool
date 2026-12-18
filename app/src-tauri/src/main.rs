@@ -19,9 +19,13 @@ fn render_document(doc: DocumentInput) -> Rendered {
 
 /// 匯入之前匯出的 txt，拆回六段、時間、YT 連結和日期。
 #[tauri::command(async)]
-fn import_text_file(path: String, settings: keyword_title_core::settings::Settings) -> Result<keyword_title_core::import::ImportedDocument, String> {
+fn import_text_file(
+    path: String,
+    settings: keyword_title_core::settings::Settings,
+) -> Result<keyword_title_core::import::ImportedDocument, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("讀不到檔案：{e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| "這個檔案不是 UTF-8 文字檔（請匯入本工具「存成 txt」的檔案）".to_string())?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "這個檔案不是 UTF-8 文字檔（請匯入本工具「存成 txt」的檔案）".to_string())?;
     let doc = keyword_title_core::import::import(&text, &settings);
     if doc.segments.iter().all(|s| s.text.is_empty()) {
         return Err("這個檔案裡找不到任何一段標題，請確認是本工具匯出的 txt".into());
@@ -38,9 +42,18 @@ fn split_batch(text: String) -> Vec<String> {
 /// 另存成 txt。內容一律轉成 CRLF，跟範本（Windows 記事本）一致。
 /// dir：預設開在哪個資料夾（共用資料夾的當天資料夾），回傳存到的路徑。
 #[tauri::command]
-async fn save_text_file(app: tauri::AppHandle, date: String, content: String, dir: Option<String>) -> Result<Option<String>, String> {
+async fn save_text_file(
+    app: tauri::AppHandle,
+    date: String,
+    content: String,
+    dir: Option<String>,
+) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut dialog = app.dialog().file().set_file_name(render::file_name(&date)).add_filter("Text", &["txt"]);
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_file_name(render::file_name(&date))
+        .add_filter("Text", &["txt"]);
     if let Some(dir) = dir.filter(|d| std::path::Path::new(d).is_dir()) {
         dialog = dialog.set_directory(dir);
     }
@@ -107,9 +120,14 @@ fn batch_config() -> Option<Result<autocut::AutocutConfig, String>> {
     let args: Vec<String> = std::env::args().collect();
     let i = args.iter().position(|a| a == "--autocut-batch")?;
     Some((|| {
-        let path = args.get(i + 1).ok_or("--autocut-batch 後面要接設定檔路徑")?;
-        let text = std::fs::read_to_string(path).map_err(|e| format!("讀不到設定檔 {path}：{e}"))?;
-        let mut cfg: autocut::AutocutConfig = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("設定檔格式錯誤：{e}"))?;
+        let path = args
+            .get(i + 1)
+            .ok_or("--autocut-batch 後面要接設定檔路徑")?;
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("讀不到設定檔 {path}：{e}"))?;
+        let mut cfg: autocut::AutocutConfig =
+            serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("設定檔格式錯誤：{e}"))?;
         cfg.batch = true;
         Ok(cfg)
     })())
@@ -189,6 +207,7 @@ fn main() {
             video::tools_status,
             video::install_tools,
             video::probe_video,
+            video::resolve_promo,
             video::video_thumbnails,
             video::video_cut_strip,
             video::detect_encoder,

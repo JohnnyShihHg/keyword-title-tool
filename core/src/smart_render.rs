@@ -13,6 +13,57 @@ const COPY_MARGIN_SECS: f64 = 1.0;
 /// 找關鍵格時只讀頭尾這麼多秒（成品每 8.3 秒一個關鍵格，30 秒內一定找得到）
 pub const KEYFRAME_WINDOW_SECS: f64 = 30.0;
 
+/// 聰明直拷支援自動偵測的目標幀率（電視台 29.97fps 與剪映等 30fps）
+pub const SMART_FPS_NTSC: &str = "30000/1001";
+pub const SMART_FPS_30: &str = "30/1";
+
+/// H.264 常見 1080p level 範圍（3.0～5.2），超出時不額外強制指定 `-level`
+const MIN_H264_LEVEL: i32 = 30;
+const MAX_H264_LEVEL: i32 = 52;
+
+fn parse_rational_pair(s: &str) -> Option<(u128, u128)> {
+    let trimmed = s.trim();
+    let (n, d) = trimmed.split_once('/').unwrap_or((trimmed, "1"));
+    let (n, d): (u128, u128) = (n.parse().ok()?, d.parse().ok()?);
+    (n > 0 && d > 0).then_some((n, d))
+}
+
+/// 兩個有理數幀率是否相等（例如 `30/1` 與 `30000/1000`）
+pub fn same_fps(a: &str, b: &str) -> bool {
+    match (parse_rational_pair(a), parse_rational_pair(b)) {
+        (Some((n1, d1)), Some((n2, d2))) => n1 * d2 == n2 * d1,
+        _ => a == b,
+    }
+}
+
+/// 判斷是否為聰明直拷支援的標準幀率（29.97fps 或 30fps），並轉成標準分數寫法
+pub fn canonical_smart_fps(fps: &str) -> Option<&'static str> {
+    if same_fps(fps, SMART_FPS_NTSC) {
+        Some(SMART_FPS_NTSC)
+    } else if same_fps(fps, SMART_FPS_30) {
+        Some(SMART_FPS_30)
+    } else {
+        None
+    }
+}
+
+/// 把 ffprobe 回報的 H.264 profile 名稱轉成 ffmpeg `-profile:v` 參數
+pub fn h264_profile_flag(profile: &str) -> Option<&'static str> {
+    match profile {
+        "Main" => Some("main"),
+        "High" => Some("high"),
+        "Baseline" | "Constrained Baseline" => Some("baseline"),
+        _ => None,
+    }
+}
+
+/// 把 ffprobe 的 level 整數（例如 40 → `"4.0"`）轉成 ffmpeg `-level` 參數
+pub fn h264_level_flag(level: i32) -> Option<String> {
+    (MIN_H264_LEVEL..=MAX_H264_LEVEL)
+        .contains(&level)
+        .then(|| format!("{}.{}", level / 10, level % 10))
+}
+
 /// 一支素材的畫面資訊（app 用 ffprobe 讀）
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Media {
@@ -450,6 +501,8 @@ pub fn mux_args(list_path: &str, audio_path: &str, output: &str) -> Vec<String> 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StreamInfo {
     pub codec: String,
+    pub profile: String,
+    pub level: i32,
     pub width: u32,
     pub height: u32,
     pub pix_fmt: String,
@@ -458,6 +511,8 @@ pub struct StreamInfo {
     pub frames: u64,
     pub start: f64,
     pub encoder: String,
+    /// B-frame 重排深度（0、1、2）：重編小段必須 >= 參考值，接回複製段才不會發生 DTS 碰撞
+    pub has_b_frames: u32,
     /// SPS／PPS 的雜湊：一樣才能直接接在同一個檔裡
     pub extradata_hash: String,
     /// 色彩空間與範圍（`bt709`／`tv`；空字串＝未標註，舊版 NVENC 產出）
@@ -468,7 +523,7 @@ pub struct StreamInfo {
 pub fn stream_probe_args(path: &str) -> Vec<String> {
     let mut args = strings(&[
         "-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5", "-show_entries",
-        "stream=codec_name,width,height,pix_fmt,color_space,color_range,r_frame_rate,time_base,start_time,nb_frames,extradata_hash:stream_tags=encoder",
+        "stream=codec_name,profile,level,width,height,pix_fmt,color_space,color_range,has_b_frames,r_frame_rate,time_base,start_time,nb_frames,extradata_hash:stream_tags=encoder",
         "-of", "json",
     ]);
     args.push(path.to_string());
@@ -484,11 +539,14 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
     #[derive(Deserialize)]
     struct S {
         codec_name: Option<String>,
+        profile: Option<String>,
+        level: Option<i32>,
         width: Option<u32>,
         height: Option<u32>,
         pix_fmt: Option<String>,
         color_space: Option<String>,
         color_range: Option<String>,
+        has_b_frames: Option<u32>,
         r_frame_rate: Option<String>,
         time_base: Option<String>,
         start_time: Option<String>,
@@ -502,6 +560,8 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
     let s = root.streams.into_iter().next().ok_or("沒有畫面")?;
     Ok(StreamInfo {
         codec: s.codec_name.unwrap_or_default(),
+        profile: s.profile.unwrap_or_default(),
+        level: s.level.unwrap_or_default(),
         width: s.width.unwrap_or(0),
         height: s.height.unwrap_or(0),
         pix_fmt: s.pix_fmt.unwrap_or_default(),
@@ -510,6 +570,7 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
         frames: s.nb_frames.and_then(|n| n.parse().ok()).unwrap_or(0),
         start: s.start_time.and_then(|n| n.parse().ok()).unwrap_or(0.0),
         encoder: s.tags.get("encoder").cloned().unwrap_or_default(),
+        has_b_frames: s.has_b_frames.unwrap_or(0),
         extradata_hash: s.extradata_hash.unwrap_or_default(),
         color_space: s.color_space.unwrap_or_default(),
         color_range: s.color_range.unwrap_or_default(),
@@ -568,6 +629,63 @@ pub fn parse_keyframes(csv: &str, time_base: &str, fps: &str) -> Option<Vec<u64>
     Some(out)
 }
 
+/// 從各段素材挑出最適合當聰明直拷基準的規格與目標幀率（支援 29.97fps 與 30fps，不限編碼器來源）：
+/// 以 `(幀率, extradata_hash)` 分組累加有效長度，選總時長最長的那組；同分時優先符合 `spec.fps` 與 NVENC。
+pub fn pick_reference(spec: &RenderSpec, infos: &[StreamInfo]) -> Option<(StreamInfo, String)> {
+    if spec.clips.len() != infos.len() {
+        return None;
+    }
+    struct Group<'a> {
+        fps: &'static str,
+        hash: &'a str,
+        total_secs: f64,
+        matches_spec_fps: bool,
+        is_nvenc: bool,
+        first_idx: usize,
+    }
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for (idx, (clip, info)) in spec.clips.iter().zip(infos).enumerate() {
+        if clip.is_start_trimmed()
+            || info.codec != "h264"
+            || info.width != spec.width
+            || info.height != spec.height
+            || info.pix_fmt != "yuv420p"
+            || info.frames == 0
+            || info.extradata_hash.is_empty()
+        {
+            continue;
+        }
+        let Some(fps) = canonical_smart_fps(&info.frame_rate) else {
+            continue;
+        };
+        let dur = clip.used_duration();
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.fps == fps && g.hash == info.extradata_hash)
+        {
+            g.total_secs += dur;
+            g.is_nvenc |= info.encoder.ends_with("h264_nvenc");
+        } else {
+            groups.push(Group {
+                fps,
+                hash: &info.extradata_hash,
+                total_secs: dur,
+                matches_spec_fps: same_fps(fps, &spec.fps),
+                is_nvenc: info.encoder.ends_with("h264_nvenc"),
+                first_idx: idx,
+            });
+        }
+    }
+    let best = groups.into_iter().max_by(|a, b| {
+        a.total_secs
+            .total_cmp(&b.total_secs)
+            .then_with(|| a.matches_spec_fps.cmp(&b.matches_spec_fps))
+            .then_with(|| a.is_nvenc.cmp(&b.is_nvenc))
+            .then_with(|| b.first_idx.cmp(&a.first_idx))
+    })?;
+    Some((infos[best.first_idx].clone(), best.fps.to_string()))
+}
+
 /// 畫面規格跟 `reference` 一模一樣、而且是成品解析度、幀率，才能直接複製
 pub fn is_copyable(
     clip: &Clip,
@@ -580,11 +698,27 @@ pub fn is_copyable(
         && info.width == spec.width
         && info.height == spec.height
         && info.pix_fmt == "yuv420p"
-        && info.frame_rate == spec.fps
+        && same_fps(&info.frame_rate, &spec.fps)
         && info.frames > 0
         && !info.extradata_hash.is_empty()
         && info.extradata_hash == reference.extradata_hash
-        && info.encoder == reference.encoder
+        && info.has_b_frames == reference.has_b_frames
+}
+
+/// 重編小段的規格是否能與 `reference` 無縫直拷串接：
+/// 編碼／解析度／像素格式／幀率一致、profile 相容，且 B-frame 深度不可小於 `reference`（避免接回複製段時 DTS 碰撞）
+pub fn is_run_compatible(got: &StreamInfo, reference: &StreamInfo, fps: &str) -> bool {
+    let profile_ok = reference.profile.is_empty()
+        || got.profile.is_empty()
+        || got.profile.eq_ignore_ascii_case(&reference.profile);
+    got.frames > 0
+        && got.codec == "h264"
+        && got.width == reference.width
+        && got.height == reference.height
+        && got.pix_fmt == "yuv420p"
+        && same_fps(&got.frame_rate, fps)
+        && got.has_b_frames >= reference.has_b_frames
+        && profile_ok
 }
 
 #[cfg(test)]

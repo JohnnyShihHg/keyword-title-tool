@@ -1104,7 +1104,12 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
       lastOutputKey = renderKey;
       lastOutputStamp = Date.now();
       progress.value = 1;
-      const mode = result.fast ? "快速模式，畫面未重新編碼" : result.smart ? "聰明直拷（僅重編閃白與裁切處）" : encoderName;
+      const fpsNote = result.fps ? ` ${result.fps}fps` : "";
+      const mode = result.fast
+        ? `快速模式${fpsNote}，畫面未重新編碼`
+        : result.smart
+          ? `聰明直拷${fpsNote}（僅重編閃白與裁切處）`
+          : `${encoderName}${fpsNote}`;
       status.textContent = `✓ 完成（${mode}，花了 ${fmtTime((Date.now() - startedAt) / 1000)}）：${lastOutput}`;
       el("PreviewBtn").classList.remove("hidden");
       updatePreviewBtn();

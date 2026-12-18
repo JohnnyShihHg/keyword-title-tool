@@ -1,6 +1,6 @@
 //! 聰明直拷：有閃白或結尾裁切時只重編接點附近，其餘畫面直接複製（與影片頁共用）。
 
-use super::render::{preferred_audio_codec, run_ffmpeg, SEG_NVENC};
+use super::render::{preferred_audio_codec, run_ffmpeg};
 use super::Shared;
 use crate::video::{collect_tail, command};
 use keyword_title_core::smart_render;
@@ -17,19 +17,10 @@ use std::time::{Duration, Instant};
 /// 前面主要在等聲音編碼（約 5 分鐘）
 const SMART_MUX_SHARE: f64 = 0.1;
 
-/// 舊版（v0.6.48 以前）段落成品未標註 bt709 色彩標籤且用 p5，重編小段時比對 reference 選用
-const SEG_NVENC_LEGACY: &[&str] = &[
-    "-c:v",
-    "h264_nvenc",
-    "-preset",
-    "p5",
-    "-b:v",
-    "12M",
-    "-pix_fmt",
-    "yuv420p",
-    "-r",
-    "30000/1001",
-];
+/// 聰明直拷重編小段用的顯卡預設碼率（與本工具 SEG_NVENC 一致，確保 NVENC 段落 SPS/PPS 完全一致）
+const SMART_NVENC_BITRATE: &str = "12M";
+/// CPU 重編小段（閃白／裁切處僅數秒）用的畫質參數：比整支重編略高（18）以維持接點畫質一致
+const SMART_X264_CRF: &str = "18";
 
 pub(super) fn probe_stream(ffprobe: &Path, path: &str) -> Result<smart_render::StreamInfo, String> {
     let out = command(ffprobe)
@@ -40,13 +31,7 @@ pub(super) fn probe_stream(ffprobe: &Path, path: &str) -> Result<smart_render::S
         .map_err(|e| format!("{path}：{e}"))
 }
 
-fn smart_nvenc_args(reference: &smart_render::StreamInfo) -> Vec<String> {
-    let base: &[&str] = if reference.color_space == "bt709" {
-        &SEG_NVENC
-    } else {
-        SEG_NVENC_LEGACY
-    };
-    let mut out: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+fn push_bt709_tags(out: &mut Vec<String>, reference: &smart_render::StreamInfo) {
     if reference.color_space == "bt709" {
         out.extend(
             [
@@ -63,6 +48,76 @@ fn smart_nvenc_args(reference: &smart_render::StreamInfo) -> Vec<String> {
             .map(String::from),
         );
     }
+}
+
+/// 依參考串流的色彩、profile、B-frame 深度與目標幀率組出 NVENC 重編參數
+fn smart_nvenc_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<String> {
+    // 舊版（v0.6.48 以前）NVENC 段落未標 bt709 且用 p5，維持 p5 以對齊檔頭
+    let preset = if reference.encoder.ends_with("h264_nvenc") && reference.color_space != "bt709" {
+        "p5"
+    } else {
+        "p2"
+    };
+    let mut out: Vec<String> = [
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        preset,
+        "-b:v",
+        SMART_NVENC_BITRATE,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if let Some(profile) = smart_render::h264_profile_flag(&reference.profile) {
+        out.extend(["-profile:v".into(), profile.into()]);
+    }
+    match reference.has_b_frames {
+        0 => out.extend(["-bf".into(), "0".into()]),
+        1 => out.extend(["-bf".into(), "1".into()]),
+        _ => out.extend([
+            "-bf".into(),
+            "2".into(),
+            "-b_ref_mode".into(),
+            "middle".into(),
+        ]),
+    }
+    out.extend(["-pix_fmt".into(), "yuv420p".into(), "-r".into(), fps.into()]);
+    push_bt709_tags(&mut out, reference);
+    out
+}
+
+/// 依參考串流的 profile、level、B-frame 深度與目標幀率組出 x264 重編參數（無 NVIDIA 顯卡或顯卡不支援該 B-frame 模式時使用）
+fn smart_x264_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        SMART_X264_CRF,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if let Some(profile) = smart_render::h264_profile_flag(&reference.profile) {
+        out.extend(["-profile:v".into(), profile.into()]);
+    }
+    if let Some(level) = smart_render::h264_level_flag(reference.level) {
+        out.extend(["-level".into(), level]);
+    }
+    match reference.has_b_frames {
+        0 => out.extend(["-bf".into(), "0".into()]),
+        1 => out.extend([
+            "-bf".into(),
+            "1".into(),
+            "-x264-params".into(),
+            "b-pyramid=none".into(),
+        ]),
+        _ => out.extend(["-bf".into(), "2".into()]),
+    }
+    out.extend(["-pix_fmt".into(), "yuv420p".into(), "-r".into(), fps.into()]);
+    push_bt709_tags(&mut out, reference);
     out
 }
 
@@ -95,7 +150,7 @@ impl SmartCancel {
 }
 
 /// 給影片頁（video）共用的聰明輸出：有閃白或結尾裁切時只重編接點附近，其餘畫面直接複製。
-/// Ok(false) 表示不適用，由呼叫端退回整支重編。
+/// Ok(Some(fps)) 表示成功（回傳實際採用的幀率分數，如 `30/1` 或 `30000/1001`）；Ok(None) 表示不適用，由呼叫端退回整支重編。
 pub(crate) fn smart_render_video(
     cancel: &SmartCancel,
     ffmpeg: &Path,
@@ -103,8 +158,8 @@ pub(crate) fn smart_render_video(
     spec: &RenderSpec,
     work: &Path,
     progress: &mut dyn FnMut(f64),
-) -> Result<bool, String> {
-    let r = smart_render(
+) -> Result<Option<String>, String> {
+    let r = smart_render_with_fps(
         &|_| {},
         &cancel.0,
         (ffmpeg, ffprobe),
@@ -122,8 +177,20 @@ pub(crate) fn default_audio_codec() -> &'static str {
     preferred_audio_codec()
 }
 
-/// Ok(false)＝不適用（例如各段不是顯示卡編的），照原本整支重編；Err＝做到一半失敗
+/// Ok(false)＝不適用（例如沒有可複製的 29.97/30fps H.264 段落），照原本整支重編；Err＝做到一半失敗
 pub(super) fn smart_render(
+    log: &dyn Fn(String),
+    shared: &Shared,
+    tools: (&Path, &Path),
+    spec: &RenderSpec,
+    work: &Path,
+    is_all: bool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<bool, String> {
+    smart_render_with_fps(log, shared, tools, spec, work, is_all, progress).map(|r| r.is_some())
+}
+
+fn smart_render_with_fps(
     log: &dyn Fn(String),
     shared: &Shared,
     (ffmpeg, ffprobe): (&Path, &Path),
@@ -131,34 +198,24 @@ pub(super) fn smart_render(
     work: &Path,
     is_all: bool,
     progress: &mut dyn FnMut(f64),
-) -> Result<bool, String> {
-    if spec.encoder != Encoder::Nvenc {
-        return Ok(false);
-    }
-    let Some(fd) = smart_render::frame_secs(&spec.fps) else {
-        return Ok(false);
-    };
+) -> Result<Option<String>, String> {
     if spec.clips.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut infos = Vec::with_capacity(spec.clips.len());
     for clip in &spec.clips {
         infos.push(probe_stream(ffprobe, &clip.path)?);
     }
-    let Some(reference) = infos
-        .iter()
-        .find(|info| {
-            info.encoder.ends_with("h264_nvenc")
-                && info.codec == "h264"
-                && info.width == spec.width
-                && info.height == spec.height
-                && info.pix_fmt == "yuv420p"
-                && info.frame_rate == spec.fps
-                && !info.extradata_hash.is_empty()
-        })
-        .cloned()
-    else {
-        return Ok(false);
+    let Some((reference, effective_fps)) = smart_render::pick_reference(spec, &infos) else {
+        return Ok(None);
+    };
+    let effective_spec = RenderSpec {
+        fps: effective_fps.clone(),
+        ..spec.clone()
+    };
+    let spec = &effective_spec;
+    let Some(fd) = smart_render::frame_secs(&spec.fps) else {
+        return Ok(None);
     };
     let mut media = Vec::with_capacity(spec.clips.len());
     for (clip, info) in spec.clips.iter().zip(&infos) {
@@ -187,7 +244,7 @@ pub(super) fn smart_render(
         media.push(m);
     }
     let Some(parts) = smart_render::plan(spec, &media) else {
-        return Ok(false);
+        return Ok(None);
     };
     let _ = std::fs::remove_dir_all(work);
     std::fs::create_dir_all(work).map_err(|e| format!("無法建立 {}：{e}", work.display()))?;
@@ -315,7 +372,6 @@ pub(super) fn smart_render(
                         }
                     }
                 }
-                let mut enc = smart_nvenc_args(&reference);
                 let t = Instant::now();
                 let want = match &target {
                     Some(tg) => {
@@ -360,35 +416,58 @@ pub(super) fn smart_render(
                             ));
                         };
                         drops.insert(tg.clip, d);
-                        enc.extend(["-frames:v".to_string(), n.to_string()]);
                         Some(n as u64)
                     }
                     None => None,
                 };
-                let args = smart_render::run_args(
-                    spec,
-                    &run,
-                    run_start,
-                    &enc,
-                    &out.display().to_string(),
-                )?;
-                run_ffmpeg(shared, ffmpeg, &args, run_secs(&run), is_all, &mut |_| {
-                    progress(audio_progress())
-                })?;
+                let run_dur = run_secs(&run);
+                let out_str = out.display().to_string();
+                let mut encode_run = |use_nvenc: bool| -> Result<smart_render::StreamInfo, String> {
+                    let mut enc = if use_nvenc {
+                        smart_nvenc_args(&reference, &spec.fps)
+                    } else {
+                        smart_x264_args(&reference, &spec.fps)
+                    };
+                    if let Some(n) = want {
+                        enc.extend(["-frames:v".to_string(), n.to_string()]);
+                    }
+                    let args = smart_render::run_args(spec, &run, run_start, &enc, &out_str)?;
+                    run_ffmpeg(shared, ffmpeg, &args, run_dur, is_all, &mut |_| {
+                        progress(audio_progress())
+                    })?;
+                    let got = probe_stream(ffprobe, &out_str)?;
+                    if !smart_render::is_run_compatible(&got, &reference, &spec.fps) {
+                        return Err("重編的小段跟各段成品的編碼規格不同，接不起來".into());
+                    }
+                    if want.is_some_and(|n| n != got.frames) {
+                        return Err(format!(
+                            "重編的小段 {} 格，應該 {} 格",
+                            got.frames,
+                            want.unwrap_or(0)
+                        ));
+                    }
+                    Ok(got)
+                };
+                let got = if spec.encoder == Encoder::Nvenc {
+                    match encode_run(true) {
+                        Ok(g) => g,
+                        Err(e)
+                            if !shared.stopped() && !shared.all_cancel.load(Ordering::SeqCst) =>
+                        {
+                            log(format!(
+                                "顯卡重編接點小段不適用，改用 CPU 重編小段：{}",
+                                e.lines().last().unwrap_or("")
+                            ));
+                            encode_run(false)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    encode_run(false)?
+                };
                 t_enc += t.elapsed().as_secs_f64();
-                let got = probe_stream(ffprobe, &out.display().to_string())?;
-                if got.extradata_hash != reference.extradata_hash || got.frames == 0 {
-                    return Err("重編的小段跟各段成品的編碼規格不同，接不起來".into());
-                }
-                if want.is_some_and(|n| n != got.frames) {
-                    return Err(format!(
-                        "重編的小段 {} 格，應該 {} 格",
-                        got.frames,
-                        want.unwrap_or(0)
-                    ));
-                }
                 files.push(smart_render::ListEntry {
-                    path: out.display().to_string(),
+                    path: out_str,
                     frames: got.frames,
                     start: got.start,
                 });
@@ -459,14 +538,15 @@ pub(super) fn smart_render(
         ));
     }
     log(format!(
-        "只重編閃白附近：直接複製 {:.1} 分鐘、重新編碼 {:.0} 秒，共 {:.0} 秒\
+        "只重編閃白附近（{}fps）：直接複製 {:.1} 分鐘、重新編碼 {:.0} 秒，共 {:.0} 秒\
          （切開 {t_split:.0} 秒、重編 {t_enc:.0} 秒、再等聲音 {t_audio:.0} 秒、合成 {t_mux:.0} 秒）",
+        video::pretty_fps(&effective_fps),
         copied as f64 * fd / 60.0,
         (pos - copied) as f64 * fd,
         t_start.elapsed().as_secs_f64()
     ));
     progress(1.0);
-    Ok(true)
+    Ok(Some(effective_fps))
 }
 
 /// 做到一半出錯（或按停止）時，另外跑的聲音也要一起停

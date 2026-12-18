@@ -131,6 +131,28 @@ function acParseRanges(text) {
   return out;
 }
 
+// 閃白偵測避開片尾 promo 往前多留的緩衝秒數：45 秒 promo 起點與檔長可能差幾格，預留 1 秒避免掃進 promo 內部的轉場白閃（如第 14.8 秒）
+const FLASH_PROMO_TAIL_GUARD_SECS = 1.0;
+// 切點超過「片長 − 45 秒 promo」超過此秒數才跳警告：容許砍片尾微調 ±1 秒，避免正常微調誤報
+const PROMO_TAIL_OVERLAP_TOLERANCE_SECS = 1.5;
+
+/** 閃白偵測上限（秒）：有設定 45 秒 promo 且片長夠長時，停在片尾 promo 起點前，避免誤抓 promo 內的白閃。 */
+function flashSearchUntil(duration, promoTail) {
+  if (!(duration > 0) || !(promoTail > 0)) return null;
+  const limit = duration - promoTail - FLASH_PROMO_TAIL_GUARD_SECS;
+  return limit > 0 ? limit : null;
+}
+
+/** 切點落在片尾 45 秒 promo 內時回傳預計殘留秒數（> 容忍值），否則回傳 null。 */
+function promoTailOverlapSecs(duration, cutEnd, promoTail) {
+  if (!(duration > 0) || !(promoTail > 0)) return null;
+  const promoStart = duration - promoTail;
+  if (promoStart <= 0) return null;
+  const effectiveEnd = cutEnd ?? duration;
+  const overlap = effectiveEnd - promoStart;
+  return overlap > PROMO_TAIL_OVERLAP_TOLERANCE_SECS ? overlap : null;
+}
+
 // --- 完成提示：提示框＋提示音 ---
 // 提示音用 Web Audio 即時合成（正弦／三角波＋音量包絡），不用音效檔。每個音：[相對開始秒數, Hz, 長度秒, 波形]
 
@@ -253,14 +275,14 @@ function usedDuration(c) {
   return Math.max(0, end - start);
 }
 
-/** 素材說明只留長度：輸出一律重新編碼成 1080p 29.97，格式不用看；格式衝突由快速模式那行提示。 */
+/** 素材說明只留長度：輸出自動對齊素材幀率（29.97fps 或 30fps，預設 1080p 29.97）；格式衝突由快速模式那行提示。 */
 function describe(info) {
   const audio = info.has_audio ? "" : " · 無聲音";
   return `${fmtTime(info.duration)}${audio}`;
 }
 
-async function probe(path) {
-  if (!probeCache.has(path)) probeCache.set(path, await invoke("probe_video", { path }));
+async function probe(path, { fresh = false } = {}) {
+  if (fresh || !probeCache.has(path)) probeCache.set(path, await invoke("probe_video", { path }));
   return probeCache.get(path);
 }
 
@@ -270,8 +292,9 @@ function pickVideo() {
 
 /** 設定素材（path 為空就移除），完成後重畫兩個 panel。 */
 async function setClip(key, path, extra = {}) {
+  const { fresh = false, ...rest } = extra;
   if (!path) delete store[key];
-  else store[key] = { path, info: await probe(path), start: null, end: null, ...extra };
+  else store[key] = { path, info: await probe(path, { fresh }), start: null, end: null, ...rest };
   panels.forEach((p) => p.refresh());
   return store[key];
 }
@@ -360,9 +383,43 @@ document.querySelectorAll("[data-pick-dir]").forEach((btn) => {
   });
 });
 
-// --- Promo（檔案在設定裡指定） ---
+// --- Promo（檔案在設定裡指定；同資料夾有不同 FPS 版本時依輸入影片自動切換） ---
 
-async function refreshPromos() {
+/** 從主體影片清單算出佔時最長的規格指紋與目標幀率（供自動挑選最佳 promo 版本）。 */
+function dominantPromoTarget(clips) {
+  const bySig = new Map();
+  for (const c of clips) {
+    const sig = c?.info?.copy_signature;
+    if (!sig) continue;
+    const fps = sig.split("|")[4] || "";
+    const cur = bySig.get(sig) || { sig, fps, secs: 0 };
+    cur.secs += usedDuration(c);
+    bySig.set(sig, cur);
+  }
+  let best = null;
+  for (const g of bySig.values()) {
+    if (!best || g.secs > best.secs) best = g;
+  }
+  return best ? { targetSignature: best.sig, targetFps: best.fps } : { targetSignature: null, targetFps: "" };
+}
+
+async function resolvePromo(configuredPath, clips = []) {
+  const { targetSignature, targetFps } = dominantPromoTarget(clips);
+  const res = await invoke("resolve_promo", {
+    path: configuredPath,
+    targetSignature,
+    targetFps,
+  });
+  probeCache.set(res.path, res.info);
+  return res;
+}
+
+let promoRefreshSeq = 0;
+
+/** 依全集目前放入的段落更新 promo；若 45 秒 promo 切換了檔案（長度改變），回傳 true 讓呼叫端重算砍片尾切點。 */
+async function refreshPromos(mainClips = []) {
+  const mySeq = ++promoRefreshSeq;
+  let promo45Changed = false;
   for (const [key, secs, path] of [
     ["promo20", 20, settings.promo_20_path],
     ["promo45", 45, settings.promo_45_path],
@@ -371,16 +428,27 @@ async function refreshPromos() {
     const show = (text) => labels.forEach((l) => (l.textContent = text));
     if (!path) {
       show(`⚠ 還沒指定 ${secs} 秒 promo，請到設定選擇檔案`);
-      if (store[key]) await setClip(key, null);
+      if (store[key]) {
+        if (key === "promo45") promo45Changed = true;
+        await setClip(key, null);
+      }
       continue;
     }
     try {
-      if (store[key]?.path !== path) await setClip(key, path);
-      show(`${secs} 秒：${baseName(path)}（${fmtTime(store[key].info.duration)}）`);
+      const res = await resolvePromo(path, mainClips);
+      if (mySeq !== promoRefreshSeq) return false;
+      if (store[key]?.path !== res.path) {
+        if (key === "promo45") promo45Changed = true;
+        await setClip(key, res.path);
+      }
+      const note = res.switched ? "，自動對齊" : "";
+      show(`${secs} 秒：${baseName(res.path)}（${fmtTime(res.info.duration)}${note}）`);
     } catch (e) {
+      if (mySeq !== promoRefreshSeq) return false;
       show(`⚠ ${secs} 秒 promo：${e}`);
     }
   }
+  return promo45Changed;
 }
 
 // --- 硬體編碼偵測結果（設定頁） ---

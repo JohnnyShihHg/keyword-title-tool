@@ -71,20 +71,33 @@ function addBlock(type, at = blocks.length) {
   return b;
 }
 
+function singleMainClips() {
+  const videos = blocks.filter((b) => b.type === "video" && store[b.id]).map((b) => store[b.id]);
+  if (videos.length) return videos;
+  return blocks.filter((b) => b.type === "yt" && store[b.id]).map((b) => store[b.id]);
+}
+
 async function loadPromoBlock(b) {
   const path = promoPath(b.type);
   if (!path) {
     b.status = `⚠ 還沒指定 ${b.type === "promo20" ? 20 : 45} 秒 promo，請到設定選擇檔案`;
     await setClip(b.id, null);
-  } else if (store[b.id]?.path !== path) {
+  } else {
     try {
-      await setClip(b.id, path);
-      b.status = `${baseName(path)} · ${describe(store[b.id].info)}`;
+      const res = await resolvePromo(path, singleMainClips());
+      if (store[b.id]?.path !== res.path) await setClip(b.id, res.path);
+      b.status = `${baseName(res.path)} · ${describe(res.info)}${res.switched ? "（自動對齊）" : ""}`;
     } catch (e) {
       b.status = `⚠ ${e}`;
     }
   }
   renderBlocks();
+}
+
+async function syncSinglePromos() {
+  for (const b of blocks) {
+    if (b.type === "promo20" || b.type === "promo45") await loadPromoBlock(b);
+  }
 }
 
 async function loadFileBlock(b, path) {
@@ -95,6 +108,7 @@ async function loadFileBlock(b, path) {
     const trim = await readTrim(b);
     await setClip(b.id, path, { start: trim.start, end: trim.end });
     b.status = `${baseName(path)} · ${describe(store[b.id].info)}`;
+    await syncSinglePromos();
   } catch (e) {
     b.status = `⚠ ${e}`;
     await setClip(b.id, null);
@@ -276,10 +290,12 @@ function renderBlocks() {
               if (act === "up") moveBlock(i, i - 1);
               else if (act === "down") moveBlock(i, i + 1);
               else if (act === "remove") {
+                const removedType = b.type;
                 blocks.splice(i, 1);
                 delete store[b.id];
                 renderBlocks();
                 saveBlocks();
+                if (removedType === "video" || removedType === "yt") await syncSinglePromos();
                 single.refresh();
               } else if (act === "pick") {
                 const path = await pickVideo();
@@ -369,9 +385,9 @@ async function restoreBlocks() {
   blocks = Array.isArray(saved) && saved.length ? saved : PRESETS.basic.map((type) => ({ id: newId(), type, startText: "", endText: "" }));
   renderBlocks();
   for (const b of blocks) {
-    if (b.type === "promo20" || b.type === "promo45") await loadPromoBlock(b);
-    else if (b.path) await loadFileBlock(b, b.path);
+    if (b.type !== "promo20" && b.type !== "promo45" && b.path) await loadFileBlock(b, b.path);
   }
+  await syncSinglePromos();
 }
 
 function refreshPartOptions() {

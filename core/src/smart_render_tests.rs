@@ -584,6 +584,8 @@ fn end_trimmed_clip_copies_body_and_reencodes_tail() {
     start_trimmed.start = Some(10.0);
     let info = StreamInfo {
         codec: "h264".into(),
+        profile: "Main".into(),
+        level: 40,
         width: 1920,
         height: 1080,
         pix_fmt: "yuv420p".into(),
@@ -592,6 +594,7 @@ fn end_trimmed_clip_copies_body_and_reencodes_tail() {
         frames: 2000,
         start: 0.0,
         encoder: "Lavc61.19.101 h264_nvenc".into(),
+        has_b_frames: 0,
         extradata_hash: "MD5:aaaa".into(),
         color_space: "bt709".into(),
         color_range: "tv".into(),
@@ -603,4 +606,168 @@ fn end_trimmed_clip_copies_body_and_reencodes_tail() {
     assert!(probe
         .windows(2)
         .any(|w| w == ["-read_intervals", "%+30,20%+30"]));
+}
+
+#[test]
+fn pick_reference_auto_detects_30fps_jianying_and_2997fps_nvenc() {
+    let jianying = StreamInfo {
+        codec: "h264".into(),
+        profile: "Main".into(),
+        level: 40,
+        width: 1920,
+        height: 1080,
+        pix_fmt: "yuv420p".into(),
+        frame_rate: "30/1".into(),
+        time_base: "1/30".into(),
+        frames: 27000,
+        start: 0.0,
+        encoder: String::new(),
+        has_b_frames: 1,
+        extradata_hash: "MD5:eb4159".into(),
+        color_space: "bt709".into(),
+        color_range: "tv".into(),
+    };
+    let nvenc_2997 = StreamInfo {
+        frame_rate: "30000/1001".into(),
+        time_base: "1/30000".into(),
+        encoder: "Lavc61.19.101 h264_nvenc".into(),
+        has_b_frames: 2,
+        extradata_hash: "MD5:4b036f".into(),
+        ..jianying.clone()
+    };
+    let promo_5994 = StreamInfo {
+        frame_rate: "60000/1001".into(),
+        time_base: "1/60000".into(),
+        frames: 2700,
+        has_b_frames: 0,
+        extradata_hash: "MD5:8860db".into(),
+        color_space: String::new(),
+        ..jianying.clone()
+    };
+
+    // 剪映 30fps 分段＋原版 59.94fps promo：即使 spec.fps 預設 29.97，自動挑出 30/1 剪映檔為基準
+    let s30 = spec(vec![
+        clip("20261217-1.mp4", 27000, Join::Flash),
+        clip("20261217-2.mp4", 27000, Join::Flash),
+        clip("promo45.mp4", 1350, Join::Cut),
+    ]);
+    let (ref30, fps30) = pick_reference(
+        &s30,
+        &[jianying.clone(), jianying.clone(), promo_5994.clone()],
+    )
+    .unwrap();
+    assert_eq!(fps30, SMART_FPS_30);
+    assert_eq!(ref30.extradata_hash, "MD5:eb4159");
+    let effective_s30 = RenderSpec {
+        fps: fps30,
+        ..s30.clone()
+    };
+    assert!(is_copyable(
+        &effective_s30.clips[0],
+        &jianying,
+        &ref30,
+        &effective_s30
+    ));
+    assert!(!is_copyable(
+        &effective_s30.clips[2],
+        &promo_5994,
+        &ref30,
+        &effective_s30
+    ));
+
+    // 本工具 29.97fps 分段＋(30FPS) promo：正片總時長遠大於 promo，維持 30000/1001 基準
+    let s2997 = spec(vec![
+        clip("seg1.mp4", 27000, Join::Flash),
+        clip("promo45_30fps.mp4", 1350, Join::Cut),
+    ]);
+    let (ref2997, fps2997) =
+        pick_reference(&s2997, &[nvenc_2997.clone(), jianying.clone()]).unwrap();
+    assert_eq!(fps2997, SMART_FPS_NTSC);
+    assert_eq!(ref2997.extradata_hash, "MD5:4b036f");
+
+    // 只有 59.94fps 素材不支援聰明直拷
+    let s5994 = spec(vec![clip("promo45.mp4", 1350, Join::Cut)]);
+    assert_eq!(pick_reference(&s5994, &[promo_5994]), None);
+
+    // 開頭有裁切的片段不納入基準候選
+    let mut trimmed_first = s30.clone();
+    trimmed_first.clips[0].start = Some(5.0);
+    trimmed_first.clips[1].start = Some(5.0);
+    assert_eq!(
+        pick_reference(
+            &trimmed_first,
+            &[jianying.clone(), jianying.clone(), jianying]
+        ),
+        Some((
+            StreamInfo {
+                codec: "h264".into(),
+                profile: "Main".into(),
+                level: 40,
+                width: 1920,
+                height: 1080,
+                pix_fmt: "yuv420p".into(),
+                frame_rate: "30/1".into(),
+                time_base: "1/30".into(),
+                frames: 27000,
+                start: 0.0,
+                encoder: String::new(),
+                has_b_frames: 1,
+                extradata_hash: "MD5:eb4159".into(),
+                color_space: "bt709".into(),
+                color_range: "tv".into(),
+            },
+            SMART_FPS_30.into()
+        ))
+    );
+}
+
+#[test]
+fn run_compatibility_checks_b_frames_profile_and_fps() {
+    let json = r#"{"streams":[{"codec_name":"h264","profile":"Main","level":40,"width":1920,"height":1080,
+        "pix_fmt":"yuv420p","color_space":"bt709","color_range":"tv","has_b_frames":1,
+        "r_frame_rate":"30/1","time_base":"1/30","start_time":"0.000000","nb_frames":"1351",
+        "extradata_hash":"MD5:eb4159"}]}"#;
+    let reference = parse_stream_probe(json).unwrap();
+    assert_eq!(reference.profile, "Main");
+    assert_eq!(reference.level, 40);
+    assert_eq!(reference.has_b_frames, 1);
+    assert_eq!(h264_profile_flag(&reference.profile), Some("main"));
+    assert_eq!(h264_level_flag(reference.level), Some("4.0".into()));
+    assert!(same_fps("30/1", "30000/1000"));
+    assert_eq!(canonical_smart_fps("30000/1000"), Some(SMART_FPS_30));
+    assert_eq!(canonical_smart_fps("30000/1001"), Some(SMART_FPS_NTSC));
+    assert_eq!(canonical_smart_fps("60000/1001"), None);
+
+    // 外部編碼器（extradata_hash 不同）只要規格與 B-frame 深度相容即可無縫串接
+    let run_ok = StreamInfo {
+        frames: 300,
+        extradata_hash: "MD5:different".into(),
+        encoder: "Lavc61.19.101 h264_nvenc".into(),
+        ..reference.clone()
+    };
+    assert!(is_run_compatible(&run_ok, &reference, SMART_FPS_30));
+
+    // has_b_frames 小於參考值會在接回複製段時造成 DTS 碰撞，必須拒絕
+    let run_no_bf = StreamInfo {
+        has_b_frames: 0,
+        ..run_ok.clone()
+    };
+    assert!(!is_run_compatible(&run_no_bf, &reference, SMART_FPS_30));
+
+    // 幀率或 profile 不同不可接
+    let run_wrong_fps = StreamInfo {
+        frame_rate: SMART_FPS_NTSC.into(),
+        ..run_ok.clone()
+    };
+    assert!(!is_run_compatible(&run_wrong_fps, &reference, SMART_FPS_30));
+
+    let run_wrong_profile = StreamInfo {
+        profile: "High".into(),
+        ..run_ok
+    };
+    assert!(!is_run_compatible(
+        &run_wrong_profile,
+        &reference,
+        SMART_FPS_30
+    ));
 }

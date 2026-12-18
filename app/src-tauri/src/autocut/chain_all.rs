@@ -186,8 +186,23 @@ fn promo_like(
     secs: u32,
     seg: &Clip,
 ) -> Result<String, String> {
-    let src = promo_path(cfg, secs)?;
-    let info = probe_sync(ffprobe, src)?;
+    let configured = promo_path(cfg, secs)?;
+    let resolved = crate::video::resolve_promo_variant(
+        ffprobe,
+        None,
+        configured,
+        seg.signature.as_deref(),
+        keyword_title_core::smart_render::SMART_FPS_NTSC,
+    )?;
+    if resolved.switched {
+        let name = Path::new(&resolved.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&resolved.path);
+        shared.log(app, format!("promo {secs} 秒依正片規格自動改用：{name}"));
+    }
+    let src = resolved.path.as_str();
+    let info = resolved.info;
     let Some(want) = seg.signature.as_deref() else {
         return Ok(src.to_string());
     };
