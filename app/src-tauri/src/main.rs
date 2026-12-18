@@ -220,6 +220,7 @@ fn main() {
             video::open_video_file,
             video::parse_timecode,
             video::detect_flash,
+            video::detect_promo_tail,
             autocut::autocut_start,
             autocut::autocut_stop,
             autocut::autocut_status,

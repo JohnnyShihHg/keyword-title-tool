@@ -54,10 +54,10 @@ const full = createPanel(
       }
       return segTrim[n].manualEnd != null;
     },
-    // 正在偵測閃白的段先不要預抽膠捲條，等抓到閃白切點再抽
+    // 正在偵測閃白或對齊片尾 promo 的段先不要預抽膠捲條，等切點就緒再抽
     isReady: (item) => {
       const n = item.segment;
-      return !n || segFlash[n]?.state !== "running";
+      return !n || (segFlash[n]?.state !== "running" && segPromoTail[n]?.state !== "running");
     },
     autoOpenTrim: true,
   },
@@ -82,7 +82,10 @@ const fullMainClips = () => fullSegNums().map((n) => store[`s${n}`]).filter(Bool
 async function syncFullPromos() {
   if (!settings) return;
   const changed = await refreshPromos(fullMainClips());
-  if (changed) await applyAllSegTrims();
+  if (changed) {
+    await applyAllSegTrims();
+    detectAllSegPromoTails();
+  }
 }
 
 function usesCutAt(n) {
@@ -127,11 +130,13 @@ async function applySegTrim(n) {
       end = Math.min(t.manualEnd, duration);
     } else if (t.on) {
       const tail = promoTailSecs();
-      if (tail == null) {
+      const promo = store.promo45;
+      if (tail == null || !promo) {
         t.ok = false;
         t.error = "請先在設定指定 45 秒 promo 檔案，才知道片尾要砍多長";
       } else {
-        end = duration - tail;
+        const aligned = detectedPromoTailStart(n);
+        end = computeTailCutEnd(duration, promo.info.duration, aligned, settings?.promo_tail_adjust_secs ?? 0);
         if (!(end > 0)) {
           t.ok = false;
           t.error = `檔案只有 ${fmtPrecise(duration)}，比片尾要砍的 ${tail.toFixed(2)} 秒還短`;
@@ -143,6 +148,7 @@ async function applySegTrim(n) {
   if (row) {
     row.timeInput?.classList.toggle("invalid", !t.ok);
     const tail = promoTailSecs();
+    const aligned = clip && t.on && !usesCutAt(n) && t.manualEnd == null ? detectedPromoTailStart(n) : null;
     const overlap = clip && t.ok ? promoTailOverlapSecs(clip.info.duration, clip.end, tail) : null;
     // 左欄文字保持精簡：切點模式時間已在輸入框，只顯示錯誤或片尾 promo 重疊警告；砍片尾模式顯示切至時間
     row.trimInfo.textContent = !clip
@@ -162,7 +168,7 @@ async function applySegTrim(n) {
           ? `切點 ${fmtPrecise(clip.end ?? clip.info.duration)} 已超過片尾 promo 起點 ${fmtPrecise(clip.info.duration - tail)}，可能會殘留原本片尾約 ${overlap.toFixed(1)} 秒 promo`
           : !t.on
             ? ""
-            : `使用到 ${fmtPrecise(clip.end)}，略過尾段 ${fmtPrecise(clip.info.duration - clip.end)}`;
+            : `${aligned != null ? "已對齊片尾 promo 起點，" : ""}使用到 ${fmtPrecise(clip.end)}，略過尾段 ${fmtPrecise(clip.info.duration - clip.end)}`;
     row.trimInfo.classList.toggle("warn", (t.on && !t.ok) || overlap != null);
   }
   renderFlashUi(n);
@@ -190,6 +196,56 @@ async function applyAllSegTrims() {
 // 選「切在閃白」的段從開頭 2 分半之後找第一個閃白（帶子接 YT 的位置）。
 const FLASH_SKIP_SECS = 150; // 帶子最短約 3 分鐘，提早 30 秒開始找，剛好 3 分鐘的也不會漏
 const segFlash = {};
+const segPromoTail = {};
+
+/** 取得第 n 段已對齊且仍對應目前影片與 45 秒 promo 的起點（秒）；尚未對齊回傳 null。 */
+function detectedPromoTailStart(n) {
+  const rec = segPromoTail[n];
+  const clip = store[`s${n}`];
+  const promo = store.promo45;
+  if (!rec || rec.state !== "found" || !clip || !promo) return null;
+  return rec.clipPath === clip.path && rec.promoPath === promo.path ? rec.start : null;
+}
+
+/** 用聲音能量包絡對齊第 n 段「砍片尾」的實際 45 秒 promo 起點（避免多留約 0.1 秒 promo 殘音）。 */
+function detectSegPromoTail(n) {
+  const clip = store[`s${n}`];
+  const promo = store.promo45;
+  if (!clip || !promo || usesCutAt(n) || !segTrim[n]?.on) return null;
+  if (!clip.info.has_audio || !promo.info.has_audio) return null;
+  const prev = segPromoTail[n];
+  if (prev && prev.clipPath === clip.path && prev.promoPath === promo.path) {
+    return prev.promise || null;
+  }
+  const rec = { state: "running", clipPath: clip.path, promoPath: promo.path, start: null, promise: null };
+  segPromoTail[n] = rec;
+  rec.promise = (async () => {
+    try {
+      const hit = await invoke("detect_promo_tail", {
+        path: clip.path,
+        clipDuration: clip.info.duration,
+        promoPath: promo.path,
+        promoDuration: promo.info.duration,
+      });
+      if (store[`s${n}`] !== clip || store.promo45?.path !== promo.path || segPromoTail[n] !== rec) return;
+      rec.state = hit ? "found" : "none";
+      rec.start = hit ? hit.start : null;
+    } catch (e) {
+      if (segPromoTail[n] !== rec) return;
+      console.error("片尾 promo 起點對齊失敗", e);
+      rec.state = "none";
+      rec.start = null;
+    }
+    await applySegTrim(n);
+  })();
+  return rec.promise;
+}
+
+function detectAllSegPromoTails() {
+  for (const n of fullSegNums()) {
+    if (store[`s${n}`] && !usesCutAt(n) && segTrim[n]?.on) detectSegPromoTail(n);
+  }
+}
 
 function renderFlashUi(n) {
   const box = segRows[n]?.flashBox;
@@ -272,30 +328,6 @@ function useFlashCandidate(n, i) {
   return applySegTrim(n);
 }
 
-// 放入影片後：每段都放好、選「切在閃白」的段都抓到閃白，才問要不要開始轉檔（11/07）。
-let flashAnnounce = false;
-
-async function announceFlashDone() {
-  if (!flashAnnounce) return;
-  const all = fullSegNums();
-  if (all.some((n) => !store[`s${n}`])) return;
-  const segs = all.filter((n) => segTrim[n].on && usesCutAt(n));
-  if (segs.some((n) => segFlash[n]?.state !== "found")) return;
-  if (promoOverlapWarnings().length) return;
-  flashAnnounce = false;
-  const where = segs.map((n) => `第${segName(n)}段 ${fmtPrecise(store[`s${n}`]?.end ?? segTrim[n].auto?.end ?? 0)}`).join("、");
-  const go = await showNotice({
-    title: segs.length ? `${segName(all.length)}段都放好了，閃白判斷完成` : `${segName(all.length)}段都放好了`,
-    message: segs.length ? `${where}，請問開始轉檔嗎？` : "請問開始轉檔嗎？",
-    okText: "開始轉檔",
-    cancelText: "稍後",
-    input: { label: "輸出檔名", value: $("fullName").value.trim() || fullDefaultName() },
-  });
-  if (!go) return;
-  $("fullName").value = go.value || fullDefaultName();
-  $("fullRenderBtn").click();
-}
-
 /** 從 from 秒往後找第一個閃白（沒給則從 2 分半之後找，片子太短從頭）；next：接著目前往後找。 */
 async function detectSegFlash(n, { from, next = false } = {}) {
   const clip = store[`s${n}`];
@@ -317,7 +349,6 @@ async function detectSegFlash(n, { from, next = false } = {}) {
     if (hit && (until == null || hit.cut <= until)) {
       f.list.push(hit);
       await useFlashCandidate(n, f.list.length - 1);
-      if (!next) announceFlashDone();
       return;
     }
     f.state = "none";
@@ -348,6 +379,7 @@ async function loadSegment(n, path) {
   segTrim[n].auto = null;
   segTrim[n].manualEnd = null;
   delete segFlash[n];
+  delete segPromoTail[n];
   if (row.timeInput) row.timeInput.value = "";
   try {
     const c = await setClip(`s${n}`, path, { fresh: true });
@@ -360,10 +392,8 @@ async function loadSegment(n, path) {
   }
   await applySegTrim(n);
   renderFlashUi(n);
-  flashAnnounce = true;
-  // 只砍片尾的段不用抓閃白：放好就看看每段是不是到齊了
   if (usesCutAt(n) && segTrim[n].on) detectSegFlash(n);
-  else announceFlashDone();
+  else if (!usesCutAt(n) && segTrim[n].on) detectSegPromoTail(n);
 }
 
 /** 全集第 n 段的那一列 */
@@ -440,6 +470,7 @@ function makeFullSegRow(n) {
     cutAtBox.classList.toggle("hidden", !usesCutAt(n) || !segTrim[n].on);
     applySegTrim(n);
     if (usesCutAt(n) && segTrim[n].on && !segFlash[n] && !segTrim[n].text) detectSegFlash(n);
+    else if (!usesCutAt(n) && segTrim[n].on) detectSegPromoTail(n);
     renderFlashUi(n);
   };
   onBox.addEventListener("change", () => {
@@ -475,6 +506,7 @@ function syncFullSegRows(count, { refresh = true } = {}) {
     delete segRows[n];
     delete segTrim[n];
     delete segFlash[n];
+    delete segPromoTail[n];
     delete store[`s${n}`];
   }
   if (refresh) full.refresh();
@@ -487,6 +519,7 @@ async function clearFullSegments() {
   for (const n of fullSegNums()) {
     delete store[`s${n}`];
     delete segFlash[n];
+    delete segPromoTail[n];
     segTrim[n] = newSegTrim(n);
     const row = segRows[n];
     row.info.textContent = "點此選擇影片…";
@@ -500,7 +533,6 @@ async function clearFullSegments() {
     row.el.querySelectorAll(".seg-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === segTrim[n].mode));
     renderFlashUi(n);
   }
-  flashAnnounce = false;
   $("fullStatus").textContent = "";
   $("chapterInfo").textContent = "時間點＝閃白結束、該段完全出現的那一秒";
   await syncFullPromos();
@@ -677,6 +709,10 @@ $("fullRenderBtn").addEventListener("click", () =>
     if (!fullSegNums().some((n) => store[`s${n}`])) return "請至少選擇一段影片";
     if (!store.promo20) return "請先在設定指定 20 秒 promo 檔案";
     if (!store.promo45) return "請先在設定指定 45 秒 promo 檔案";
+    // 若使用者一放進影片立刻按輸出，等片尾 promo 起點對齊（約半秒內）完成再送出切點
+    await Promise.all(
+      fullSegNums().map((n) => (segPromoTail[n]?.state === "running" ? segPromoTail[n].promise : null)),
+    );
     for (const n of fullSegNums()) {
       const t = segTrim[n];
       if (store[`s${n}`] && t.on && !t.ok) return `第${segName(n)}段砍掉片尾：${t.error}`;
@@ -721,8 +757,9 @@ document.querySelectorAll(".pick-out-dir").forEach((btn) =>
 window.onSettingsChanged = async () => {
   if (!settings) return;
   refreshOutDir();
-  await refreshPromos(fullMainClips());
+  const changed = await refreshPromos(fullMainClips());
   await applyAllSegTrims();
+  if (changed) detectAllSegPromoTails();
   await syncSinglePromos();
   // 沒自己改過音量的影片積木跟著設定頁的預設走
   renderBlocks();

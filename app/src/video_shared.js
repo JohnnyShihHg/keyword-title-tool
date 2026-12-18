@@ -159,6 +159,17 @@ function promoTailOverlapSecs(duration, cutEnd, promoTail) {
   return overlap > PROMO_TAIL_OVERLAP_TOLERANCE_SECS ? overlap : null;
 }
 
+/** 算出「砍片尾」模式的切點（秒）：有對齊到實際 promo 起點時以起點減微調秒數為準，否則回退為片長減 promo 長度與微調。 */
+function computeTailCutEnd(duration, promoDuration, detectedPromoStart, adjustSecs = 0) {
+  if (!(duration > 0) || !(promoDuration > 0)) return null;
+  const adj = Number.isFinite(adjustSecs) ? adjustSecs : 0;
+  if (detectedPromoStart != null && Number.isFinite(detectedPromoStart)) {
+    return Math.min(duration, Math.max(0, detectedPromoStart - adj));
+  }
+  const tail = Math.max(0, promoDuration + adj);
+  return Math.min(duration, duration - tail);
+}
+
 /** 算出「播放這個接點（前後各 previewSecs 秒）」的兩段播法與閃白半長。 */
 function buildCutPreviewPlan({
   startA = 0,

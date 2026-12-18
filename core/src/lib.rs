@@ -8,6 +8,7 @@ pub mod flash;
 pub mod fullwidth;
 pub mod import;
 pub mod parse;
+pub mod promo_tail;
 pub mod render;
 pub mod settings;
 pub mod smart_render;

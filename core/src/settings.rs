@@ -35,7 +35,7 @@ pub struct Settings {
     /// 全集「砍掉片尾」的微調秒數。第一、二、四、五段砍掉的長度＝45 秒 promo 檔的實際長度＋這個值
     /// （正數多砍、負數少砍）。
     pub promo_tail_adjust_secs: f64,
-    /// 閃白判斷完成、轉檔完成時跳出提示框
+    /// 轉檔完成時跳出提示框
     pub notify_popup: bool,
     /// 提示框出現時播提示音
     pub notify_sound: bool,

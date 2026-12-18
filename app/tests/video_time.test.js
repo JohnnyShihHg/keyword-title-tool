@@ -82,6 +82,18 @@ test("切點落在片尾 45 秒 promo 內會回報預計殘留秒數，正常砍
   assert.equal(promoTailOverlapSecs(991.84, 286.0, tail), null);
 });
 
+test("砍片尾切點優先採用聲音對齊到的 promo 起點，並套用微調秒數；沒對到時回退相減", () => {
+  const { computeTailCutEnd } = loadTimeFns();
+  // 重現 20261217-2：片長 1114.42s、promo 45.047s，實際 promo 從 1069.283s 開始（比相減提早 90ms）
+  assert.ok(Math.abs(computeTailCutEnd(1114.42, 45.047, 1069.283, 0) - 1069.283) < 1e-6);
+  // 設定額外微調 +0.05s（正數多剪）、-0.05s（負數少剪）都照樣套用在起點上
+  assert.ok(Math.abs(computeTailCutEnd(1114.42, 45.047, 1069.283, 0.05) - 1069.233) < 1e-6);
+  assert.ok(Math.abs(computeTailCutEnd(1114.42, 45.047, 1069.283, -0.05) - 1069.333) < 1e-6);
+  // 未偵測到（null）時回退為片長 − (promo 長 + 微調)
+  assert.ok(Math.abs(computeTailCutEnd(1114.42, 45.047, null, 0) - (1114.42 - 45.047)) < 1e-6);
+  assert.ok(Math.abs(computeTailCutEnd(1114.42, 45.047, null, 0.12) - (1114.42 - 45.167)) < 1e-6);
+});
+
 test("上半切點播放計畫：正確計算前後 3 秒範圍、無縫切換至下一段、閃白不透明度與片尾停止", () => {
   const { buildCutPreviewPlan, cutPreviewFlashOpacity, cutPreviewPhaseAction } = loadTimeFns();
 

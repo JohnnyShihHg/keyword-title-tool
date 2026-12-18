@@ -23,6 +23,7 @@ use tools::{FFMPEG, FFPROBE, YTDLP};
 const STDERR_TAIL_LINES: usize = 12;
 
 type ProbeCache = Mutex<HashMap<String, (u64, u64, ProbeInfo)>>;
+type PromoEnvCache = Mutex<HashMap<String, (u64, u64, Vec<f64>)>>;
 
 #[derive(Default)]
 pub struct VideoState {
@@ -32,6 +33,7 @@ pub struct VideoState {
     cancelled: Arc<AtomicBool>,
     encoder: Mutex<Option<EncoderReport>>,
     probe_cache: Arc<ProbeCache>,
+    promo_env_cache: Arc<PromoEnvCache>,
 }
 
 /// 開子程序。Windows 上要加 CREATE_NO_WINDOW，否則每次呼叫 ffmpeg 都會閃一個黑色命令列視窗。
@@ -963,6 +965,74 @@ pub async fn detect_flash(
         run(true)
             .or_else(|_| run(false))
             .map_err(|e| format!("偵測閃白失敗：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn decode_pcm_envelope(
+    ffmpeg: &Path,
+    path: &str,
+    start: f64,
+    dur: f64,
+) -> Result<Vec<f64>, String> {
+    let out = command(ffmpeg)
+        .args(keyword_title_core::promo_tail::pcm_args(path, start, dur))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "擷取音訊失敗：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(keyword_title_core::promo_tail::log_rms_envelope(
+        &out.stdout,
+    ))
+}
+
+/// 比對片尾最後幾秒與 45 秒 promo 開頭的聲音能量包絡，對齊實際 promo 起點（給全集「砍片尾」段防殘音用）。
+#[tauri::command]
+pub async fn detect_promo_tail(
+    app: AppHandle,
+    state: State<'_, VideoState>,
+    path: String,
+    clip_duration: f64,
+    promo_path: String,
+    promo_duration: f64,
+) -> Result<Option<keyword_title_core::promo_tail::PromoTailMatch>, String> {
+    use keyword_title_core::promo_tail::{find_promo_start, search_window, PROMO_TEMPLATE_SECS};
+    let Some((window_start, window_dur)) = search_window(clip_duration, promo_duration) else {
+        return Ok(None);
+    };
+    let ffmpeg = require_tool(&app, FFMPEG)?;
+    let cache = state.promo_env_cache.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let stamp = file_stamp(Path::new(&promo_path));
+        let promo_env = if let Some((m, s)) = stamp {
+            let hit = cache
+                .lock()
+                .unwrap()
+                .get(&promo_path)
+                .filter(|(cm, cs, _)| *cm == m && *cs == s)
+                .map(|(_, _, env)| env.clone());
+            match hit {
+                Some(env) => env,
+                None => {
+                    let env = decode_pcm_envelope(&ffmpeg, &promo_path, 0.0, PROMO_TEMPLATE_SECS)?;
+                    cache
+                        .lock()
+                        .unwrap()
+                        .insert(promo_path.clone(), (m, s, env.clone()));
+                    env
+                }
+            }
+        } else {
+            decode_pcm_envelope(&ffmpeg, &promo_path, 0.0, PROMO_TEMPLATE_SECS)?
+        };
+        let clip_env = decode_pcm_envelope(&ffmpeg, &path, window_start, window_dur)?;
+        Ok(find_promo_start(&clip_env, &promo_env, window_start))
     })
     .await
     .map_err(|e| e.to_string())?
