@@ -180,6 +180,43 @@ mod unit_tests {
     }
 
     #[test]
+    fn master_files_prefers_revised_suffix_over_base() {
+        let root = std::env::temp_dir().join(format!("ktt-master-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [
+            "CM22OK-1218-4973-01.MXF",
+            "CM22OK-1218-4973-01N.MXF",
+            "CM22OK-1218-4973-02.MXF",
+            "CM22OK-1218-4973-02NEW.MXF",
+            "CM22OK-1218-4973-03.MXF",
+            "CM22OK-1218-4973-04.MXF",
+            "CM22OK-1218-4973-04_2.MXF",
+            "CM23OK-1218-4973-1.MXF",
+            "CM23OK-1218-4973-10.MXF",
+        ] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let got: Vec<String> = master_files(&root, "1218")
+            .into_iter()
+            .map(|f| f.0)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "CM22OK-1218-4973-01N.MXF",
+                "CM22OK-1218-4973-02NEW.MXF",
+                "CM22OK-1218-4973-03.MXF",
+                "CM22OK-1218-4973-04.MXF",
+                "CM22OK-1218-4973-04_2.MXF",
+                "CM23OK-1218-4973-1.MXF",
+                "CM23OK-1218-4973-10.MXF",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn master_final_settled_waits_for_unscanned_or_recent_masters() {
         let m03 = "CM23OK-1210-4971-03.MXF";
         let m04 = "CM23OK-1210-4971-04.MXF";
@@ -280,6 +317,12 @@ mod unit_tests {
                    [in#0 @ 000001e0d3e610c0] Error opening input: Invalid data found when processing input\n\
                    Error opening input file \\\\server\\share\\split001.mp4.";
         assert!(still_recording_error(err));
+        assert!(still_recording_error(
+            "掃描失敗：Error opening input file \\\\server\\share\\CM22OK-1218-4973-01N.MXF: Permission denied"
+        ));
+        assert!(still_recording_error(
+            "掃描失敗：Invalid data found when processing input"
+        ));
         assert!(!still_recording_error(
             "掃描失敗：No such file or directory"
         ));

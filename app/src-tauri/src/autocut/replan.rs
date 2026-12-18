@@ -342,6 +342,8 @@ impl Watcher {
                         break;
                     }
                 }
+                // AI 延伸後前後兩段遮罩間若只剩 ≤ MICRO_GAP_SECS 的短縫（轉場／甩鏡閃現），順手補起來
+                *masks = plan::fill_micro_gaps(&frames, masks);
             }
             if asked > 0 {
                 self.shared.stages.lock().unwrap().push(StageInfo {

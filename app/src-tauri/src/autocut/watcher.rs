@@ -285,6 +285,13 @@ impl Watcher {
                 .get(k)
                 .is_some_and(|s| &s.name == name && s.size == *size);
             if !have {
+                // 前面的檔被換成新版（例如 -01.MXF → -01N.MXF）：清掉該位置之後的 Logo 對齊與 AI 格號快取，避免套到舊檔格號
+                if k < self.scanned.len() {
+                    let off: usize = self.scanned[..k].iter().map(|s| s.frames.len()).sum();
+                    self.refined.clear();
+                    self.bar_edges.clear();
+                    self.drop_ai_cache_from(off);
+                }
                 self.scanned.truncate(k);
                 *self.shared.files.lock().unwrap() = statuses
                     .iter()
@@ -299,14 +306,15 @@ impl Watcher {
                 let local_path = self.mxf_cache.get_or_fetch(&self.app, name, path, *size);
                 match self.scan(name, &local_path, *size) {
                     Ok(s) => self.scanned.push(s),
-                    // 最後一個檔其實還在錄（moov atom not found）：重等大小穩定再掃
+                    // 最後一個檔（或任一母帶）其實還在錄／還在匯出：重等大小穩定再掃
                     Err(e)
-                        if k + 1 == files.len()
+                        if wait_stable(k + 1 == files.len(), path)
                             && !self.cfg.batch
                             && !self.shared.stopped()
                             && still_recording_error(&e) =>
                     {
                         self.sizes.remove(name);
+                        self.mxf_cache.clear_failed(name);
                         statuses.push(FileStatus {
                             name: name.clone(),
                             state: "recording",
@@ -500,6 +508,25 @@ impl Watcher {
         Ok(())
     }
 
+    /// 檔序前面有檔被換成新版（如 -01.MXF → -01N.MXF）時，丟掉格號 ≥ `from_frame` 的 AI 快取並重寫 ai.tsv
+    fn drop_ai_cache_from(&mut self, from_frame: usize) {
+        let before = self.ai_cache.len();
+        self.ai_cache.retain(|k, _| {
+            k.split('|')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_none_or(|start| start < from_frame)
+        });
+        if self.ai_cache.len() == before {
+            return;
+        }
+        let path = self.work.join("ai.tsv");
+        let _ = std::fs::remove_file(&path);
+        for (k, (same, note)) in &self.ai_cache {
+            gemini::append_cache(&path, k, *same, note);
+        }
+    }
+
     fn load_titles(&mut self) -> Result<(), String> {
         let text = match &self.cfg.titles {
             TitlesSource::Text(_) => self.shared.titles_text.lock().unwrap().clone(),
@@ -552,9 +579,18 @@ pub(super) fn wait_stable(last: bool, path: &Path) -> bool {
     last || is_master(path)
 }
 
-/// ffmpeg 讀不到 mp4 的索引（moov）：錄影中的檔要錄完才會寫索引
+/// 還在錄影或母帶仍在匯出（被鎖住／檔頭尾未寫完）的 ffmpeg 錯誤：改回「錄製中」重等穩定
 pub(super) fn still_recording_error(err: &str) -> bool {
-    err.contains("moov atom not found")
+    [
+        "moov atom not found",
+        "Permission denied",
+        "Invalid data found when processing input",
+        "End of file",
+        "Resource temporarily unavailable",
+        "could not find codec parameters",
+    ]
+    .iter()
+    .any(|pat| err.contains(pat))
 }
 
 pub(super) fn is_output_name(name: &str) -> bool {

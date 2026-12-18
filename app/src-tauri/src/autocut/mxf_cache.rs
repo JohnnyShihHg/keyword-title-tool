@@ -19,9 +19,36 @@ pub(super) fn master_of_day(name: &str, date: &str) -> bool {
     date.is_empty() || name.contains(&format!("-{date}-"))
 }
 
-/// 監看資料夾（和往下 MASTER_DEPTH 層）裡這天的母帶，依檔名排序（CM22… 在 CM23… 前面、-01 在 -02 前面）
+/// 解析母帶檔名的基礎編號與修訂後綴：
+/// 例如 `CM22OK-1218-4973-01.MXF` → `("CM22OK-1218-4973-01", "")`、
+/// `CM22OK-1218-4973-01N.MXF` → `("CM22OK-1218-4973-01", "N")`、
+/// `CM22OK-1218-4973-01NEW.MXF` → `("CM22OK-1218-4973-01", "NEW")`。
+/// 後綴第一個字必須是文字（非數字、非 `-`/`_`/空白，避免把 `-1` 跟 `-10` 或 `-01` 跟 `-01_2` 當成同一版）。
+pub(super) fn master_revision_key(name: &str) -> Option<(String, String)> {
+    let stem = Path::new(name).file_stem()?.to_str()?;
+    let (prefix, tail) = stem.rsplit_once('-')?;
+    let digits = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let (num, suffix) = tail.split_at(digits);
+    if !suffix.is_empty() {
+        let first = suffix.chars().next()?;
+        if first.is_ascii_digit() || matches!(first, '-' | '_' | ' ' | '.') {
+            return None;
+        }
+    }
+    Some((
+        format!("{prefix}-{num}").to_ascii_uppercase(),
+        suffix.to_string(),
+    ))
+}
+
+/// 監看資料夾（和往下 MASTER_DEPTH 層）裡這天的母帶，依檔名排序（CM22… 在 CM23… 前面、-01 在 -02 前面）。
+/// 同一個基礎編號同時有原版與加字修訂版（例如 `-01.MXF` 與 `-01N.MXF`）時，自動只留修訂版（多版留最新修改者），
+/// 避免把舊版跟重出版接成 60 分鐘同一段。
 pub(super) fn master_files(dir: &Path, date: &str) -> Vec<(String, PathBuf, u64)> {
-    let mut out = Vec::new();
+    let mut raw = Vec::new();
     let mut dirs = vec![(dir.to_path_buf(), 0)];
     while let Some((d, depth)) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -30,12 +57,41 @@ pub(super) fn master_files(dir: &Path, date: &str) -> Vec<(String, PathBuf, u64)
             match e.file_type() {
                 Ok(t) if t.is_dir() && depth < MASTER_DEPTH => dirs.push((p, depth + 1)),
                 Ok(t) if t.is_file() && is_master(&p) && master_of_day(&name, date) => {
-                    out.push((name, p, e.metadata().map_or(0, |m| m.len())));
+                    let meta = e.metadata().ok();
+                    let size = meta.as_ref().map_or(0, |m| m.len());
+                    let mtime = meta.and_then(|m| m.modified().ok());
+                    raw.push((name, p, size, mtime));
                 }
                 _ => {}
             }
         }
     }
+    let mut by_key: HashMap<String, (String, PathBuf, u64, Option<std::time::SystemTime>, String)> =
+        HashMap::new();
+    let mut out = Vec::new();
+    for (name, p, size, mtime) in raw {
+        let Some((key, suffix)) = master_revision_key(&name) else {
+            out.push((name, p, size));
+            continue;
+        };
+        let replace = match by_key.get(&key) {
+            None => true,
+            Some(cur) => {
+                let new_rev = !suffix.is_empty();
+                let cur_rev = !cur.4.is_empty();
+                if new_rev != cur_rev {
+                    new_rev
+                } else {
+                    (mtime, suffix.as_str(), name.as_str())
+                        > (cur.3, cur.4.as_str(), cur.0.as_str())
+                }
+            }
+        };
+        if replace {
+            by_key.insert(key, (name, p, size, mtime, suffix));
+        }
+    }
+    out.extend(by_key.into_values().map(|(n, p, s, _, _)| (n, p, s)));
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -89,6 +145,12 @@ impl MxfCache {
 
     fn should_cache(&self, path: &Path) -> bool {
         self.enabled && is_master(path) && on_network(path)
+    }
+
+    pub(super) fn clear_failed(&self, name: &str) {
+        if let Ok(mut st) = self.state.0.lock() {
+            st.failed.remove(name);
+        }
     }
 
     pub(super) fn prefetch(&self, files: &[(String, PathBuf, u64)]) {

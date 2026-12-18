@@ -16,6 +16,8 @@ pub const SCENE_MIN_SECS: f64 = 0.3;
 pub const SCENE_NOTE: &str = "AI 接上相鄰鏡頭（同一場畫面）";
 /// 相鄰鏡頭過半格讀得到別的兩行來源字＝別支素材，不問 AI、不接
 pub const SCENE_OTHER_LABEL_SHARE: f64 = 0.5;
+/// 無來源字的遮罩本身偶爾誤讀到兩行字的比例上限（低於此值＝確實沒來源字，切到有兩行來源字的鏡頭不接）
+pub const SCENE_NO_LABEL_MAX_SHARE: f64 = 0.15;
 
 /// 空檔最長幾秒還問 AI（太長多半中間換了別的內容）
 pub const AI_GAP_MAX_SECS: f64 = 60.0;
@@ -68,7 +70,10 @@ pub fn ai_candidates(
                 && template_of(m1.still) == template_of(m2.still)
                 && !generic(m1.still));
         let gap = m2.start.saturating_sub(m1.end);
+        // 空檔補判只比右上角來源字；兩邊靜圖都沒有來源字時問了必定讀空字串，跳過交給相鄰鏡頭看整張畫面
+        let has_label = template_of(m1.still).is_some() || template_of(m2.still).is_some();
         if !same_source
+            || !has_label
             || m1.layout != m2.layout
             || gap == 0
             || gap as f64 > AI_GAP_MAX_SECS * FPS
@@ -191,16 +196,25 @@ pub fn ai_candidates(
             let g = &frames[a..b];
             let same_layout = mostly(g, |f| f.layout == m.layout, 9, 10);
             let program = mostly(g, |f| f.program, 9, 10);
-            let other_label = set.stills[m.still]
-                .template
-                .filter(|&t| !set.templates[t].generic)
-                .is_some_and(|t| {
+            let other_label = match set.stills[m.still].template {
+                Some(t) if !set.templates[t].generic => {
                     let other = g
                         .iter()
                         .filter(|f| f.label_lines >= 2 && !matches_label(f, set, t, SHOT_LABEL_IOU))
                         .count();
                     other as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
-                });
+                }
+                // 靜圖無來源字、且原遮罩片段本身幾乎沒有兩行來源字，卻切到有清楚兩行來源字的新鏡頭＝別支素材（12/18 尾段多遮 5 秒）
+                None => {
+                    let mf = &frames[m.start.min(frames.len())..m.end.min(frames.len())];
+                    let m_labeled = mf.iter().filter(|f| f.label_lines >= 2).count();
+                    let m_unlabeled = !mf.is_empty()
+                        && (m_labeled as f64) < mf.len() as f64 * SCENE_NO_LABEL_MAX_SHARE;
+                    let g_labeled = g.iter().filter(|f| f.label_lines >= 2).count();
+                    m_unlabeled && g_labeled as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
+                }
+                Some(_) => false,
+            };
             if same_layout && program && !other_label {
                 out.push(AiCandidate {
                     start: a,

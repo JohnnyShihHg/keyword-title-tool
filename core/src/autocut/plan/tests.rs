@@ -1516,3 +1516,157 @@ fn labeled_still_requires_stronger_sim_or_label_match() {
     set.stills[0].template = None;
     assert_eq!(plan_masks(&frames, &set, (0, frames.len())).len(), 1);
 }
+
+/// 12/18 第 1 段 17:09：靜圖 #1 命中 0.999（7 格），靜圖 #0 全程沒命中（最高 0.72）卻靠整段平均分高搶走遮罩 → 只能從真的命中的靜圖裡挑
+#[test]
+fn sim_match_picks_only_from_hitting_stills() {
+    let mut set = one_still_set();
+    set.stills[0].template = None;
+    let mut s1 = set.stills[0].clone();
+    s1.name = "parking.jpg".into();
+    s1.path = "/parking.jpg".into();
+    set.stills.push(s1);
+    let fps = FPS as usize;
+    let mut frames: Vec<FrameInfo> = (0..10 * fps)
+        .map(|_| {
+            let mut f = frame(true);
+            // #0 整段都不算像（0.45），#1 平常只有 0.25
+            f.sims = vec![0.45, 0.25];
+            f
+        })
+        .collect();
+    frames[2 * fps].cut_diff = 60.0;
+    frames[7 * fps].cut_diff = 60.0;
+    // 只有 #1 在其中 8 格真的命中（0.99），#0 從沒達標
+    for f in &mut frames[4 * fps..4 * fps + 8] {
+        f.sims = vec![0.70, 0.99];
+    }
+    let m = plan_masks(&frames, &set, (0, frames.len()));
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(
+        m[0].still, 1,
+        "沒達標（hits=0）的靜圖不可靠整段平均分搶走已命中靜圖"
+    );
+}
+
+/// 12/18 第 1 段 17:55：無來源字的停車場遮罩切到有兩行來源字「翻攝網路／美國警察壓制嫌犯」的新鏡頭 → 不問 AI、不接
+#[test]
+fn unlabeled_mask_does_not_extend_into_two_line_labeled_shot() {
+    let mut set = one_still_set();
+    set.stills[0].template = None;
+    let fps = FPS as usize;
+    let mut frames: Vec<FrameInfo> = (0..40 * fps).map(|_| frame(true)).collect();
+    for k in [10, 20, 25] {
+        frames[k * fps].cut_diff = 60.0;
+    }
+    // 20–25 秒是另一支帶兩行來源字的素材（92% 格讀得到兩行）
+    for f in &mut frames[20 * fps..25 * fps] {
+        f.label_lines = 2;
+    }
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let masks = vec![mask(10, 20, Layout::Full, 0)];
+    let scenes: Vec<(usize, usize)> = ai_candidates(&frames, &set, &seg, &masks)
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Scene)
+        .map(|c| (c.start / fps, c.end / fps))
+        .collect();
+    assert!(
+        !scenes.contains(&(20, 25)),
+        "應擋掉有兩行來源字的新鏡頭：{scenes:?}"
+    );
+
+    // 若原遮罩本身也有不少兩行來源字（只是截圖剛好沒拍到字）→ 不擋，照常問 AI
+    for f in &mut frames[10 * fps..15 * fps] {
+        f.label_lines = 2;
+    }
+    let scenes2: Vec<(usize, usize)> = ai_candidates(&frames, &set, &seg, &masks)
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Scene)
+        .map(|c| (c.start / fps, c.end / fps))
+        .collect();
+    assert!(
+        scenes2.contains(&(20, 25)),
+        "原遮罩本身有兩行來源字時照常問：{scenes2:?}"
+    );
+}
+
+/// 12/18 第 1 段 16:12／16:53：兩邊靜圖都無來源字時，空檔不送右上角來源字比對（必定讀空字串、浪費額度）
+#[test]
+fn gap_without_label_skips_ocr_gap_candidate() {
+    let mut set = one_still_set();
+    set.stills[0].template = None;
+    let fps = FPS as usize;
+    let frames: Vec<FrameInfo> = (0..60 * fps).map(|_| frame(true)).collect();
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let masks = vec![mask(10, 20, Layout::Full, 0), mask(30, 40, Layout::Full, 0)];
+    let gaps: Vec<_> = ai_candidates(&frames, &set, &seg, &masks)
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Gap)
+        .collect();
+    assert!(
+        gaps.is_empty(),
+        "無來源字靜圖不應送 Gap 來源字比對：{gaps:?}"
+    );
+}
+
+/// 12/18 第 1 段 16:53（5 格）／17:45（8 格）：兩段同版型遮罩間 ≤ MICRO_GAP_SECS 的短閃現直接補起來，≥ 1 秒有切鏡頭的不補
+#[test]
+fn micro_gap_between_same_layout_masks_is_bridged() {
+    let fps = FPS as usize;
+    let mut frames: Vec<FrameInfo> = (0..40 * fps).map(|_| frame(true)).collect();
+    let m1 = MaskSeg {
+        start: 10 * fps,
+        end: 20 * fps,
+        layout: Layout::Full,
+        still: 0,
+        by_label: false,
+        iou: 0.0,
+        ai: true,
+        note: None,
+    };
+    // 5 格縫＋有鏡頭切換（同靜圖 → 直接併成一段）
+    let m2 = MaskSeg {
+        start: 20 * fps + 5,
+        end: 25 * fps,
+        still: 0,
+        ..m1.clone()
+    };
+    // 8 格縫＋有鏡頭切換（不同靜圖 → 前段拉到後段起點，中間不閃現）
+    let m3 = MaskSeg {
+        start: 25 * fps + 8,
+        end: 30 * fps,
+        still: 1,
+        ..m1.clone()
+    };
+    // 1.5 秒縫＋有鏡頭切換 → 不可補
+    let m4 = MaskSeg {
+        start: 31 * fps + fps / 2,
+        end: 35 * fps,
+        still: 1,
+        ..m1.clone()
+    };
+    frames[m2.start].cut_diff = 60.0;
+    frames[m3.start].cut_diff = 60.0;
+    frames[m4.start].cut_diff = 60.0;
+    let got = fill_micro_gaps(&frames, &[m1, m2, m3, m4]);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(
+        (got[0].start, got[0].end, got[0].still),
+        (10 * fps, 25 * fps + 8, 0)
+    );
+    assert_eq!(
+        (got[1].start, got[1].end, got[1].still),
+        (25 * fps + 8, 30 * fps, 1)
+    );
+    assert_eq!((got[2].start, got[2].end), (31 * fps + fps / 2, 35 * fps));
+}

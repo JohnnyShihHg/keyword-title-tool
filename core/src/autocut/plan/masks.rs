@@ -25,6 +25,8 @@ pub const SIM_EXTEND: f32 = 0.55;
 
 /// 夾心空檔最長幾秒（前後都在遮，中間這幾秒直接補）
 pub const SANDWICH_SECS: f64 = 8.0;
+/// 兩段同版型遮罩之間不到這麼短的縫，即使有鏡頭切換也只是甩鏡／轉場閃過幾格（不可能是棚內），直接補起來
+pub const MICRO_GAP_SECS: f64 = 0.30;
 pub const SANDWICH_NOTE: &str = "補上夾在中間的空檔";
 
 /// 別段的素材在這段重播的證據門檻與最短連續秒數
@@ -185,7 +187,17 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
             let pool: Vec<usize> = if let Some((t, _)) = top_tmpl {
                 set.templates[t as usize].stills.clone()
             } else {
-                (0..stills.len()).filter(|&k| !set.is_off(k)).collect()
+                // 只從這截真的靠畫面相似命中的靜圖裡挑，避免沒命中的別場靜圖靠整段平均分搶走（12/18 停車場被電梯圖搶走）
+                let matched: Vec<usize> = (0..stills.len())
+                    .filter(|&k| {
+                        !set.is_off(k) && frames[i..j].iter().any(|f| sim_hit_still(f, set, k))
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    (0..stills.len()).filter(|&k| !set.is_off(k)).collect()
+                } else {
+                    matched
+                }
             };
             let same: Vec<usize> = pool
                 .iter()
@@ -199,7 +211,9 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
             if stills[still].derived() {
                 if let Some((real, _)) = best_still_by_score(
                     &frames[i..j],
-                    pool.iter().copied().filter(|&k| !stills[k].derived()),
+                    (0..stills.len()).filter(|&k| {
+                        !set.is_off(k) && stills[k].layout == layout && !stills[k].derived()
+                    }),
                 )
                 .filter(|&(_, sc)| sc >= best_score * REAL_STILL_PREFER)
                 {
@@ -256,6 +270,41 @@ pub fn segment_masks(frames: &[FrameInfo], set: &StillSet, seg: &Segment) -> Vec
         .collect()
 }
 
+/// 補上兩段同版型遮罩之間 ≤ MICRO_GAP_SECS（約 9 格）的極短閃現（12/18 停車場 1／5／8 格縫隙）
+pub fn fill_micro_gaps(frames: &[FrameInfo], masks: &[MaskSeg]) -> Vec<MaskSeg> {
+    let lim = (MICRO_GAP_SECS * FPS).round() as usize;
+    let mut out: Vec<MaskSeg> = Vec::new();
+    for m in masks {
+        let m = m.clone();
+        if let Some(last) = out.last_mut() {
+            let (g0, g1) = (last.end, m.start);
+            if g1 > g0
+                && g1 - g0 <= lim
+                && last.layout == m.layout
+                && g1 <= frames.len()
+                && mostly(
+                    &frames[g0..g1],
+                    |f| f.program && f.layout == last.layout,
+                    9,
+                    10,
+                )
+            {
+                if last.still == m.still {
+                    last.end = m.end;
+                    last.ai = last.ai || m.ai;
+                    continue;
+                }
+                last.end = g1;
+                if last.note.is_none() {
+                    last.note = Some(SANDWICH_NOTE);
+                }
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
 /// 夾心空檔：兩段遮罩相隔 ≤ 8 秒、中間是節目且沒換鏡頭 → 依版型接到前後段（不讓中間露出）
 pub fn fill_sandwich_gaps(frames: &[FrameInfo], masks: &[MaskSeg]) -> Vec<MaskSeg> {
     let lim = (SANDWICH_SECS * FPS) as usize;
@@ -299,7 +348,7 @@ pub fn fill_sandwich_gaps(frames: &[FrameInfo], masks: &[MaskSeg]) -> Vec<MaskSe
         }
         out.push(m);
     }
-    out
+    fill_micro_gaps(frames, &out)
 }
 
 /// 這段重播了哪幾段的素材：(那一段, 證據靜圖, 證據開始的格, 最高相似度)，每段只列第一個證據
