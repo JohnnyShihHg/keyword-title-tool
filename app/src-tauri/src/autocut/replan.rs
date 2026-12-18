@@ -285,21 +285,43 @@ impl Watcher {
                 }
                 // AI 接上一段後，新的相鄰鏡頭／空檔要再問，一直問到遮罩不再變（11/06 第 1 段 12:47）
                 let mut seen: HashSet<(usize, usize, u8)> = HashSet::new();
+                let mut rejected_blur: Vec<(
+                    usize,
+                    usize,
+                    keyword_title_core::autocut::Layout,
+                    usize,
+                )> = Vec::new();
                 for _round in 0..20 {
                     if self.shared.stopped() {
                         break;
                     }
                     let key = |c: &plan::AiCandidate| (c.start, c.end, c.kind as u8);
-                    let cands: Vec<plan::AiCandidate> =
+                    let mut cands: Vec<plan::AiCandidate> =
                         plan::ai_candidates(&frames, &self.stills, seg, masks)
                             .into_iter()
                             .filter(|c| !seen.contains(&key(c)))
                             .collect();
+                    for p in plan::scene_peek_candidates(
+                        &frames,
+                        &self.stills,
+                        seg,
+                        masks,
+                        &rejected_blur,
+                    ) {
+                        if !seen.contains(&key(&p))
+                            && !cands.iter().any(|c| {
+                                c.kind == plan::AiKind::Scene && p.start < c.end && p.end > c.start
+                            })
+                        {
+                            cands.push(p);
+                        }
+                    }
                     if cands.is_empty() {
                         break;
                     }
                     seen.extend(cands.iter().map(key));
                     let before = masks.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>();
+                    let rejected_before = rejected_blur.len();
                     let studio = seg.pieces.first().map(|p| p.0 + (1.5 * FPS) as usize);
                     let answers = self.ai_decide_many(&files, &cands, studio);
                     for (c, a) in cands.iter().zip(answers) {
@@ -336,9 +358,18 @@ impl Watcher {
                         ));
                         if same {
                             plan::apply_ai(&frames, masks, c);
+                        } else if c.kind == plan::AiKind::Scene
+                            && !note.contains("攝影棚")
+                            && !note.contains("圖卡")
+                        {
+                            if let Some(&st) = c.stills.first() {
+                                rejected_blur.push((c.start, c.end, c.layout, st));
+                            }
                         }
                     }
-                    if masks.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>() == before {
+                    if masks.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>() == before
+                        && rejected_blur.len() == rejected_before
+                    {
                         break;
                     }
                 }

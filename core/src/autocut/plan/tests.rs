@@ -1634,16 +1634,16 @@ fn micro_gap_between_same_layout_masks_is_bridged() {
         ai: true,
         note: None,
     };
-    // 5 格縫＋有鏡頭切換（同靜圖 → 直接併成一段）
+    // 10 格縫＋有鏡頭切換（同靜圖 → 直接併成一段，12/18 電梯 0.33s）
     let m2 = MaskSeg {
-        start: 20 * fps + 5,
+        start: 20 * fps + 10,
         end: 25 * fps,
         still: 0,
         ..m1.clone()
     };
-    // 8 格縫＋有鏡頭切換（不同靜圖 → 前段拉到後段起點，中間不閃現）
+    // 12 格縫＋有鏡頭切換（不同靜圖 → 前段拉到後段起點，12/18 停車場 0.40s）
     let m3 = MaskSeg {
-        start: 25 * fps + 8,
+        start: 25 * fps + 12,
         end: 30 * fps,
         still: 1,
         ..m1.clone()
@@ -1662,11 +1662,49 @@ fn micro_gap_between_same_layout_masks_is_bridged() {
     assert_eq!(got.len(), 3, "{got:?}");
     assert_eq!(
         (got[0].start, got[0].end, got[0].still),
-        (10 * fps, 25 * fps + 8, 0)
+        (10 * fps, 25 * fps + 12, 0)
     );
     assert_eq!(
         (got[1].start, got[1].end, got[1].still),
-        (25 * fps + 8, 30 * fps, 1)
+        (25 * fps + 12, 30 * fps, 1)
     );
     assert_eq!((got[2].start, got[2].end), (31 * fps + fps / 2, 35 * fps));
+}
+
+/// 12/18 電梯開槍前 10 秒：遮罩前緊接的 1 秒模糊轉場被 AI 判不同（非棚內），再往外多看一顆清楚鏡頭確認同一支素材 → 連中間模糊過場一起補遮
+#[test]
+fn scene_peek_bridges_short_blur_transition_when_outer_shot_matches() {
+    let mut set = one_still_set();
+    set.stills[0].template = None;
+    let fps = FPS as usize;
+    let mut frames: Vec<FrameInfo> = (0..40 * fps).map(|_| frame(true)).collect();
+    for k in [15, 19, 20, 25] {
+        frames[k * fps].cut_diff = 60.0;
+    }
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let mut masks = vec![mask(20, 25, Layout::Full, 0)];
+    // 19–20 秒（1.0s ≤ SCENE_SKIP_BLUR_SECS）是模糊過場，被拒且非棚內
+    let rejected = vec![(19 * fps, 20 * fps, Layout::Full, 0)];
+    let peek = scene_peek_candidates(&frames, &set, &seg, &masks, &rejected);
+    assert_eq!(peek.len(), 1, "{peek:?}");
+    assert_eq!((peek[0].start, peek[0].end), (15 * fps, 19 * fps));
+    // 若外面 15–19 秒確認同一支素材 → 連 19–20 秒的模糊過場一起補遮
+    apply_ai(&frames, &mut masks, &peek[0]);
+    assert_eq!((masks[0].start, masks[0].end), (15 * fps, 25 * fps));
+
+    // 若被拒段超過 SCENE_SKIP_BLUR_SECS（2 秒）→ 不可跳過
+    let masks2 = vec![mask(20, 25, Layout::Full, 0)];
+    let too_long = vec![(18 * fps, 20 * fps, Layout::Full, 0)];
+    assert!(scene_peek_candidates(&frames, &set, &seg, &masks2, &too_long).is_empty());
+
+    // 若外面那顆有清楚兩行來源字（別支素材）→ 不可問、不可跳過
+    for f in &mut frames[15 * fps..19 * fps] {
+        f.label_lines = 2;
+    }
+    assert!(scene_peek_candidates(&frames, &set, &seg, &masks2, &rejected).is_empty());
 }

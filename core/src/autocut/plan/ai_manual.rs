@@ -11,8 +11,10 @@ use super::{
 
 /// 相鄰鏡頭最長看幾秒（沒找到鏡頭切換就只看這麼長）、最短幾秒才問
 pub const SCENE_MAX_SECS: f64 = 15.0;
-/// 11/06 第 1 段 8:29 水電爸爸躺下只有 0.57 秒，1 秒以下不問會露出來
-pub const SCENE_MIN_SECS: f64 = 0.3;
+/// 11/06 第 1 段 8:29 水電爸爸躺下只有 0.57 秒；0.50 秒以下（如 3fps 慢動作每 10 格一跳）併進相鄰鏡頭一起問，避免單獨問到 1 張模糊格
+pub const SCENE_MIN_SECS: f64 = 0.50;
+/// 遮罩邊界緊接的模糊／轉場碎鏡頭合計不超過幾秒時，判「不同（且不是棚內）」仍往外多看一顆鏡頭；確認同一支素材就連中間轉場一起補遮
+pub const SCENE_SKIP_BLUR_SECS: f64 = 1.5;
 pub const SCENE_NOTE: &str = "AI 接上相鄰鏡頭（同一場畫面）";
 /// 相鄰鏡頭過半格讀得到別的兩行來源字＝別支素材，不問 AI、不接
 pub const SCENE_OTHER_LABEL_SHARE: f64 = 0.5;
@@ -196,25 +198,7 @@ pub fn ai_candidates(
             let g = &frames[a..b];
             let same_layout = mostly(g, |f| f.layout == m.layout, 9, 10);
             let program = mostly(g, |f| f.program, 9, 10);
-            let other_label = match set.stills[m.still].template {
-                Some(t) if !set.templates[t].generic => {
-                    let other = g
-                        .iter()
-                        .filter(|f| f.label_lines >= 2 && !matches_label(f, set, t, SHOT_LABEL_IOU))
-                        .count();
-                    other as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
-                }
-                // 靜圖無來源字、且原遮罩片段本身幾乎沒有兩行來源字，卻切到有清楚兩行來源字的新鏡頭＝別支素材（12/18 尾段多遮 5 秒）
-                None => {
-                    let mf = &frames[m.start.min(frames.len())..m.end.min(frames.len())];
-                    let m_labeled = mf.iter().filter(|f| f.label_lines >= 2).count();
-                    let m_unlabeled = !mf.is_empty()
-                        && (m_labeled as f64) < mf.len() as f64 * SCENE_NO_LABEL_MAX_SHARE;
-                    let g_labeled = g.iter().filter(|f| f.label_lines >= 2).count();
-                    m_unlabeled && g_labeled as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
-                }
-                Some(_) => false,
-            };
+            let other_label = scene_has_other_label(frames, set, m, g);
             if same_layout && program && !other_label {
                 out.push(AiCandidate {
                     start: a,
@@ -230,6 +214,129 @@ pub fn ai_candidates(
     // 同一個起點：空檔先處理，相鄰鏡頭後處理
     out.sort_by_key(|c| (c.start, c.kind == AiKind::Scene));
     out
+}
+
+/// 遮罩前後緊接的短鏡頭（合計 ≤ SCENE_SKIP_BLUR_SECS）被 AI 判「不同且非棚內」（通常是模糊／甩鏡過場）時，
+/// 往外多看一顆鏡頭：若那顆確認同一支素材，`apply_ai` 會連中間這截模糊過場一起補遮（12/18 電梯開槍前 10 秒走廊衝突）。
+pub fn scene_peek_candidates(
+    frames: &[FrameInfo],
+    set: &StillSet,
+    seg: &Segment,
+    masks: &[MaskSeg],
+    rejected_blur: &[(usize, usize, Layout, usize)],
+) -> Vec<AiCandidate> {
+    if rejected_blur.is_empty() {
+        return Vec::new();
+    }
+    if let Some((frames, set)) = for_segment(frames, set, seg) {
+        return scene_peek_candidates(&frames, &set, seg, masks, rejected_blur);
+    }
+    let lim = (SCENE_MAX_SECS * FPS) as usize;
+    let min_len = (SCENE_MIN_SECS * FPS) as usize;
+    let skip_lim = (SCENE_SKIP_BLUR_SECS * FPS).round() as usize;
+    let in_piece = |a: usize, b: usize| seg.pieces.iter().any(|&(s, e)| a >= s && b <= e);
+    let covered = |i: usize| masks.iter().any(|m| i >= m.start && i < m.end);
+    let edge =
+        |i: usize| is_any_cut(frames, i) || (i > 0 && frames[i].layout != frames[i - 1].layout);
+    let mut out: Vec<AiCandidate> = Vec::new();
+    for (k, m) in masks.iter().enumerate() {
+        let prev_end = if k > 0 { masks[k - 1].end } else { 0 };
+        let next_start = masks
+            .get(k + 1)
+            .map_or(frames.len(), |n| n.start)
+            .min(frames.len());
+        // 往左沿著已拒非棚內短鏡頭最多跳過 skip_lim
+        let mut left = m.start;
+        while let Some(&(s, _, _, _)) = rejected_blur
+            .iter()
+            .find(|&&(s, e, l, st)| e == left && l == m.layout && st == m.still && s >= prev_end)
+        {
+            if m.start - s > skip_lim {
+                break;
+            }
+            left = s;
+        }
+        // 往右沿著已拒非棚內短鏡頭最多跳過 skip_lim
+        let mut right = m.end;
+        while let Some(&(_, e, _, _)) = rejected_blur
+            .iter()
+            .find(|&&(s, e, l, st)| s == right && l == m.layout && st == m.still && e <= next_start)
+        {
+            if e - m.end > skip_lim {
+                break;
+            }
+            right = e;
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        if left < m.start {
+            let lo = left.saturating_sub(lim).max(prev_end);
+            let a = (lo + 1..left.saturating_sub(min_len).max(lo + 1))
+                .rev()
+                .find(|&i| edge(i))
+                .unwrap_or(lo);
+            pairs.push((a, left));
+        }
+        if right > m.end {
+            let hi = (right + lim).min(next_start);
+            let b = ((right + min_len).min(hi)..hi)
+                .find(|&i| edge(i))
+                .unwrap_or(hi);
+            pairs.push((right, b));
+        }
+        for (a, b) in pairs {
+            if b <= a
+                || b - a < min_len
+                || !in_piece(a, b)
+                || covered(a)
+                || covered(b - 1)
+                || out.iter().any(|c| a < c.end && b > c.start)
+            {
+                continue;
+            }
+            let g = &frames[a..b];
+            let same_layout = mostly(g, |f| f.layout == m.layout, 9, 10);
+            let program = mostly(g, |f| f.program, 9, 10);
+            let other_label = scene_has_other_label(frames, set, m, g);
+            if same_layout && program && !other_label {
+                out.push(AiCandidate {
+                    start: a,
+                    end: b,
+                    layout: m.layout,
+                    stills: vec![m.still],
+                    samples: samples(a, b),
+                    kind: AiKind::Scene,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|c| c.start);
+    out
+}
+
+fn scene_has_other_label(
+    frames: &[FrameInfo],
+    set: &StillSet,
+    m: &MaskSeg,
+    g: &[FrameInfo],
+) -> bool {
+    match set.stills[m.still].template {
+        Some(t) if !set.templates[t].generic => {
+            let other = g
+                .iter()
+                .filter(|f| f.label_lines >= 2 && !matches_label(f, set, t, SHOT_LABEL_IOU))
+                .count();
+            other as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
+        }
+        None => {
+            let mf = &frames[m.start.min(frames.len())..m.end.min(frames.len())];
+            let m_labeled = mf.iter().filter(|f| f.label_lines >= 2).count();
+            let m_unlabeled =
+                !mf.is_empty() && (m_labeled as f64) < mf.len() as f64 * SCENE_NO_LABEL_MAX_SHARE;
+            let g_labeled = g.iter().filter(|f| f.label_lines >= 2).count();
+            m_unlabeled && g_labeled as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
+        }
+        Some(_) => false,
+    }
 }
 
 /// 手動遮罩沒指定靜圖：這段時間裡平均畫面最像的那張（優先同版型、只挑這段能用的靜圖）
@@ -509,20 +616,39 @@ pub fn apply_ai(frames: &[FrameInfo], masks: &mut Vec<MaskSeg>, c: &AiCandidate)
             if masks.iter().any(|m| m.start < c.end && m.end > c.start) {
                 return;
             }
-            if let Some(m) = masks
-                .iter_mut()
-                .find(|m| m.end == c.start && m.still == still)
+            let skip_lim = (SCENE_SKIP_BLUR_SECS * FPS).round() as usize;
+            let clear_between =
+                |a: usize, b: usize| !masks.iter().any(|m| m.start < b && m.end > a);
+            if let Some(idx) = masks
+                .iter()
+                .position(|m| m.end == c.start && m.still == still)
+                .or_else(|| {
+                    masks.iter().position(|m| {
+                        m.still == still
+                            && c.start > m.end
+                            && c.start - m.end <= skip_lim
+                            && clear_between(m.end, c.start)
+                    })
+                })
             {
-                m.end = c.end;
-                m.ai = true;
-                m.note = Some(SCENE_NOTE);
-            } else if let Some(m) = masks
-                .iter_mut()
-                .find(|m| m.start == c.end && m.still == still)
+                masks[idx].end = c.end;
+                masks[idx].ai = true;
+                masks[idx].note = Some(SCENE_NOTE);
+            } else if let Some(idx) = masks
+                .iter()
+                .position(|m| m.start == c.end && m.still == still)
+                .or_else(|| {
+                    masks.iter().position(|m| {
+                        m.still == still
+                            && m.start > c.end
+                            && m.start - c.end <= skip_lim
+                            && clear_between(c.end, m.start)
+                    })
+                })
             {
-                m.start = c.start;
-                m.ai = true;
-                m.note = Some(SCENE_NOTE);
+                masks[idx].start = c.start;
+                masks[idx].ai = true;
+                masks[idx].note = Some(SCENE_NOTE);
             }
         }
     }
