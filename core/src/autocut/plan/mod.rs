@@ -83,6 +83,9 @@ pub struct MaskSeg {
     /// 報告裡額外說明這段是怎麼補上的（夾心空檔、AI 接上相鄰鏡頭）
     #[serde(skip)]
     pub note: Option<&'static str>,
+    /// 手動遮罩指定的多張同版型靜圖（至少 2 張時優先照此順序輪播，不檢查來源字）；空＝走預設的 `rotation_pool`
+    #[serde(skip)]
+    pub rotate_pool: Vec<usize>,
 }
 
 /// 規則沒把握的一段畫面：取幾格右上角來源字給 AI 看，問「跟這些靜圖的來源字是不是同一個」

@@ -90,7 +90,7 @@ function acBuildMaskItems(n) {
       item.innerHTML = `<div class="ac-bar-fields">
           <label>時段（成品段內時間）<input class="ac-mask-ranges" spellcheck="false" placeholder="例如 00;16;01;20-00;16;10;25 或 16:01.6-16:10.8" /></label>
           <label class="ac-mask-skip"><input type="checkbox" class="ac-mask-skip-box" /> 跳過棚內、自己的圖卡（問 AI；不確定的不遮）</label>
-          <div class="ac-mask-label">要蓋的圖（可多選：滿版、雙框各一張）</div>
+          <div class="ac-mask-label">要蓋的圖（可多選：同版型多張會輪播，也可滿版、雙框各選）</div>
           <div class="ac-mask-stills"></div>
           <div class="ac-bar-chips muted"></div>
         </div>

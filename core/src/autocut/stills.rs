@@ -597,6 +597,7 @@ mod tests {
             iou: 0.9,
             ai: false,
             note: None,
+            rotate_pool: Vec::new(),
         };
         let fps = crate::autocut::FPS;
         let turns = crate::autocut::plan::rotate_mask(&set, &m, 7.0);

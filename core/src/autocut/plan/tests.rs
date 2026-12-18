@@ -778,6 +778,7 @@ fn gap_between_same_source_masks_goes_to_ai() {
         iou: 0.0,
         ai: false,
         note: None,
+        rotate_pool: Vec::new(),
     };
     let mut masks = vec![m(20, 25), m(43, 50)];
     // 雙框遮罩前後的鏡頭也會另外問（相鄰鏡頭），這裡只看空檔
@@ -894,6 +895,7 @@ fn gaps_are_never_dropped_by_the_weak_limit() {
         iou: 0.0,
         ai: false,
         note: None,
+        rotate_pool: Vec::new(),
     };
     let masks = vec![m(250, 255), m(270, 280)];
     let c = ai_candidates(&frames, &set, &seg, &masks);
@@ -919,6 +921,7 @@ fn mask(a: usize, b: usize, layout: Layout, still: usize) -> MaskSeg {
         iou: 0.0,
         ai: false,
         note: None,
+        rotate_pool: Vec::new(),
     }
 }
 
@@ -1324,6 +1327,7 @@ fn manual_plan_splits_by_layout() {
         iou: 0.0,
         ai: false,
         note: None,
+        rotate_pool: Vec::new(),
     }];
     let got: Vec<(Option<usize>, bool)> =
         manual_plan(&frames, &set, &seg, 5 * fps, 8 * fps, &[], &near)
@@ -1633,6 +1637,7 @@ fn micro_gap_between_same_layout_masks_is_bridged() {
         iou: 0.0,
         ai: true,
         note: None,
+        rotate_pool: Vec::new(),
     };
     // 10 格縫＋有鏡頭切換（同靜圖 → 直接併成一段，12/18 電梯 0.33s）
     let m2 = MaskSeg {
@@ -1774,4 +1779,57 @@ fn weak_candidate_skips_stills_without_specific_source_label() {
     assert_eq!(cands.len(), 1, "{cands:?}");
     assert_eq!((cands[0].start, cands[0].end), (25 * fps, 28 * fps));
     assert_eq!(cands[0].stills, vec![2]);
+}
+
+/// 12/18 第 1 段：手動遮罩選多張無來源字的同版型靜圖，即使沒有來源字樣板也要照選擇順序輪播
+#[test]
+fn manual_mask_rotates_chosen_same_layout_stills_without_source_labels() {
+    let mut set = one_still_set();
+    set.stills[0].template = None;
+    set.stills[0].name = "a.jpg".into();
+    for name in ["b.jpg", "c.jpg", "d.jpg"] {
+        let mut s = set.stills[0].clone();
+        s.name = name.into();
+        s.template = None;
+        set.stills.push(s);
+    }
+    let mut dual = set.stills[0].clone();
+    dual.name = "dual.jpg".into();
+    dual.layout = Layout::Dual;
+    set.stills.push(dual);
+
+    // 選了 3 張滿版（照 2 → 0 → 3 順序，混進重複與雙框）：抽出滿版輪播池維持原順序且去重
+    let chosen = [2, 0, 4, 2, 3];
+    let pool = manual_rotate_pool(&set, &chosen, Layout::Full);
+    assert_eq!(pool, vec![2, 0, 3]);
+
+    let fps = FPS as usize;
+    let mut masks = Vec::new();
+    apply_manual_pool(&mut masks, 0, 29 * fps, 0, Layout::Full, pool);
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks[0].still, 2, "從使用者選的第一張開始輪播");
+
+    // 每 7 秒換一張（29 秒 → 0–7、7–14、14–21、21–29）：2 → 0 → 3 → 2
+    let turns = rotate_mask(&set, &masks[0], 7.0);
+    assert_eq!(
+        turns.iter().map(|t| t.still).collect::<Vec<_>>(),
+        vec![2, 0, 3, 2]
+    );
+    assert!(turns.windows(2).all(|w| w[0].end == w[1].start));
+    assert_eq!(turns.last().unwrap().end, 29 * fps);
+
+    // 輪播秒數設 0 時不輪播
+    assert_eq!(rotate_mask(&set, &masks[0], 0.0).len(), 1);
+
+    // 報告也要列出輪播張數與換圖次數
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, 30 * fps)],
+        start_ok: true,
+        end_ok: true,
+    };
+    let report = report_segments(&[(seg, masks)], &set, 7.0);
+    assert!(report.contains("輪播 3 張、換 3 次"), "{report}");
+    assert!(report.contains("輪播：a.jpg"), "{report}");
+    assert!(report.contains("輪播：d.jpg"), "{report}");
 }

@@ -525,28 +525,36 @@ impl Watcher {
                         .filter_map(|(s, e, k, g)| Some((s, e, k?, g)))
                     {
                         let st = &self.stills.stills[k];
-                        plan::apply_manual(masks, s, e, k, st.layout);
+                        let pool = plan::manual_rotate_pool(&self.stills, &chosen, st.layout);
+                        let rotate_secs = self.cfg.rotate_secs.unwrap_or(0.0);
+                        let rotating = pool.len() >= 2 && rotate_secs > 0.0;
+                        let first_name = pool
+                            .first()
+                            .map(|&i| self.stills.stills[i].name.as_str())
+                            .unwrap_or(st.name.as_str());
+                        plan::apply_manual_pool(masks, s, e, k, st.layout, pool.clone());
                         let warn = if guess {
                             "｜不太像，請確認"
                         } else {
                             ""
                         };
+                        let label = if rotating {
+                            format!("輪播 {} 張：{} 等", pool.len(), first_name)
+                        } else {
+                            format!("{}{warn}", st.name)
+                        };
                         log.push_str(&format!(
-                            "  {}第 {} 段手動遮罩：成品 {} – {}（側錄 {} – {}）{}用 {}{warn}\n",
-                            if guess { "★ " } else { "" },
+                            "  {}第 {} 段手動遮罩：成品 {} – {}（側錄 {} – {}）{}用 {}\n",
+                            if guess && !rotating { "★ " } else { "" },
                             seg.n,
                             tc(out_time(&seg.pieces, s)),
                             tc(out_time(&seg.pieces, e)),
                             tc(secs(s)),
                             tc(secs(e)),
                             st.layout.zh(),
-                            st.name
+                            label
                         ));
-                        shown.push((
-                            out_time(&seg.pieces, s),
-                            out_time(&seg.pieces, e),
-                            format!("{}{warn}", st.name),
-                        ));
+                        shown.push((out_time(&seg.pieces, s), out_time(&seg.pieces, e), label));
                     }
                 }
                 per.push(shown);

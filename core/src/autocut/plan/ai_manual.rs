@@ -555,6 +555,17 @@ pub fn manual_shots(frames: &[FrameInfo], start: usize, end: usize) -> Vec<(usiz
     split
 }
 
+/// 從手動遮罩選取的靜圖清單中抽出同版型的輪播清單（去重並保留使用者選擇順序）。
+pub fn manual_rotate_pool(set: &StillSet, chosen: &[usize], layout: Layout) -> Vec<usize> {
+    let mut pool = Vec::new();
+    for &k in chosen {
+        if set.stills.get(k).is_some_and(|s| s.layout == layout) && !pool.contains(&k) {
+            pool.push(k);
+        }
+    }
+    pool
+}
+
 /// 手動指定的時段一定遮：重疊的原遮罩切掉重疊部分
 pub fn apply_manual(
     masks: &mut Vec<MaskSeg>,
@@ -562,6 +573,18 @@ pub fn apply_manual(
     end: usize,
     still: usize,
     layout: Layout,
+) {
+    apply_manual_pool(masks, start, end, still, layout, Vec::new());
+}
+
+/// 同 [`apply_manual`]，但帶入使用者選的多張同版型靜圖清單供輪播（不足 2 張時維持單張不覆寫預設規則）。
+pub fn apply_manual_pool(
+    masks: &mut Vec<MaskSeg>,
+    start: usize,
+    end: usize,
+    still: usize,
+    layout: Layout,
+    rotate_pool: Vec<usize>,
 ) {
     if end <= start {
         return;
@@ -585,15 +608,22 @@ pub fn apply_manual(
             });
         }
     }
+    let rotate_pool = if rotate_pool.len() >= 2 {
+        rotate_pool
+    } else {
+        Vec::new()
+    };
+    let first = rotate_pool.first().copied().unwrap_or(still);
     out.push(MaskSeg {
         start,
         end,
         layout,
-        still,
+        still: first,
         by_label: false,
         iou: 0.0,
         ai: false,
         note: Some(MANUAL_NOTE),
+        rotate_pool,
     });
     out.sort_by_key(|m| m.start);
     *masks = out;
@@ -624,6 +654,7 @@ pub fn apply_ai(frames: &[FrameInfo], masks: &mut Vec<MaskSeg>, c: &AiCandidate)
                 iou: 0.0,
                 ai: true,
                 note: None,
+                rotate_pool: Vec::new(),
             });
             masks.sort_by_key(|m| m.start);
         }

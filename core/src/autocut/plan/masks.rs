@@ -235,6 +235,7 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
                 iou: max_iou,
                 ai: false,
                 note: None,
+                rotate_pool: Vec::new(),
             });
         }
     }
@@ -399,9 +400,13 @@ pub fn reused_segments(
     out
 }
 
-/// 遮罩輪播：同來源靜圖不只一張時每 `every` 秒換下一張；結尾剩不到 2 秒併進前一張
+/// 遮罩輪播：手動遮罩選了多張同版型圖、或自動遮罩同來源靜圖不只一張時，每 `every` 秒換下一張；結尾剩不到 2 秒併進前一張
 pub fn rotate_mask(set: &StillSet, m: &MaskSeg, every: f64) -> Vec<MaskSeg> {
-    let pool = set.rotation_pool(m.still);
+    let pool = if m.rotate_pool.len() >= 2 {
+        m.rotate_pool.clone()
+    } else {
+        set.rotation_pool(m.still)
+    };
     let step = (every * FPS) as usize;
     if pool.len() < 2 || step == 0 {
         return vec![m.clone()];
@@ -418,6 +423,7 @@ pub fn rotate_mask(set: &StillSet, m: &MaskSeg, every: f64) -> Vec<MaskSeg> {
             start: at,
             end,
             still: pool[out.len() % pool.len()],
+            rotate_pool: Vec::new(),
             ..m.clone()
         });
         at = end;
