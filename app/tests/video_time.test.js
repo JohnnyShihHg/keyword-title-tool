@@ -4,13 +4,16 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-// 只抓 video_shared.js 裡的純時間函式（不依賴 DOM／Tauri）
+// 只抓 video_shared.js 裡的純時間／切點播放函式（不依賴 DOM／Tauri）
 function loadTimeFns() {
   const src = fs.readFileSync(path.join(__dirname, "..", "src", "video_shared.js"), "utf8");
   const start = src.indexOf("function fmtTime(");
   const end = src.indexOf("// --- 完成提示");
   assert.ok(start >= 0 && end > start, "找不到 video_shared.js 的時間函式區塊");
-  const ctx = vm.createContext({});
+  const ctx = vm.createContext({
+    CUT_PREVIEW_SECS: 3,
+    CUT_PLAY_END_MARGIN_SECS: 0.02,
+  });
   vm.runInContext(src.slice(start, end), ctx);
   return ctx;
 }
@@ -77,4 +80,71 @@ test("切點落在片尾 45 秒 promo 內會回報預計殘留秒數，正常砍
   assert.equal(promoTailOverlapSecs(dur, promoStart - 5.0, tail), null);
   // 第三、六段切在前面閃白處（遠早於片尾 promo）不誤報
   assert.equal(promoTailOverlapSecs(991.84, 286.0, tail), null);
+});
+
+test("上半切點播放計畫：正確計算前後 3 秒範圍、無縫切換至下一段、閃白不透明度與片尾停止", () => {
+  const { buildCutPreviewPlan, cutPreviewFlashOpacity, cutPreviewPhaseAction } = loadTimeFns();
+
+  // 一般接點（第三段 00:04:46.27 → 第四段開頭，接 0.5 秒閃白）
+  const plan = buildCutPreviewPlan({
+    startA: 0,
+    endA: 286.27,
+    hasNext: true,
+    startB: 0,
+    endB: 2254.33,
+    flash: true,
+    transitionSecs: 0.5,
+    previewSecs: 3,
+  });
+  assert.equal(plan.playFromA, 283.27);
+  assert.equal(plan.stopAtA, 286.27);
+  assert.equal(plan.hasNext, true);
+  assert.equal(plan.playFromB, 0);
+  assert.equal(plan.stopAtB, 3);
+  assert.equal(plan.halfFlash, 0.25);
+
+  // A 段播放中、到切點觸發切至 B 段、B 段播完 3 秒結束
+  assert.equal(cutPreviewPhaseAction("a", 284.0, false, plan), "continue");
+  assert.equal(cutPreviewPhaseAction("a", 286.25, false, plan), "switch-to-b");
+  assert.equal(cutPreviewPhaseAction("a", 285.0, true, plan), "switch-to-b");
+  assert.equal(cutPreviewPhaseAction("b", 1.5, false, plan), "continue");
+  assert.equal(cutPreviewPhaseAction("b", 2.98, false, plan), "done");
+  assert.equal(cutPreviewPhaseAction("b", 0.5, true, plan), "done");
+
+  // 閃白在切點前 0.25s 淡入白、切點後 0.25s 淡出白
+  assert.equal(cutPreviewFlashOpacity("a", 285.5, plan), 0);
+  assert.ok(Math.abs(cutPreviewFlashOpacity("a", 286.145, plan) - 0.5) < 0.01);
+  assert.equal(cutPreviewFlashOpacity("a", 286.27, plan), 1);
+  assert.equal(cutPreviewFlashOpacity("b", 0, plan), 1);
+  assert.ok(Math.abs(cutPreviewFlashOpacity("b", 0.125, plan) - 0.5) < 0.01);
+  assert.equal(cutPreviewFlashOpacity("b", 0.25, plan), 0);
+
+  // 直接接（如接 Promo）不應產生閃白
+  const directPlan = buildCutPreviewPlan({
+    startA: 0,
+    endA: 1612.63,
+    hasNext: true,
+    startB: 0,
+    endB: 20,
+    flash: false,
+    transitionSecs: 0.5,
+    previewSecs: 3,
+  });
+  assert.equal(directPlan.halfFlash, 0);
+  assert.equal(cutPreviewFlashOpacity("a", 1612.6, directPlan), 0);
+  assert.equal(cutPreviewFlashOpacity("b", 0.05, directPlan), 0);
+
+  // 沒有下一段（單集僅放一片）且片長短於 3 秒時夾到開頭、播完直接 done
+  const tailOnly = buildCutPreviewPlan({
+    startA: 10,
+    endA: 11.5,
+    hasNext: false,
+    flash: true,
+    transitionSecs: 0.5,
+    previewSecs: 3,
+  });
+  assert.equal(tailOnly.playFromA, 10);
+  assert.equal(tailOnly.hasNext, false);
+  assert.equal(tailOnly.halfFlash, 0);
+  assert.equal(cutPreviewPhaseAction("a", 11.49, false, tailOnly), "done");
 });

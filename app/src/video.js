@@ -200,7 +200,7 @@ function renderFlashUi(n) {
   const btn = (act, label, title = "") => mkEl("button", { className: "ghost small", dataset: { flash: act }, title, textContent: label });
   const trimBtn = () => btn("show", "微調", "開啟右側切點秒拉檢視器");
   if (!usesCutAt(n)) {
-    box.replaceChildren(segTrim[n].ok && clip.end != null ? trimBtn() : null);
+    box.replaceChildren(...(segTrim[n].ok && clip.end != null ? [trimBtn()] : []));
     return;
   }
   const hasManualCut = segTrim[n].ok && clip.end != null;
@@ -230,11 +230,13 @@ function renderFlashUi(n) {
   if (f.state === "none") {
     const fromStart = f.from > 0 ? btn("start", "從頭找", "帶子比 2 分半短時用") : null;
     box.replaceChildren(
-      ...(hasManualCut
-        ? [mkEl("span", { className: "flash-pill", textContent: "手動", title: `手動切點 ${fmtPrecise(clip.end)}` }), trimBtn()]
-        : [mkEl("span", { className: "warn", textContent: "⚠ 找不到閃白", title: `${fmtTime(f.from)} 之後找不到閃白，請手動輸入時間` })]),
-      prev,
-      fromStart,
+      ...[
+        ...(hasManualCut
+          ? [mkEl("span", { className: "flash-pill", textContent: "手動", title: `手動切點 ${fmtPrecise(clip.end)}` }), trimBtn()]
+          : [mkEl("span", { className: "warn", textContent: "⚠ 找不到閃白", title: `${fmtTime(f.from)} 之後找不到閃白，請手動輸入時間` })]),
+        prev,
+        fromStart,
+      ].filter(Boolean),
     );
     return;
   }
@@ -245,10 +247,12 @@ function renderFlashUi(n) {
     ? `手動切點 ${fmtPrecise(clip.end)}（原偵測閃白 ${fmtPrecise(c.peak)}）`
     : `偵測到閃白 ${fmtPrecise(c.peak)}，切在閃白中心（保留完整尾音）`;
   box.replaceChildren(
-    mkEl("span", { className: "flash-pill", textContent: pillText, title: pillTitle }),
-    trimBtn(),
-    prev,
-    btn("next", "▶", "下一個閃白（抓錯時往後找）"),
+    ...[
+      mkEl("span", { className: "flash-pill", textContent: pillText, title: pillTitle }),
+      trimBtn(),
+      prev,
+      btn("next", "▶", "下一個閃白（抓錯時往後找）"),
+    ].filter(Boolean),
   );
 }
 
@@ -513,17 +517,8 @@ window.onClearVideo = async () => {
     cancelLabel: "取消",
   });
   if (!ok) return;
-  for (const p of ["single", "full"]) {
-    for (const suffix of ["Player", "PlayerPreload"]) {
-      const player = $(`${p}${suffix}`);
-      if (!player) continue;
-      player.pause();
-      player.removeAttribute("src");
-      delete player.dataset.path;
-      player.load();
-      player.classList.add("hidden");
-    }
-  }
+  single.resetPlayers();
+  full.resetPlayers();
   if (isFull) await clearFullSegments();
   else clearBlocks();
 };
@@ -538,6 +533,8 @@ window.onClearVideo = async () => {
     const mode = open.querySelector("#fullSegments") ? "full" : "single";
     document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
     $("modeHint").textContent = open.querySelector(".acc-hint")?.textContent ?? "";
+    single.stopPlay();
+    full.stopPlay();
   };
   document.querySelectorAll(".mode-btn").forEach((b) =>
     b.addEventListener("click", () => {
@@ -732,6 +729,14 @@ window.onSettingsChanged = async () => {
   panels.forEach((p) => p.refresh());
 };
 
+document.querySelectorAll(".tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    if (tab.dataset.page !== "video") {
+      single.stopPlay();
+      full.stopPlay();
+    }
+  });
+});
 document.querySelector('.tab[data-page="video"]').addEventListener("click", () => {
   refreshPartOptions();
   refreshTools();

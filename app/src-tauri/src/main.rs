@@ -217,6 +217,7 @@ fn main() {
             video::plan_video,
             video::output_path,
             video::path_exists,
+            video::open_video_file,
             video::parse_timecode,
             video::detect_flash,
             autocut::autocut_start,

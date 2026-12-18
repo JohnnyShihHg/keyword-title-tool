@@ -342,6 +342,7 @@ const single = createPanel("single", blockSequence, () => $("partSelect").value,
     saveBlocks();
     await applyTrim(b);
   },
+  autoOpenTrim: true,
 });
 
 document.querySelectorAll("[data-add]").forEach((btn) =>

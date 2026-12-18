@@ -108,9 +108,8 @@
         <div class="timeline-head">
           <strong>Timeline</strong>
           <span id="singleTotal" class="muted"></span>
-          <button id="singlePlayTimelineBtn" class="ghost small">▶ 從頭播放時間軸</button>
           <span class="spacer"></span>
-          <span class="legend"><i class="flash-dot"></i>閃白　<i class="cut-dot"></i>直接接　點時間軸可從該處播放（不用先輸出）</span>
+          <span class="legend"><i class="flash-dot"></i>閃白　<i class="cut-dot"></i>直接接　點段落或接點檢視切點，拖拉段尾可微調</span>
         </div>
         <div id="singleTimeline" class="timeline"></div>
         <div id="singleRuler" class="ruler"></div>
@@ -120,31 +119,39 @@
 
         <div class="v-side">
         <div class="preview-wrap v-player card">
-          <div id="singleTrimEditor" class="trim-editor hidden" tabindex="-1" aria-label="切點微調">
+          <div id="singleTrimEditor" class="trim-editor hidden" tabindex="-1" aria-label="切點檢視與播放">
             <div class="trim-head">
               <strong id="singleTrimTitle"></strong>
               <span id="singleTrimIndex" class="trim-index muted"></span>
               <span class="spacer"></span>
               <button type="button" class="ghost small" data-trim="prev-cut" title="上一個切點（[）">◀ 上個</button>
               <button type="button" class="ghost small" data-trim="next-cut" title="下一個切點（]）">下個 ▶</button>
-              <button type="button" class="ghost small" data-trim="close">收合</button>
             </div>
-            <div class="trim-frames">
-              <figure>
-                <div class="trim-frame-box">
-                  <img id="singleTrimOutImg" alt="" class="hidden" />
-                  <video id="singleTrimOut" muted preload="auto"></video>
-                  <span id="singleTrimLoading" class="trim-loading hidden">載入影格中…</span>
-                </div>
-                <figcaption id="singleTrimOutCap">切點前最後一格</figcaption>
-              </figure>
-              <figure>
-                <div class="trim-frame-box">
-                  <img id="singleTrimInImg" alt="" class="hidden" />
-                  <video id="singleTrimIn" muted preload="auto"></video>
-                </div>
-                <figcaption id="singleTrimInCap">接上來的第一格</figcaption>
-              </figure>
+            <div id="singleTrimStage" class="trim-stage">
+              <div id="singleTrimFrames" class="trim-frames">
+                <figure>
+                  <div class="trim-frame-box" data-trim="play" title="點一下播放這個接點（前後各 3 秒）">
+                    <img id="singleTrimOutImg" alt="" class="hidden" />
+                    <video id="singleTrimOut" muted preload="auto"></video>
+                    <span id="singleTrimLoading" class="trim-loading hidden">載入影格中…</span>
+                  </div>
+                  <figcaption id="singleTrimOutCap">切點前最後一格</figcaption>
+                </figure>
+                <figure>
+                  <div class="trim-frame-box" data-trim="play" title="點一下播放這個接點（前後各 3 秒）">
+                    <img id="singleTrimInImg" alt="" class="hidden" />
+                    <video id="singleTrimIn" muted preload="auto"></video>
+                  </div>
+                  <figcaption id="singleTrimInCap">接上來的第一格</figcaption>
+                </figure>
+              </div>
+              <div id="singleTrimPlayer" class="trim-player-box hidden" title="點一下暫停／繼續播放">
+                <video id="singleTrimPlayA" playsinline preload="metadata"></video>
+                <video id="singleTrimPlayB" class="hidden" playsinline preload="metadata"></video>
+                <div id="singleTrimFlash" class="flash-overlay"></div>
+                <div id="singleTrimPlayBadge" class="trim-play-badge"></div>
+                <span id="singleTrimPlayLoading" class="trim-loading hidden">準備播放中…</span>
+              </div>
             </div>
             <div id="singleTrimStripWrap" class="trim-strip-wrap">
               <div class="trim-strip-head">
@@ -156,11 +163,12 @@
                 <div id="singleTrimFilm" class="trim-film"></div>
                 <canvas id="singleTrimWave" class="trim-wave" height="42"></canvas>
                 <div id="singleTrimMask" class="trim-cut-mask"></div>
+                <div id="singleTrimPlayhead" class="trim-playhead hidden"></div>
                 <div id="singleTrimLine" class="trim-line"><span id="singleTrimTag" class="trim-tag"></span></div>
               </div>
             </div>
             <div class="trim-cut">切點 <span id="singleTrimAt" class="precise"></span><span id="singleTrimNote" class="muted"></span></div>
-            <div class="trim-steps">
+            <div id="singleTrimSteps" class="trim-steps">
               <button type="button" class="ghost small" data-trim="-1s" title="Shift + ←">◀◀ 1 秒</button>
               <button type="button" class="ghost small" data-trim="-1f" title="←">◀ 1 格</button>
               <button type="button" class="ghost small" data-trim="+1f" title="→">1 格 ▶</button>
@@ -168,33 +176,13 @@
             </div>
             <div class="trim-actions">
               <button type="button" class="small" data-trim="play" title="空白鍵">▶ 播放這個接點（前後各 3 秒）</button>
+              <button type="button" class="ghost small hidden" data-trim="stop">回到對照格</button>
+              <button type="button" class="ghost small hidden" data-trim="tour">▶ 切點巡一遍</button>
               <button type="button" class="ghost small hidden" data-trim="reset">還原自動切點</button>
             </div>
-          </div>
-          <div class="player-box">
-            <video id="singlePlayer" class="hidden" controls preload="metadata"></video>
-            <video id="singlePlayerPreload" class="hidden" muted preload="auto" aria-hidden="true"></video>
-            <div id="singleFlash" class="flash-overlay"></div>
-          </div>
-          <div id="singleOutBar" class="out-bar hidden">
-            <span class="muted">成品</span>
-            <div class="out-track">
-              <input id="singleOutRange" type="range" min="0" max="1" step="0.01" value="0" />
-              <div id="singleOutTicks" class="out-ticks"></div>
-            </div>
-            <span id="singleOutTime" class="precise"></span>
-            <button id="singleTourBtn" type="button" class="ghost small">▶ 切點巡一遍</button>
+            <div id="singleTrimPlayStatus" class="trim-play-status muted"></div>
           </div>
           <div id="singleCuts" class="out-cuts"></div>
-          <div id="singleStepBar" class="step-bar hidden">
-            <button class="ghost small" data-step="-1s" title="Shift + ←">◀◀ 1 秒</button>
-            <button class="ghost small" data-step="-1f" title="←">◀ 1 格</button>
-            <button class="ghost small" data-step="+1f" title="→">1 格 ▶</button>
-            <button class="ghost small" data-step="+1s" title="Shift + →">1 秒 ▶▶</button>
-            <span id="singlePrecise" class="precise"></span>
-            <span class="muted">點一下播放器後，← → 逐格、Shift + ← → 逐秒</span>
-          </div>
-          <div id="singlePlayerLabel" class="muted"></div>
         </div>
 
         <div class="v-out out-dock">
@@ -239,9 +227,8 @@
         <div class="timeline-head">
           <strong>Timeline</strong>
           <span id="fullTotal" class="muted"></span>
-          <button id="fullPlayTimelineBtn" class="ghost small">▶ 從頭播放時間軸</button>
           <span class="spacer"></span>
-          <span class="legend"><i class="flash-dot"></i>閃白　<i class="cut-dot"></i>直接接　點時間軸可從該處播放（不用先輸出）</span>
+          <span class="legend"><i class="flash-dot"></i>閃白　<i class="cut-dot"></i>直接接　點段落或接點檢視切點，拖拉段尾可微調</span>
         </div>
         <div id="fullTimeline" class="timeline"></div>
         <div id="fullRuler" class="ruler"></div>
@@ -255,31 +242,39 @@
 
         <div class="v-side">
         <div class="preview-wrap v-player card">
-          <div id="fullTrimEditor" class="trim-editor hidden" tabindex="-1" aria-label="切點微調">
+          <div id="fullTrimEditor" class="trim-editor hidden" tabindex="-1" aria-label="切點檢視與播放">
             <div class="trim-head">
               <strong id="fullTrimTitle"></strong>
               <span id="fullTrimIndex" class="trim-index muted"></span>
               <span class="spacer"></span>
               <button type="button" class="ghost small" data-trim="prev-cut" title="上一個切點（[）">◀ 上個</button>
               <button type="button" class="ghost small" data-trim="next-cut" title="下一個切點（]）">下個 ▶</button>
-              <button type="button" class="ghost small" data-trim="close">收合</button>
             </div>
-            <div class="trim-frames">
-              <figure>
-                <div class="trim-frame-box">
-                  <img id="fullTrimOutImg" alt="" class="hidden" />
-                  <video id="fullTrimOut" muted preload="auto"></video>
-                  <span id="fullTrimLoading" class="trim-loading hidden">載入影格中…</span>
-                </div>
-                <figcaption id="fullTrimOutCap">切點前最後一格</figcaption>
-              </figure>
-              <figure>
-                <div class="trim-frame-box">
-                  <img id="fullTrimInImg" alt="" class="hidden" />
-                  <video id="fullTrimIn" muted preload="auto"></video>
-                </div>
-                <figcaption id="fullTrimInCap">接上來的第一格</figcaption>
-              </figure>
+            <div id="fullTrimStage" class="trim-stage">
+              <div id="fullTrimFrames" class="trim-frames">
+                <figure>
+                  <div class="trim-frame-box" data-trim="play" title="點一下播放這個接點（前後各 3 秒）">
+                    <img id="fullTrimOutImg" alt="" class="hidden" />
+                    <video id="fullTrimOut" muted preload="auto"></video>
+                    <span id="fullTrimLoading" class="trim-loading hidden">載入影格中…</span>
+                  </div>
+                  <figcaption id="fullTrimOutCap">切點前最後一格</figcaption>
+                </figure>
+                <figure>
+                  <div class="trim-frame-box" data-trim="play" title="點一下播放這個接點（前後各 3 秒）">
+                    <img id="fullTrimInImg" alt="" class="hidden" />
+                    <video id="fullTrimIn" muted preload="auto"></video>
+                  </div>
+                  <figcaption id="fullTrimInCap">接上來的第一格</figcaption>
+                </figure>
+              </div>
+              <div id="fullTrimPlayer" class="trim-player-box hidden" title="點一下暫停／繼續播放">
+                <video id="fullTrimPlayA" playsinline preload="metadata"></video>
+                <video id="fullTrimPlayB" class="hidden" playsinline preload="metadata"></video>
+                <div id="fullTrimFlash" class="flash-overlay"></div>
+                <div id="fullTrimPlayBadge" class="trim-play-badge"></div>
+                <span id="fullTrimPlayLoading" class="trim-loading hidden">準備播放中…</span>
+              </div>
             </div>
             <div id="fullTrimStripWrap" class="trim-strip-wrap">
               <div class="trim-strip-head">
@@ -291,11 +286,12 @@
                 <div id="fullTrimFilm" class="trim-film"></div>
                 <canvas id="fullTrimWave" class="trim-wave" height="42"></canvas>
                 <div id="fullTrimMask" class="trim-cut-mask"></div>
+                <div id="fullTrimPlayhead" class="trim-playhead hidden"></div>
                 <div id="fullTrimLine" class="trim-line"><span id="fullTrimTag" class="trim-tag"></span></div>
               </div>
             </div>
             <div class="trim-cut">切點 <span id="fullTrimAt" class="precise"></span><span id="fullTrimNote" class="muted"></span></div>
-            <div class="trim-steps">
+            <div id="fullTrimSteps" class="trim-steps">
               <button type="button" class="ghost small" data-trim="-1s" title="Shift + ←">◀◀ 1 秒</button>
               <button type="button" class="ghost small" data-trim="-1f" title="←">◀ 1 格</button>
               <button type="button" class="ghost small" data-trim="+1f" title="→">1 格 ▶</button>
@@ -303,33 +299,13 @@
             </div>
             <div class="trim-actions">
               <button type="button" class="small" data-trim="play" title="空白鍵">▶ 播放這個接點（前後各 3 秒）</button>
+              <button type="button" class="ghost small hidden" data-trim="stop">回到對照格</button>
+              <button type="button" class="ghost small hidden" data-trim="tour">▶ 切點巡一遍</button>
               <button type="button" class="ghost small hidden" data-trim="reset">還原自動切點</button>
             </div>
-          </div>
-          <div class="player-box">
-            <video id="fullPlayer" class="hidden" controls preload="metadata"></video>
-            <video id="fullPlayerPreload" class="hidden" muted preload="auto" aria-hidden="true"></video>
-            <div id="fullFlash" class="flash-overlay"></div>
-          </div>
-          <div id="fullOutBar" class="out-bar hidden">
-            <span class="muted">成品</span>
-            <div class="out-track">
-              <input id="fullOutRange" type="range" min="0" max="1" step="0.01" value="0" />
-              <div id="fullOutTicks" class="out-ticks"></div>
-            </div>
-            <span id="fullOutTime" class="precise"></span>
-            <button id="fullTourBtn" type="button" class="ghost small">▶ 切點巡一遍</button>
+            <div id="fullTrimPlayStatus" class="trim-play-status muted"></div>
           </div>
           <div id="fullCuts" class="out-cuts"></div>
-          <div id="fullStepBar" class="step-bar hidden">
-            <button class="ghost small" data-step="-1s" title="Shift + ←">◀◀ 1 秒</button>
-            <button class="ghost small" data-step="-1f" title="←">◀ 1 格</button>
-            <button class="ghost small" data-step="+1f" title="→">1 格 ▶</button>
-            <button class="ghost small" data-step="+1s" title="Shift + →">1 秒 ▶▶</button>
-            <span id="fullPrecise" class="precise"></span>
-            <span class="muted">點一下播放器後，← → 逐格、Shift + ← → 逐秒</span>
-          </div>
-          <div id="fullPlayerLabel" class="muted"></div>
         </div>
 
         <div class="v-out out-dock">

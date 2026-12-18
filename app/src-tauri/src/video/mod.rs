@@ -262,8 +262,8 @@ pub async fn video_thumbnails(
 
 /// 切點膠捲條音訊波形的柱狀數量：寬約 360～420px 的軌道畫 180 根約每根 2px，清晰又不佔傳輸量
 const CUT_STRIP_WAVEFORM_BARS: usize = 180;
-/// 切點膠捲條預設縮圖高度（像素）：180p（320×180）在側欄雙格預覽清晰且單張僅約 5KB
-const CUT_STRIP_DEFAULT_HEIGHT: u32 = 180;
+/// 切點膠捲條預設縮圖高度（像素）：270p（480×270）在加大後的右欄雙格預覽清晰且單張約 10KB
+const CUT_STRIP_DEFAULT_HEIGHT: u32 = 270;
 
 /// 切點附近膠捲條＋音訊波形：前端快取在記憶體，拖拉切點時 0ms 即時換圖。
 #[derive(Serialize)]
@@ -849,6 +849,22 @@ pub fn output_path(dir: String, name: String) -> Result<String, String> {
 #[tauri::command]
 pub fn path_exists(path: String) -> bool {
     Path::new(&path).exists()
+}
+
+/// 用系統預設播放器開啟輸出好的影片檔。
+#[tauri::command]
+pub fn open_video_file(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.is_file() {
+        return Err(format!("找不到影片檔案：{}", p.display()));
+    }
+    #[cfg(windows)]
+    let r = command(Path::new("explorer")).arg(p).spawn();
+    #[cfg(target_os = "macos")]
+    let r = command(Path::new("open")).arg(p).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let r = command(Path::new("xdg-open")).arg(p).spawn();
+    r.map(|_| ()).map_err(|e| format!("無法開啟影片：{e}"))
 }
 
 pub(super) fn detect_flash_args(

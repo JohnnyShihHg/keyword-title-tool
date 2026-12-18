@@ -341,10 +341,10 @@ progress { width: 100%; }
 .grow { flex: 1; min-width: 200px; }
 select { font: inherit; color: var(--text); background: var(--input-bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; max-width: 420px; }
 
-.timeline-head { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.timeline-head { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; margin-top: 6px; }
 .timeline { display: flex; align-items: stretch; height: 92px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .timeline-empty { margin: auto; }
-.clip { min-width: 60px; display: flex; flex-direction: column; cursor: pointer; border-right: 1px solid var(--border); position: relative; }
+.clip { min-width: 36px; display: flex; flex-direction: column; cursor: pointer; border-right: 1px solid var(--border); position: relative; }
 .clip:hover { filter: brightness(1.08); }
 .clip-name { font-size: 12px; padding: 2px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #fff; }
 .clip-main .clip-name { background: #2563eb; }
@@ -353,21 +353,16 @@ select { font: inherit; color: var(--text); background: var(--input-bg); border:
 .thumbs { flex: 1; display: flex; overflow: hidden; align-items: center; }
 .thumbs img, .thumbs div { flex: 1 1 0; min-width: 0; height: 100%; object-fit: cover; background: #000; border-right: 1px solid rgba(0,0,0,.4); }
 .thumbs .muted { padding: 0 8px; font-size: 12px; }
-.flash { width: 10px; flex-shrink: 0; background: linear-gradient(90deg, transparent, #fff 40%, #fff 60%, transparent); box-shadow: 0 0 8px #fff; }
+.flash { width: 8px; flex-shrink: 0; background: linear-gradient(90deg, transparent, #fff 40%, #fff 60%, transparent); box-shadow: 0 0 8px #fff; }
 .ruler { display: flex; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: -6px; }
-.ruler span { min-width: 60px; padding-left: 2px; }
-.ruler-end { flex: 0 0 auto; }
+.ruler span { min-width: 36px; padding-left: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ruler-end { flex: 0 0 auto; min-width: auto !important; }
 
-.preview-wrap { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
-/* 用 class 選擇器套到單集、全集兩個播放器（之前用 #player，改 id 後失效，影片以原始 1920px 顯示撐爆版面） */
-.preview-wrap { width: 100%; }
-.preview-wrap video { display: block; width: 100%; max-width: 720px; max-height: 40vh; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; object-fit: contain; }
+.preview-wrap { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; width: 100%; }
+.preview-wrap video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; object-fit: contain; }
 .preview-wrap video.hidden { display: none; }
-/* 時間軸預覽：閃白用白色遮罩模擬，不擋播放器控制列的點擊 */
-.player-box { position: relative; width: 100%; max-width: 720px; }
-.flash-overlay { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; border-radius: 6px; }
-.playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #facc15; box-shadow: 0 0 4px rgba(0,0,0,.6); pointer-events: none; }
-.playhead.hidden { display: none; }
+/* 切點播放：閃白用白色遮罩模擬，不擋點擊 */
+.flash-overlay { position: absolute; inset: 0; z-index: 1; background: #fff; opacity: 0; pointer-events: none; }
 
 .tools-status { display: flex; flex-direction: column; gap: 2px; font-size: 13px; word-break: break-all; }
 .inline-options { display: flex; align-items: center; gap: 12px; }
@@ -428,27 +423,15 @@ select { font: inherit; color: var(--text); background: var(--input-bg); border:
 .seg-mode.hidden { display: none; }
 .seg-mode-btn { transition: none; background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; font-size: 13px; }
 .seg-mode-btn.active { background: var(--border); color: var(--text); font-weight: 500; }
-.seg-trim-time { width: 116px; }
+.seg-trim-time { width: 104px; }
 .seg-trim-info.warn { color: var(--warn); }
 
-/* 播放器逐格／逐秒 */
-.step-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
-.step-bar.hidden { display: none; }
 .precise { font-variant-numeric: tabular-nums; font-weight: bold; min-width: 9em; }
 
-/* 成品進度條：播放器自己的進度條是原始檔長度，這條才是成品 */
-.out-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; width: 100%; max-width: 720px; font-size: 13px; }
-.out-bar.hidden { display: none; }
-.out-bar input[type=range] { width: 100%; margin: 0; }
-/* 全集總覽：成品進度條上每個切點一條刻度，下面一排可以點的切點 */
-.out-track { position: relative; flex: 1 1 220px; min-width: 220px; display: flex; align-items: center; }
-.out-ticks { position: absolute; inset: 0 8px; pointer-events: none; }
-.out-tick { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--accent); opacity: 0.8; pointer-events: auto; cursor: pointer; }
-.out-tick.cut { background: var(--muted); }
-.out-tick.active { opacity: 1; box-shadow: 0 0 0 2px var(--accent); }
-.out-cuts { display: flex; flex-wrap: wrap; gap: 4px 6px; width: 100%; max-width: 720px; font-size: 12px; }
+/* 切點快速切換膠囊 */
+.out-cuts { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; font-size: 12px; }
 .out-cuts:empty { display: none; }
-.out-cut { border: 1px solid var(--border); border-radius: 12px; padding: 1px 8px; background: transparent; cursor: pointer; font: inherit; color: inherit; }
+.out-cut { border: 1px solid var(--border); border-radius: 12px; padding: 2px 10px; background: transparent; cursor: pointer; font: inherit; color: inherit; }
 .out-cut.active { border-color: var(--accent); background: var(--accent); color: #fff; }
 
 /* 全集：自動抓閃白 */
@@ -512,10 +495,10 @@ input { padding: 6px 10px; }
 .acc > summary { display: none; }
 .acc:not([open]) { display: none; }
 
-/* 寬視窗：左欄精簡素材清單＋Timeline，右欄擴大給切點秒拉預覽與波形 */
+/* 寬視窗：左欄緊湊靠左（素材清單＋Timeline），右欄吃滿剩餘空間給切點檢視與播放 */
 .acc-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(460px, 46%, 680px);
+  grid-template-columns: clamp(440px, 36%, 540px) minmax(0, 1fr);
   grid-template-areas: "src side" "timeline side";
   grid-template-rows: auto 1fr;
   align-items: start;
@@ -529,11 +512,9 @@ input { padding: 6px 10px; }
 .v-src.card { gap: 8px; }
 .v-timeline .timeline-head { margin-top: 0; }
 
-.preview-wrap.card { align-items: stretch; }
-.preview-wrap video, .player-box { max-width: none; }
-.preview-wrap video { max-height: 50vh; border-radius: 10px; }
-/* 切點微調器開著時不放黑色提示框：提示框在微調器上面，按播放後提示框消失，微調器會往上跳（11/07） */
-.v-player:not(:has(.player-box video:not(.hidden))):not(:has(.trim-editor:not(.hidden)))::before { content: "按「▶ 從頭播放時間軸」或點時間軸，在這裡播放"; display: flex; align-items: center; justify-content: center; aspect-ratio: 16 / 9; border-radius: 10px; background: #111; color: #8b8e98; font-size: 12px; padding: 12px; text-align: center; }
+.preview-wrap.card { align-items: stretch; gap: 12px; }
+.preview-wrap video { max-width: none; max-height: none; }
+.v-player:not(:has(.trim-editor:not(.hidden)))::before { content: "放入影片後，在這裡檢視並播放每個切點"; display: flex; align-items: center; justify-content: center; aspect-ratio: 16 / 9; max-height: 46vh; border-radius: 10px; background: #111; color: #8b8e98; font-size: 13px; padding: 12px; text-align: center; }
 
 /* 輸出：寬視窗是右欄的一張卡片；縮小時浮在視窗最底（見下方 @media） */
 .out-dock { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--shadow); }
@@ -546,7 +527,7 @@ input { padding: 6px 10px; }
   .v-side { display: contents; }
   .v-player { grid-area: player; }
   .v-out { grid-area: out; }
-  .preview-wrap video { max-height: 60vh; }
+  .trim-player-box { width: 100%; }
   .out-dock {
     position: sticky;
     bottom: 0;
@@ -589,7 +570,7 @@ input { padding: 6px 10px; }
 }
 .seg-file-btn.empty { color: var(--muted); font-weight: 400; border-style: dashed; border-color: var(--border); }
 .seg-file-btn:hover { border-color: var(--accent); color: var(--accent); filter: none; }
-.seg-row-controls { padding-left: 58px; font-size: 12px; }
+.seg-row-controls { padding-left: 0; font-size: 12px; }
 .seg-row .vlabel { color: var(--muted); }
 .flash-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); font-size: 12px; }
 .seg-row:last-child { border-bottom: none; }
@@ -644,20 +625,62 @@ input { padding: 6px 10px; }
 @keyframes landed { 0% { background: color-mix(in srgb, var(--accent) 22%, transparent); } 100% { background: transparent; } }
 @media (prefers-reduced-motion: reduce) { .fly-chip { display: none; } .seg-row.landed, .block.landed { animation: none; } }
 
-/* 切點微調器：左右即時影格對照＋可拖拉膠捲條與音訊波形，0ms 秒拉切點 */
-.trim-editor { display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); outline: none; }
+/* 切點微調與播放：上半主視窗（雙格對照／原地無縫播放）＋可拖拉膠捲條與音訊波形 */
+.trim-editor { display: flex; flex-direction: column; gap: 10px; outline: none; }
 .trim-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .trim-index { font-size: 12px; font-variant-numeric: tabular-nums; }
-.trim-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.trim-stage { width: 100%; }
+.trim-frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.trim-frames.hidden { display: none; }
 .trim-frames figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
-.trim-frame-box { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 8px; overflow: hidden; }
+.trim-frames figure.hidden { display: none; }
+.trim-frame-box { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 10px; overflow: hidden; cursor: pointer; }
 .trim-frames figure:first-child .trim-frame-box { box-shadow: 0 0 0 2px var(--accent); }
+.trim-frame-box:hover { filter: brightness(1.04); }
 .trim-frame-box video, .trim-frame-box img { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
-.trim-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); color: #fff; font-size: 12px; }
+.trim-player-box {
+  position: relative;
+  width: min(100%, calc(48vh * 16 / 9));
+  margin: 0 auto;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border-radius: 10px;
+  overflow: hidden;
+  cursor: pointer;
+}
+.trim-player-box.hidden { display: none; }
+.trim-player-box video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  background: #000;
+  border-radius: 0;
+}
+.trim-player-box video.hidden { display: none; }
+.trim-play-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 2;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .65);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.trim-play-badge:empty { display: none; }
+.trim-loading { position: absolute; inset: 0; z-index: 3; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); color: #fff; font-size: 13px; }
+.trim-loading.hidden { display: none; }
 .trim-frames figcaption { font-size: 12px; color: var(--muted); text-align: center; }
 
-/* 切點膠捲條＋音訊波形＋可拖曳紅線 */
+/* 切點膠捲條＋音訊波形＋可拖曳紅線＋播放進度線 */
 .trim-strip-wrap { display: flex; flex-direction: column; gap: 4px; }
+.trim-strip-wrap.hidden { display: none; }
 .trim-strip-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .trim-range-label { font-size: 12px; font-variant-numeric: tabular-nums; text-align: center; flex: 1; }
 .trim-strip {
@@ -670,7 +693,7 @@ input { padding: 6px 10px; }
   user-select: none;
   touch-action: none;
 }
-.trim-film { display: flex; height: 54px; width: 100%; background: #000; }
+.trim-film { display: flex; height: 60px; width: 100%; background: #000; }
 .trim-film img { flex: 1 1 0; min-width: 0; height: 100%; object-fit: cover; display: block; pointer-events: none; border-right: 1px solid rgba(0, 0, 0, .4); }
 .trim-wave { display: block; width: 100%; height: 42px; background: var(--bg); border-top: 1px solid var(--border); pointer-events: none; }
 .trim-cut-mask {
@@ -681,6 +704,18 @@ input { padding: 6px 10px; }
   background: rgba(0, 0, 0, .45);
   pointer-events: none;
 }
+.trim-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #facc15;
+  box-shadow: 0 0 6px rgba(0, 0, 0, .8);
+  pointer-events: none;
+  z-index: 2;
+}
+.trim-playhead.hidden { display: none; }
 .trim-line {
   position: absolute;
   top: 0;
@@ -690,6 +725,7 @@ input { padding: 6px 10px; }
   background: var(--danger);
   box-shadow: 0 0 6px var(--danger);
   pointer-events: none;
+  z-index: 3;
 }
 .trim-tag {
   position: absolute;
@@ -706,7 +742,11 @@ input { padding: 6px 10px; }
 }
 
 .trim-cut { font-size: 13px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-.trim-steps, .trim-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.trim-steps, .trim-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.trim-steps.hidden { display: none; }
+.trim-play-status { font-size: 12px; }
+.trim-play-status:empty { display: none; }
+.trim-play-status.warn { color: var(--warn); }
 .timeline .flash, .timeline .cut { cursor: pointer; }
 .timeline .flash:hover, .timeline .cut:hover { filter: drop-shadow(0 0 4px var(--accent)); }
 @media (max-width: 900px) {

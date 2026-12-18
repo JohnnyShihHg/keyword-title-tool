@@ -25,6 +25,12 @@ const CUT_STRIP_FILM_SLOTS = 10;
 const CUT_STRIP_CACHE_LIMIT = 24;
 /** 拖拉 Timeline 切點把手超過幾像素才視為拖曳（以下視為點擊開啟微調器） */
 const HANDLE_DRAG_THRESHOLD_PX = 4;
+/** 切點播放器載入／跳轉逾時上限（毫秒）：避免異常檔或無回應串流一直卡在準備中 */
+const VIDEO_PREPARE_TIMEOUT_MS = 10000;
+/** 播放器當前時間與目標差距超過此秒數才重新 seek（小於半格不重跳，減少卡頓） */
+const VIDEO_SEEK_TOLERANCE_SECS = 0.02;
+/** 切點播放接近段尾提前切換／停止的緩衝（秒）：rAF 間隔約 16ms，20ms 可在切點準確換段不超播 */
+const CUT_PLAY_END_MARGIN_SECS = 0.02;
 
 /**
  * 所有素材，key → { path, info: ProbeInfo, start, end }。
@@ -151,6 +157,68 @@ function promoTailOverlapSecs(duration, cutEnd, promoTail) {
   const effectiveEnd = cutEnd ?? duration;
   const overlap = effectiveEnd - promoStart;
   return overlap > PROMO_TAIL_OVERLAP_TOLERANCE_SECS ? overlap : null;
+}
+
+/** 算出「播放這個接點（前後各 previewSecs 秒）」的兩段播法與閃白半長。 */
+function buildCutPreviewPlan({
+  startA = 0,
+  endA = 0,
+  hasNext = false,
+  startB = 0,
+  endB = 0,
+  flash = false,
+  transitionSecs = 0.5,
+  previewSecs = CUT_PREVIEW_SECS,
+}) {
+  const safeStartA = Math.max(0, startA);
+  const safeEndA = Math.max(safeStartA, endA);
+  const playFromA = Math.max(safeStartA, safeEndA - Math.max(0, previewSecs));
+  const safeStartB = Math.max(0, startB);
+  const safeEndB = Math.max(safeStartB, endB);
+  const nextReady = Boolean(hasNext && safeEndB > safeStartB);
+  const stopAtB = nextReady ? Math.min(safeEndB, safeStartB + Math.max(0, previewSecs)) : safeStartB;
+  const halfFlash = nextReady && flash && transitionSecs > 0 ? transitionSecs / 2 : 0;
+  return {
+    playFromA,
+    stopAtA: safeEndA,
+    hasNext: nextReady,
+    playFromB: safeStartB,
+    stopAtB,
+    halfFlash,
+  };
+}
+
+/** 切點播放某時刻的閃白遮罩不透明度（0～1）：前段尾半個過場淡白、後段頭半個過場退白。 */
+function cutPreviewFlashOpacity(phase, currentTime, plan) {
+  const half = plan?.halfFlash || 0;
+  if (!(half > 0)) return 0;
+  if (phase === "a") {
+    const startWhite = plan.stopAtA - half;
+    return currentTime > startWhite ? Math.min(1, Math.max(0, (currentTime - startWhite) / half)) : 0;
+  }
+  if (phase === "b") {
+    const endWhite = plan.playFromB + half;
+    return currentTime < endWhite ? Math.min(1, Math.max(0, 1 - (currentTime - plan.playFromB) / half)) : 0;
+  }
+  return 0;
+}
+
+/** 切點播放每一格要做的狀態轉換：continue／switch-to-b／done。 */
+function cutPreviewPhaseAction(phase, currentTime, ended, plan, marginSecs = CUT_PLAY_END_MARGIN_SECS) {
+  const margin = Math.max(0, marginSecs);
+  if (phase === "a") {
+    if (ended || currentTime >= plan.stopAtA - margin) {
+      return plan.hasNext ? "switch-to-b" : "done";
+    }
+    return "continue";
+  }
+  if (phase === "b") {
+    if (ended || currentTime >= plan.stopAtB - margin) {
+      return "done";
+    }
+    return "continue";
+  }
+  return "done";
 }
 
 // --- 完成提示：提示框＋提示音 ---
