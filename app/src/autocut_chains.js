@@ -14,7 +14,7 @@ const AC_CHAIN_STATES = {
 
 /** 一支要串的影片（YT 網址或檔案） */
 function acNewVideo(src = "yt") {
-  return { src, url: "", ytPath: "", file: "", startText: "", endText: "", start: null, end: null, flash: true, ytStatus: "" };
+  return { src, url: "", ytPath: "", file: "", startText: "", endText: "", start: null, end: null, flash: true, ytStatus: "", ytError: false };
 }
 
 /** 預設：每段都接 45 秒 promo；第三、六段另外串一支 YT（閃白） */
@@ -58,7 +58,10 @@ async function acLoadChains() {
       const v = { ...acNewVideo(s.src || "yt"), url: s.url || "", ytPath: s.ytPath || s.path || "", file: s.file || "", startText: s.startText || "", endText: s.endText || "", start: s.start ?? null, end: s.end ?? null, flash: s.flash !== false };
       c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.yt_mode || !acVideoEmpty(v) ? [v] : [] };
     }
-    for (const v of c.videos) v.ytStatus = acVideoStatus(v);
+    for (const v of c.videos) {
+      v.ytStatus = acVideoStatus(v);
+      v.ytError = false;
+    }
     acChains[n] = c;
   }
   acBuildChainRows();
@@ -151,9 +154,10 @@ function acBuildVideoItems(n) {
         <input class="ac-end ac-time" spellcheck="false" placeholder="結尾" title="到這裡結束，支援小數秒（如 6:57.3、0657.25；空白＝到最後）" />
         <label class="ac-flash-label" title="接在前一支後面時閃白"><input type="checkbox" class="ac-flash switch" />閃白</label>
         <span class="ac-yt-status muted"></span>
+        <button type="button" class="ghost small ac-video-retry hidden" title="重新下載這支 YouTube">重試</button>
         <button type="button" class="ghost small danger ac-video-del" title="刪掉這支">刪除</button>`;
       const q = (s) => item.querySelector(s);
-      acVideoEls.set(v, q(".ac-yt-status"));
+      acVideoEls.set(v, { status: q(".ac-yt-status"), retry: q(".ac-video-retry") });
       const srcSel = q(".ac-src");
       const urlInput = q(".ac-url");
       const pickBtn = q(".ac-pick");
@@ -171,14 +175,14 @@ function acBuildVideoItems(n) {
       srcSel.addEventListener("change", () => {
         v.src = srcSel.value;
         syncSrc();
-        acYtStatus(v, acVideoStatus(v));
+        acYtStatus(v, acVideoStatus(v), false);
         acPushChain(n);
       });
       pickBtn.addEventListener("click", async () => {
         const path = await pickVideo();
         if (!path) return;
         v.file = path;
-        acYtStatus(v, acVideoStatus(v));
+        acYtStatus(v, acVideoStatus(v), false);
         acPushChain(n);
       });
       flashBox.addEventListener("change", () => {
@@ -190,7 +194,10 @@ function acBuildVideoItems(n) {
         v.ytPath = "";
         acPushChain(n);
         if (v.url) acDownloadYt(n, v);
-        else acYtStatus(v, "");
+        else acYtStatus(v, "", false);
+      });
+      q(".ac-video-retry").addEventListener("click", () => {
+        if (v.url) acDownloadYt(n, v);
       });
       for (const [sel, key] of [
         [".ac-start", "start"],
@@ -221,7 +228,7 @@ function acBuildVideoItems(n) {
         acBuildVideoItems(n);
         acPushChain(n);
       });
-      acYtStatus(v, v.ytStatus);
+      acYtStatus(v, v.ytStatus, !!v.ytError);
       return item;
     }),
   );
@@ -230,10 +237,16 @@ function acBuildVideoItems(n) {
   }
 }
 
-function acYtStatus(v, text) {
+function acYtStatus(v, text, isError = false) {
   v.ytStatus = text;
-  const el = acVideoEls.get(v);
-  if (el) el.textContent = text;
+  v.ytError = isError;
+  const els = acVideoEls.get(v);
+  if (!els) return;
+  els.status.textContent = text;
+  els.status.title = text;
+  els.status.classList.toggle("bad", isError);
+  els.status.classList.toggle("muted", !isError);
+  els.retry.classList.toggle("hidden", !(isError && v.src === "yt" && v.url));
 }
 
 // YT 一次下載一支
@@ -245,19 +258,19 @@ listen("yt-progress", ({ payload }) => {
 
 function acDownloadYt(n, v) {
   const url = v.url;
-  acYtStatus(v, "排隊下載…");
+  acYtStatus(v, "排隊下載…", false);
   acYtQueue = acYtQueue.then(async () => {
     if (v.url !== url || !acChains[n].videos.includes(v)) return; // 排隊時網址改了、刪掉了
     acYtActive = v;
-    acYtStatus(v, "下載中…");
+    acYtStatus(v, "下載中…", false);
     try {
       const path = await invoke("download_youtube", { url });
       if (v.url !== url) return;
       v.ytPath = path;
-      acYtStatus(v, "已下載");
+      acYtStatus(v, "已下載", false);
       acPushChain(n);
     } catch (e) {
-      acYtStatus(v, `★ ${e}`);
+      acYtStatus(v, `⚠ ${e}`, true);
     } finally {
       acYtActive = null;
     }

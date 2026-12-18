@@ -27,6 +27,19 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// 登入過期時的錯誤訊息；畫面靠開頭這幾個字認出來（youtube.js 的 YT_EXPIRED）
 pub const EXPIRED: &str = "YouTube 登入已過期";
 
+/// 配額用完時的錯誤訊息前綴；畫面靠開頭這幾個字認出來（youtube.js 的 YT_QUOTA）
+pub const QUOTA_EXCEEDED: &str = "今日 YouTube API 配額已用完";
+
+/// 登入當下若剛好配額用完讀不到頻道名，先顯示這個佔位文字，等之後配額恢復自動補上
+const CHANNEL_PENDING_LABEL: &str = "已登入（待讀取頻道名）";
+
+/// 單頁最多拉幾筆播放清單（YouTube Data API v3 上限為 50，每頁只算 1 點配額）
+const PLAYLIST_PAGE_SIZE: usize = 50;
+/// 完整載入播放清單最多拉幾頁（5000 筆，防止異常分頁無限迴圈）
+const PLAYLIST_MAX_PAGES: usize = 100;
+/// 輪詢或上傳前檢查「今天新開的必選清單」只抓最新幾頁（新清單排在最前面，1 頁＝50 筆＝1 點配額）
+const PLAYLIST_RECENT_PAGES: usize = 1;
+
 /// access token 剩不到這麼久就先換新的（傳完影片後設縮圖、等 YouTube 查得到影片、加好幾個播放清單，前後可能要好幾分鐘）
 const TOKEN_MARGIN_SECS: u64 = 600;
 
@@ -154,21 +167,38 @@ pub(super) fn check_client(settings: &Settings) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn format_http_error(code: u16, body: &str) -> String {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let msg = parsed
+        .as_ref()
+        .and_then(|v| {
+            v["error"]["message"]
+                .as_str()
+                .or(v["error_description"].as_str())
+                .or(v["error"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.to_string());
+    let is_quota = code == 403
+        && (parsed
+            .as_ref()
+            .and_then(|v| v["error"]["errors"].as_array())
+            .is_some_and(|errs| {
+                errs.iter()
+                    .any(|e| e["reason"].as_str() == Some("quotaExceeded"))
+            })
+            || msg.to_lowercase().contains("exceeded your quota"));
+    if is_quota {
+        return format!("{QUOTA_EXCEEDED}（台灣時間下午 4 點重置；{msg}）");
+    }
+    format!("HTTP {code}：{msg}")
+}
+
 pub(super) fn http_err(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, r) => {
             let body = r.into_string().unwrap_or_default();
-            let msg = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v["error"]["message"]
-                        .as_str()
-                        .or(v["error_description"].as_str())
-                        .or(v["error"].as_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or(body);
-            format!("HTTP {code}：{msg}")
+            format_http_error(code, &body)
         }
         e => e.to_string(),
     }
@@ -273,6 +303,46 @@ fn channel_title(token: &str) -> Result<String, String> {
         .to_string())
 }
 
+fn resolve_login_channel(
+    result: Result<String, String>,
+) -> Result<(String, Option<String>), String> {
+    match result {
+        Ok(ch) => Ok((ch, None)),
+        // 已經拿到有效的 refresh_token，只因今日配額滿了讀不到頻道名：照常存下登入，避免讓使用者反覆重登
+        Err(e) if e.starts_with(QUOTA_EXCEEDED) => Ok((String::new(), Some(e))),
+        Err(e) => Err(e),
+    }
+}
+
+fn playlist_page_limit(recent_only: bool) -> usize {
+    if recent_only {
+        PLAYLIST_RECENT_PAGES
+    } else {
+        PLAYLIST_MAX_PAGES
+    }
+}
+
+fn fill_missing_channel(app: &AppHandle, settings: &Settings) {
+    let needs_channel = {
+        let st = app.state::<YoutubeState>();
+        let _guard = st.file_lock.lock().unwrap();
+        load_token(app).is_some_and(|t| !t.expired && t.channel.is_empty())
+    };
+    if !needs_channel {
+        return;
+    }
+    if let Ok(ch) = with_token(app, settings, channel_title) {
+        let st = app.state::<YoutubeState>();
+        let _guard = st.file_lock.lock().unwrap();
+        if let Some(mut t) = load_token(app) {
+            if t.channel.is_empty() {
+                t.channel = ch;
+                let _ = save_token(app, &t);
+            }
+        }
+    }
+}
+
 /// 開瀏覽器登入 Google，等本機回呼拿到授權碼，換成 refresh token 存起來。回傳頻道名稱。
 fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<String, String> {
     check_client(settings)?;
@@ -356,7 +426,7 @@ fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<St
         );
     }
     let access = v["access_token"].as_str().unwrap_or_default().to_string();
-    let channel = channel_title(&access)?;
+    let (channel, quota_err) = resolve_login_channel(channel_title(&access))?;
     save_token(
         app,
         &Token {
@@ -367,6 +437,9 @@ fn login(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Result<St
             expired: false,
         },
     )?;
+    if let Some(e) = quota_err {
+        return Err(format!("已儲存登入，但{e}"));
+    }
     Ok(channel)
 }
 
@@ -383,7 +456,11 @@ pub fn yt_account(app: AppHandle) -> AccountStatus {
     match load_token(&app) {
         Some(t) => AccountStatus {
             logged_in: !t.expired,
-            channel: t.channel,
+            channel: if t.channel.is_empty() {
+                CHANNEL_PENDING_LABEL.to_string()
+            } else {
+                t.channel
+            },
             expired: t.expired,
         },
         None => AccountStatus {
@@ -518,15 +595,21 @@ pub struct Playlist {
     title: String,
 }
 
-/// 頻道的播放清單（給下拉選單）
+/// 頻道的播放清單（給下拉選單）。
+/// `recent_only = true` 時只抓最新 1 頁（50 筆＝1 點配額），用來補抓今天新開的必選清單，避免把每日配額燒光。
 #[tauri::command]
-pub async fn yt_playlists(app: AppHandle, settings: Settings) -> Result<Vec<Playlist>, String> {
+pub async fn yt_playlists(
+    app: AppHandle,
+    settings: Settings,
+    recent_only: Option<bool>,
+) -> Result<Vec<Playlist>, String> {
+    let max_pages = playlist_page_limit(recent_only.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || {
         let mut out = Vec::new();
         let mut page = String::new();
-        loop {
+        for _ in 0..max_pages {
             let url = format!(
-                "https://www.googleapis.com/youtube/v3/playlists?part=snippet&mine=true&maxResults=50&pageToken={}",
+                "https://www.googleapis.com/youtube/v3/playlists?part=snippet&mine=true&maxResults={PLAYLIST_PAGE_SIZE}&pageToken={}",
                 enc(&page)
             );
             let v = with_token(&app, &settings, |token| yt_get_json(token, &url))?;
@@ -539,13 +622,12 @@ pub async fn yt_playlists(app: AppHandle, settings: Settings) -> Result<Vec<Play
                         .to_string(),
                 });
             }
-            // 以前讀到 500 個就停，頻道清單多時後面的（例如「社會最前線」）會漏掉；
-            // 一頁 50 個、1 個配額單位，讀到最後（上限 5000 個防止無限迴圈）
             match v["nextPageToken"].as_str() {
-                Some(t) if out.len() < 5000 => page = t.to_string(),
-                _ => break,
+                Some(t) => page = t.to_string(),
+                None => break,
             }
         }
+        fill_missing_channel(&app, &settings);
         Ok(out)
     })
     .await

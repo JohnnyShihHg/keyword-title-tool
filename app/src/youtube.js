@@ -33,14 +33,38 @@ function ytMessage(text) {
 
 // 登入過期（同意畫面在「測試」狀態約 7 天）：Rust 端錯誤訊息以這幾個字開頭
 const YT_EXPIRED = "YouTube 登入已過期";
+// 配額用完：Rust 端錯誤訊息包含這幾個字
+const YT_QUOTA = "今日 YouTube API 配額已用完";
+/** 配額滿了之後先暫停背景輪詢這麼久（30 分鐘），避免繼續空打 API */
+const YT_QUOTA_COOLDOWN_MS = 30 * 60 * 1000;
+/** 平常沒有成品在等時，背景補查「今天新開的必選清單」的間隔（5 分鐘，每次只抓最新 1 頁＝1 點配額） */
+const YT_PLAYLIST_IDLE_POLL_MS = 5 * 60 * 1000;
+/** 點開播放清單選單時，距離上次檢查至少隔這麼久才補抓最新 1 頁（60 秒） */
+const YT_PLAYLIST_PICKER_COOLDOWN_MS = 60 * 1000;
+
 let ytExpired = false;
 let ytExpiredNoticed = false;
+let ytQuotaBlockedUntil = 0;
+let ytPlaylistsLoadedFull = false;
+let ytPlaylistsLastCheckAt = 0;
+let ytPlaylistsBusy = false;
 
-async function ytShowAccount() {
+function ytQuotaBlocked() {
+  return Date.now() < ytQuotaBlockedUntil;
+}
+
+function ytCheckQuota(e) {
+  if (!String(e).includes(YT_QUOTA)) return false;
+  ytQuotaBlockedUntil = Date.now() + YT_QUOTA_COOLDOWN_MS;
+  return true;
+}
+
+async function ytShowAccount({ skipPlaylists = false } = {}) {
   const a = await invoke("yt_account");
   ytLoggedIn = a.logged_in;
   ytExpired = a.expired;
   if (!a.expired) ytExpiredNoticed = false;
+  if (!a.logged_in) ytPlaylistsLoadedFull = false;
   $("ytAccount").textContent = a.expired ? `${a.channel}：登入已過期，請重新登入` : a.logged_in ? a.channel : "還沒登入";
   const bar = $("ytAccount").closest(".ac-account");
   bar.classList.toggle("on", a.logged_in);
@@ -52,7 +76,9 @@ async function ytShowAccount() {
     ytExpiredNoticed = true;
     showNotice({ title: "YouTube 登入已過期", message: "到自動切段頁按「重新登入」；登入後自動上傳會接著跑。" });
   }
-  if (a.logged_in) ytLoadPlaylists();
+  if (a.logged_in && !skipPlaylists && !ytPlaylistsLoadedFull && !ytQuotaBlocked()) {
+    ytLoadPlaylists({ recentOnly: false });
+  }
   ytUpdate();
 }
 
@@ -65,12 +91,15 @@ function ytCheckExpired(e) {
 
 $("ytLoginBtn").addEventListener("click", async () => {
   // 不停用按鈕：Google 擋下或關掉分頁時不會回來，再按一次就取消上一次、重開登入頁
+  ytQuotaBlockedUntil = 0;
+  ytPlaylistsLoadedFull = false;
   ytMessage("已開瀏覽器，請在 Google 頁面登入並允許…（沒反應就再按一次）");
   try {
     const channel = await invoke("yt_login", { settings });
     ytMessage(`登入完成：${channel}`);
   } catch (e) {
     if (String(e) === "CANCELED") return; // 被新的一次取代
+    ytCheckQuota(e);
     ytMessage(String(e));
   }
   ytShowAccount();
@@ -78,6 +107,9 @@ $("ytLoginBtn").addEventListener("click", async () => {
 
 $("ytLogoutBtn").addEventListener("click", async () => {
   await invoke("yt_logout").catch((e) => ytMessage(String(e)));
+  ytPlaylists = [];
+  ytPlaylistsLoadedFull = false;
+  ytQuotaBlockedUntil = 0;
   ytMessage("");
   ytShowAccount();
 });
@@ -283,6 +315,16 @@ function ytPlaylistPicker(getIds, setIds, emptyText) {
     place();
     pop.classList.remove("hidden");
     search.focus();
+    // 必選清單還沒出現時，點開選單順手補抓最新 1 頁（1 點配額），讓同事剛開的清單馬上出現
+    if (
+      ytLoggedIn &&
+      !ytExpired &&
+      !ytQuotaBlocked() &&
+      ytRequired().missing.length > 0 &&
+      Date.now() - ytPlaylistsLastCheckAt >= YT_PLAYLIST_PICKER_COOLDOWN_MS
+    ) {
+      ytLoadPlaylists({ recentOnly: ytPlaylistsLoadedFull });
+    }
   };
   search.oninput = render;
   // 從別的地方複製來的名稱：自己接手貼上（只取第一行、去頭尾空白），貼完馬上篩選
@@ -308,7 +350,10 @@ function ytPlaylistPicker(getIds, setIds, emptyText) {
     render();
   };
   pop.querySelector(".yt-pl-done").onclick = () => pop.classList.add("hidden");
-  wrap.refresh = summary;
+  wrap.refresh = () => {
+    summary();
+    if (!pop.classList.contains("hidden")) render();
+  };
   summary();
   return wrap;
 }
@@ -321,16 +366,36 @@ document.addEventListener("mousedown", (e) => {
 });
 $("page-autocut").addEventListener("scroll", ytClosePickers, { passive: true });
 
-/** 登入後讀頻道的播放清單（完整，分頁讀到最後） */
-async function ytLoadPlaylists() {
+function ytMergePlaylists(incoming) {
+  const byId = new Map(ytPlaylists.map((p) => [p.id, p]));
+  for (const p of incoming) byId.set(p.id, p);
+  ytPlaylists = [...byId.values()].sort((a, b) => a.title.localeCompare(b.title, "zh-Hant"));
+}
+
+/** 讀頻道的播放清單；recentOnly=true 只抓最新 1 頁（1 點配額）合併進快取，失敗時保留既有快取。 */
+async function ytLoadPlaylists({ recentOnly = false } = {}) {
+  if (ytPlaylistsBusy) return;
+  ytPlaylistsBusy = true;
+  ytPlaylistsLastCheckAt = Date.now();
   try {
-    ytPlaylists = await invoke("yt_playlists", { settings });
+    const list = await invoke("yt_playlists", { settings, recentOnly });
+    ytQuotaBlockedUntil = 0;
+    if (recentOnly && ytPlaylistsLoadedFull) {
+      ytMergePlaylists(list);
+    } else {
+      ytPlaylists = list.slice().sort((a, b) => a.title.localeCompare(b.title, "zh-Hant"));
+      ytPlaylistsLoadedFull = !recentOnly;
+    }
+    if ($("ytAccount").textContent.includes("待讀取頻道名")) {
+      ytShowAccount({ skipPlaylists: true });
+    }
   } catch (e) {
-    ytPlaylists = [];
     if (ytCheckExpired(e)) return;
+    ytCheckQuota(e);
     ytMessage(`讀不到播放清單：${e}`);
+  } finally {
+    ytPlaylistsBusy = false;
   }
-  ytPlaylists.sort((a, b) => a.title.localeCompare(b.title, "zh-Hant"));
   ytRefreshPickers();
   ytUpdate();
 }
@@ -572,7 +637,7 @@ function ytPrivacyLabel(remote) {
 
 /** 傳過的影片每 2 分鐘最多查一次（1 個配額單位查 50 支） */
 async function ytFetchStates(ids) {
-  if (!ytLoggedIn || ytRemoteBusy) return;
+  if (!ytLoggedIn || ytRemoteBusy || ytQuotaBlocked()) return;
   const now = Date.now();
   const due = [...new Set(ids)].filter((id) => !(now - (ytRemoteAt[id] || 0) < 120000));
   if (!due.length) return;
@@ -585,6 +650,7 @@ async function ytFetchStates(ids) {
   } catch (e) {
     ytRemoteBusy = false; // 查不到（沒網路、配額）就先照本機紀錄顯示
     ytCheckExpired(e);
+    ytCheckQuota(e);
   }
 }
 
@@ -631,8 +697,12 @@ async function ytUpload(m, path, again, auto = false) {
     return;
   }
   await ytRefreshMeta();
-  // 必選清單可能是登入後才開的：上傳前再讀一次，才加得進去
-  if (ytLoggedIn && ytRequired().missing.length) await ytLoadPlaylists();
+  // 手動按上傳時先清除配額冷卻，方便配額重置後立刻重試
+  if (!auto) ytQuotaBlockedUntil = 0;
+  // 必選清單可能是登入後才開的：上傳前只補抓最新 1 頁（1 點配額），才加得進去又不浪費配額
+  if (ytLoggedIn && !ytQuotaBlocked() && ytRequired().missing.length) {
+    await ytLoadPlaylists({ recentOnly: ytPlaylistsLoadedFull });
+  }
   m = ytMeta.find((x) => x.number === n);
   if (!m) return ytMessage(`最新的文稿裡沒有${ytName(n)}的標題，沒有上傳`);
   if (auto && ytLinkId(ytDocLink(n))) return ytMessage(`最新的文稿裡${ytName(n)}已經有 YT 連結（別台電腦傳過），不自動上傳`);
@@ -655,6 +725,7 @@ async function ytUpload(m, path, again, auto = false) {
     ytMessage("");
   } catch (e) {
     ytMessage(String(e));
+    ytCheckQuota(e);
     if (ytCheckExpired(e)) ytAutoTried.delete(path); // 重新登入後自動上傳會再試
   }
 }
@@ -729,11 +800,16 @@ async function ytAutoUpload() {
 // 有段在等資料時，每分鐘看一次：當天的播放清單建了沒、共用資料夾的文稿有沒有人改過（沒在編輯就載入，
 // 跟點進文稿時一樣）、縮圖到了沒
 setInterval(async () => {
-  // 必選清單還沒找到就每分鐘重讀，不管有沒有開自動上傳：12/11 同事開了「關鍵時刻20261211全集」，
-  // 但沒開自動上傳時只有登入那一刻讀過清單，手動上傳的各段都沒加進去
-  const listMissing = ytLoggedIn && !ytExpired && ytRequired().missing.length > 0;
-  if (listMissing) await ytLoadPlaylists();
   const waiting = ytMeta.map((m) => ytWaitingFor(m)).filter(Boolean);
+  // 必選清單還沒找到時，只抓最新 1 頁（1 點配額）合併進快取：
+  // 有成品正在等播放清單就每分鐘看一次，平常沒在等就每 5 分鐘看一次；配額滿了就先暫停輪詢
+  if (ytLoggedIn && !ytExpired && !ytQuotaBlocked() && ytRequired().missing.length > 0) {
+    const waitingPlaylist = waiting.some((miss) => miss.some((x) => x.startsWith("播放清單")));
+    const gap = waitingPlaylist ? 0 : YT_PLAYLIST_IDLE_POLL_MS;
+    if (Date.now() - ytPlaylistsLastCheckAt >= gap) {
+      await ytLoadPlaylists({ recentOnly: ytPlaylistsLoadedFull });
+    }
+  }
   if (!waiting.length) return;
   if (syncLoads() && sync.path && !sync.busy && !sync.conflict && !sync.dirty && !syncPaused()) {
     try {

@@ -75,3 +75,33 @@ fn cancelable_sleep_exits_immediately_when_canceled() {
     assert!(sleep_cancelable(Duration::from_secs(10), &cancel));
     assert!(t.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn quota_403_gets_plain_reset_hint_and_login_keeps_token() {
+    let body = r#"{"error":{"code":403,"message":"The request cannot be completed because you have exceeded your quota.","errors":[{"reason":"quotaExceeded"}]}}"#;
+    let msg = format_http_error(403, body);
+    assert!(msg.starts_with(QUOTA_EXCEEDED), "{msg}");
+    assert!(msg.contains("下午 4 點重置"), "{msg}");
+
+    // 其他 403（非配額）維持原本格式
+    let other_403 = r#"{"error":{"code":403,"message":"Forbidden"}}"#;
+    assert_eq!(format_http_error(403, other_403), "HTTP 403：Forbidden");
+
+    // 登入時查頻道名若撞到配額滿，不丟掉剛拿到的 token
+    assert_eq!(
+        resolve_login_channel(Err(msg.clone())),
+        Ok((String::new(), Some(msg)))
+    );
+    assert_eq!(
+        resolve_login_channel(Ok("關鍵時刻".to_string())),
+        Ok(("關鍵時刻".to_string(), None))
+    );
+    assert_eq!(
+        resolve_login_channel(Err("HTTP 500：boom".to_string())),
+        Err("HTTP 500：boom".to_string())
+    );
+
+    // 補抓今日必選清單只抓 1 頁（1 點配額），完整載入上限 100 頁
+    assert_eq!(playlist_page_limit(true), PLAYLIST_RECENT_PAGES);
+    assert_eq!(playlist_page_limit(false), PLAYLIST_MAX_PAGES);
+}

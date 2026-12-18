@@ -380,13 +380,28 @@ async function setClip(key, path, extra = {}) {
 
 // --- 工具狀態 ---
 
-$("toolsWarning").addEventListener("click", (e) => {
-  if (e.target.closest("button")) document.querySelector('.tab[data-page="settings"]').click();
+let ytdlpRuntimeOutdated = false;
+
+function openToolsSettings() {
+  document.querySelector('.tab[data-page="settings"]').click();
+  $("updateYtdlpBtn")?.scrollIntoView({ block: "center" });
+}
+
+for (const id of ["toolsWarning", "acYtdlpWarning"]) {
+  $(id)?.addEventListener("click", (e) => {
+    if (e.target.closest("button")) openToolsSettings();
+  });
+}
+
+listen("ytdlp-outdated", () => {
+  ytdlpRuntimeOutdated = true;
+  refreshTools();
 });
 
 async function refreshTools() {
   const s = await invoke("tools_status");
   const ok = s.ffmpeg && s.ffprobe;
+  const ytdlpOld = !!(s.ytdlp_outdated || ytdlpRuntimeOutdated);
   const row = (name, path) =>
     mkEl("div", null, `${path ? "✓" : "✗"} ${name}：`, mkEl("span", { className: "muted", textContent: path || "未安裝" }));
   $("toolsStatus").replaceChildren(
@@ -396,15 +411,28 @@ async function refreshTools() {
     ...(s.ffmpeg_outdated
       ? [mkEl("div", { className: "tools-outdated", textContent: "⚠ ffmpeg 有新的相容版本（支援較舊的 NVIDIA 顯示卡），請按「重新下載全部」" })]
       : []),
+    ...(ytdlpOld
+      ? [mkEl("div", { className: "tools-outdated", textContent: "⚠ yt-dlp 版本過舊，請按「只更新 yt-dlp」避免 YouTube 下載失敗" })]
+      : []),
   );
   const warn = $("toolsWarning");
   warn.replaceChildren(
-    s.ffmpeg_outdated
-      ? "影片工具需要更新（讓舊的 NVIDIA 顯示卡也能硬體加速）。"
-      : "還沒有影片工具（ffmpeg、yt-dlp）。",
-    mkEl("button", { id: "gotoToolsBtn2", className: "small", textContent: "前往設定下載" }),
+    !ok
+      ? "還沒有影片工具（ffmpeg、yt-dlp）。"
+      : s.ffmpeg_outdated
+        ? "影片工具需要更新（讓舊的 NVIDIA 顯示卡也能硬體加速）。"
+        : "yt-dlp 版本過舊，下載 YouTube 可能失敗。",
+    mkEl("button", { id: "gotoToolsBtn2", className: "small", textContent: !ok ? "前往設定下載" : "前往設定更新" }),
   );
-  warn.classList.toggle("hidden", !!ok && !s.ffmpeg_outdated);
+  warn.classList.toggle("hidden", !!ok && !s.ffmpeg_outdated && !ytdlpOld);
+  const acWarn = $("acYtdlpWarning");
+  if (acWarn) {
+    acWarn.replaceChildren(
+      "yt-dlp 版本過舊，抓 YouTube 可能失敗。",
+      ...(s.can_install ? [mkEl("button", { type: "button", className: "small", textContent: "前往設定更新" })] : []),
+    );
+    acWarn.classList.toggle("hidden", !ytdlpOld);
+  }
   $("installToolsBtn").textContent = ok && s.ytdlp ? "重新下載全部" : "下載工具";
   $("installToolsBtn").disabled = !s.can_install;
   $("updateYtdlpBtn").disabled = !s.can_install;
@@ -424,6 +452,7 @@ async function installTools(which) {
   });
   try {
     await invoke("install_tools", { which });
+    if (which !== "ffmpeg") ytdlpRuntimeOutdated = false;
     $("toolsMsg").textContent = "下載完成";
     if (which !== "ytdlp") {
       $("encoderReport").textContent = "偵測中…";

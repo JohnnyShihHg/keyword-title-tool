@@ -264,7 +264,15 @@ function renderBlocks() {
                     mkEl("input", { className: "gain", dataset: { field: "gainText" }, type: "number", min: "-20", max: "20", step: "0.5", value: String(blockGain(b)) }),
                     " dB",
                   ),
-                mkEl("span", { className: "block-status vinfo muted", textContent: b.status || (b.type === "video" ? "尚未選擇" : "") }),
+                (() => {
+                  const statusText = b.status || (b.type === "video" ? "尚未選擇" : "");
+                  const isErr = statusText.startsWith("⚠");
+                  return mkEl("span", {
+                    className: `block-status vinfo ${isErr ? "bad" : "muted"}`,
+                    textContent: statusText,
+                    title: statusText,
+                  });
+                })(),
               ),
             ];
       const commitTimeInput = (input) => {

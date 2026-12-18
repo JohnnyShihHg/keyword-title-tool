@@ -3,7 +3,7 @@
 use serde::Serialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub(super) const FFMPEG: &str = "ffmpeg";
@@ -14,6 +14,14 @@ const FFMPEG_BUILD: &str = "7.1.1-essentials";
 const FFMPEG_BUILD_MARKER: &str = "ffmpeg-build.txt";
 pub(super) const FFPROBE: &str = "ffprobe";
 pub(super) const YTDLP: &str = "yt-dlp";
+/// yt-dlp 超過這個天數沒更新就提醒（YouTube 常改版，yt-dlp 超過 90 天自己也會印過舊警告，提前到 60 天提醒）。
+const YTDLP_STALE_DAYS: u64 = 60;
+const SECONDS_PER_DAY: u64 = 86_400;
+
+pub(super) fn is_older_than_days(mtime: SystemTime, now: SystemTime, days: u64) -> bool {
+    now.duration_since(mtime)
+        .is_ok_and(|age| age >= Duration::from_secs(days.saturating_mul(SECONDS_PER_DAY)))
+}
 
 fn tools_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -56,6 +64,8 @@ pub struct ToolsStatus {
     can_install: bool,
     /// 程式資料夾裡的 ffmpeg 不是目前指定的版本，建議重新下載
     ffmpeg_outdated: bool,
+    /// 程式資料夾裡的 yt-dlp 超過指定天數沒更新，建議更新避免 YouTube 下載失敗
+    ytdlp_outdated: bool,
 }
 
 fn status(app: &AppHandle) -> ToolsStatus {
@@ -66,12 +76,19 @@ fn status(app: &AppHandle) -> ToolsStatus {
                 && std::fs::read_to_string(dir.join(FFMPEG_BUILD_MARKER))
                     .map_or(true, |v| v.trim() != FFMPEG_BUILD)
         });
+    let ytdlp_outdated = !downloads_for(false, true).is_empty()
+        && tools_dir(app).is_ok_and(|dir| {
+            std::fs::metadata(dir.join(exe_name(YTDLP)))
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| is_older_than_days(mtime, SystemTime::now(), YTDLP_STALE_DAYS))
+        });
     ToolsStatus {
         ffmpeg: show(FFMPEG),
         ffprobe: show(FFPROBE),
         ytdlp: show(YTDLP),
         can_install: !downloads_for(true, true).is_empty(),
         ffmpeg_outdated,
+        ytdlp_outdated,
     }
 }
 

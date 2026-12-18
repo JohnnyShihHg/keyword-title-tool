@@ -413,6 +413,87 @@ pub fn parse_ytdlp_line(line: &str) -> Option<YtdlpLine> {
         .map(|p| YtdlpLine::FilePath(p.trim().to_string()))
 }
 
+/// yt-dlp stderr 是否印出版本過舊警告（例如超過 90 天未更新）。
+pub fn ytdlp_is_outdated_warning(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    const AGE_HINTS: [&str; 2] = ["older than 90 days", "yt-dlp --update"];
+    AGE_HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// yt-dlp 失敗時，判斷 stderr 是否指向需要更新 yt-dlp（版本過舊、403、簽章或格式解析失敗）。
+pub fn ytdlp_needs_update(stderr: &str) -> bool {
+    if ytdlp_is_outdated_warning(stderr) {
+        return true;
+    }
+    let lower = stderr.to_lowercase();
+    const UPDATE_HINTS: [&str; 6] = [
+        "http error 403",
+        "403: forbidden",
+        "unable to extract",
+        "signature extraction failed",
+        "nsig extraction failed",
+        "requested format is not available",
+    ];
+    UPDATE_HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// 從 yt-dlp stderr 抽出真正失敗的那一行（優先抓 `ERROR:`，略過 `WARNING:` 及其縮排續行）。
+fn extract_ytdlp_cause(stderr: &str) -> String {
+    if let Some(err) = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("ERROR:").map(str::trim))
+        .filter(|s| !s.is_empty())
+    {
+        return err.to_string();
+    }
+    let mut in_warning = false;
+    let mut last_other = None;
+    for raw in stderr.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            in_warning = false;
+            continue;
+        }
+        if trimmed.starts_with("WARNING:") {
+            in_warning = true;
+            continue;
+        }
+        if in_warning && raw.starts_with([' ', '\t']) {
+            continue;
+        }
+        in_warning = false;
+        last_other = Some(trimmed);
+    }
+    if let Some(line) = last_other {
+        return line.to_string();
+    }
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 把 yt-dlp 的失敗輸出整理成人看得懂的訊息：略過開頭 WARNING 雜訊，疑似舊版或改版時提醒更新。
+pub fn explain_ytdlp_error(stderr: &str) -> String {
+    let cause = extract_ytdlp_cause(stderr);
+    if ytdlp_needs_update(stderr) {
+        if cause.is_empty() {
+            "請更新 yt-dlp（設定 → 影片工具 → 只更新 yt-dlp）".to_string()
+        } else {
+            format!("請更新 yt-dlp（設定 → 影片工具 → 只更新 yt-dlp）：{cause}")
+        }
+    } else if cause.is_empty() {
+        "YouTube 下載失敗".to_string()
+    } else {
+        format!("YouTube 下載失敗：{cause}")
+    }
+}
+
 /// 拿掉 Windows 檔名不允許的字元（全形標點可以用，不用換）。
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name

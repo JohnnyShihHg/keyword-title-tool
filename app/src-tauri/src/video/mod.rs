@@ -594,11 +594,15 @@ pub async fn download_youtube(app: AppHandle, url: String) -> Result<String, Str
             }
         }
         let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr = stderr_tail.join().unwrap_or_default();
         if !status.success() {
-            return Err(format!(
-                "YouTube 下載失敗：{}",
-                stderr_tail.join().unwrap_or_default()
-            ));
+            if video::ytdlp_needs_update(&stderr) {
+                let _ = app.emit("ytdlp-outdated", ());
+            }
+            return Err(video::explain_ytdlp_error(&stderr));
+        }
+        if video::ytdlp_is_outdated_warning(&stderr) {
+            let _ = app.emit("ytdlp-outdated", ());
         }
         file_path
             .map(PathBuf::from)

@@ -83,6 +83,18 @@ mod explain_tests {
         assert!(!unbounded.iter().any(|a| a == "-t"));
         assert!(!unbounded.iter().any(|a| a == "-hwaccel"));
     }
+
+    #[test]
+    fn ytdlp_stale_age_check_handles_boundary_and_clock_skew() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 86_400);
+        let fresh = now - Duration::from_secs(59 * 86_400);
+        let stale = now - Duration::from_secs(60 * 86_400);
+        let future = now + Duration::from_secs(60);
+        assert!(!super::super::tools::is_older_than_days(fresh, now, 60));
+        assert!(super::super::tools::is_older_than_days(stale, now, 60));
+        assert!(!super::super::tools::is_older_than_days(future, now, 60));
+    }
 }
 
 /// 實測同資料夾 promo 自動切換（設定 KTT_TOOLS_DIR 與 KTT_PROMO_DIR）。

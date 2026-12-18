@@ -358,6 +358,56 @@ fn ytdlp_lines() {
 }
 
 #[test]
+fn explain_ytdlp_error_surfaces_update_hint_instead_of_warning_prefix() {
+    let outdated_403 = "\
+WARNING: Your yt-dlp version (2026.08.19) is older than 90 days!
+         It is strongly recommended to always use the latest version.
+         Run \"yt-dlp --update\" or \"yt-dlp -U\" to update.
+         To suppress this warning, add --no-update to your command/config.
+WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default
+ERROR: unable to download video data: HTTP Error 403: Forbidden";
+    assert!(ytdlp_is_outdated_warning(outdated_403));
+    assert!(ytdlp_needs_update(outdated_403));
+    let msg = explain_ytdlp_error(outdated_403);
+    assert!(
+        msg.starts_with("請更新 yt-dlp（設定 → 影片工具 → 只更新 yt-dlp）："),
+        "{msg}"
+    );
+    assert!(msg.contains("HTTP Error 403: Forbidden"), "{msg}");
+    assert!(!msg.contains("WARNING:"), "{msg}");
+
+    // 即使沒印 90 天警告，403 也提醒更新 yt-dlp
+    let fresh_403 = "\
+WARNING: [youtube] No supported JavaScript runtime could be found.
+ERROR: unable to download video data: HTTP Error 403: Forbidden";
+    assert!(!ytdlp_is_outdated_warning(fresh_403));
+    assert!(ytdlp_needs_update(fresh_403));
+    assert!(explain_ytdlp_error(fresh_403).starts_with("請更新 yt-dlp"));
+
+    // 非版本問題（例如影片已下架）只顯示真正原因，不被前面的 WARNING 蓋掉
+    let unavailable = "\
+WARNING: [youtube] No supported JavaScript runtime could be found.
+ERROR: [youtube] abc123: Video unavailable";
+    assert!(!ytdlp_needs_update(unavailable));
+    assert_eq!(
+        explain_ytdlp_error(unavailable),
+        "YouTube 下載失敗：[youtube] abc123: Video unavailable"
+    );
+
+    // 沒有 ERROR: 行時也要略過多行縮排 WARNING
+    let no_error_prefix = "\
+WARNING: Your yt-dlp version (2026.08.19) is older than 90 days!
+         It is strongly recommended to always use the latest version.
+ssl.SSLError: certificate verify failed";
+    let msg2 = explain_ytdlp_error(no_error_prefix);
+    assert!(
+        msg2.contains("ssl.SSLError: certificate verify failed"),
+        "{msg2}"
+    );
+    assert!(!msg2.contains("WARNING:"), "{msg2}");
+}
+
+#[test]
 fn file_names() {
     assert_eq!(
         sanitize_file_name("Intel「逆轉王牌」爆炸！？ 魏哲家嗆：食物【關鍵時刻】20261016-1張炤和"),
