@@ -353,7 +353,7 @@ fn ai_eval(
     let same = if whole {
         !ans.same.is_empty() && yes == ans.same.len() && !blocked
     } else {
-        yes * 2 > ans.same.len().max(1)
+        !ans.reference.trim().is_empty() && yes * 2 > ans.same.len().max(1)
     };
     let mut note = format!(
         "參考「{}」、讀到 {}",

@@ -1708,3 +1708,70 @@ fn scene_peek_bridges_short_blur_transition_when_outer_shot_matches() {
     }
     assert!(scene_peek_candidates(&frames, &set, &seg, &masks2, &rejected).is_empty());
 }
+
+/// 12/18 第 5 段：無來源字靜圖（如「美國警察OpenFire螞蜂窩02」）畫面剛好與電競酒店走廊相似度 ≥ 0.65，
+/// 不可進灰色地帶（AiKind::Weak 只裁右上角比來源字，參考圖沒字會被 AI 幻覺誤遮）；
+/// 但滿版有來源字靜圖的小框衍生版（from_full）仍可進灰色地帶。
+#[test]
+fn weak_candidate_skips_stills_without_specific_source_label() {
+    let mut set = one_still_set();
+    // 0: 有非通用來源字的滿版靜圖；1: 無來源字的滿版靜圖；2: 0 的小框衍生版；3: 1 的小框衍生版
+    set.stills[0].path = "labeled.jpg".into();
+    let mut unlabeled = set.stills[0].clone();
+    unlabeled.name = "unlabeled.jpg".into();
+    unlabeled.path = "unlabeled.jpg".into();
+    unlabeled.template = None;
+    let mut derived_labeled = set.stills[0].clone();
+    derived_labeled.name = "labeled.jpg（小框）".into();
+    derived_labeled.layout = Layout::Dual;
+    derived_labeled.template = None;
+    derived_labeled.from_full = true;
+    let mut derived_unlabeled = unlabeled.clone();
+    derived_unlabeled.name = "unlabeled.jpg（小框）".into();
+    derived_unlabeled.layout = Layout::Dual;
+    derived_unlabeled.from_full = true;
+    set.stills.push(unlabeled);
+    set.stills.push(derived_labeled);
+    set.stills.push(derived_unlabeled);
+
+    let fps = FPS as usize;
+    let mut frames: Vec<FrameInfo> = (0..40 * fps)
+        .map(|_| FrameInfo {
+            program: true,
+            layout: Layout::Full,
+            luma: 100.0,
+            cut_diff: 0.0,
+            tmpl: -1,
+            iou: 0.0,
+            label_lines: 0,
+            sims: vec![0.1, 0.1, 0.1, 0.1],
+        })
+        .collect();
+    // 5–8 秒：無來源字滿版靜圖 sim = 0.72 → 不可產生灰色地帶
+    for f in &mut frames[5 * fps..8 * fps] {
+        f.sims[1] = 0.72;
+    }
+    // 15–18 秒：無來源字靜圖的小框衍生版 sim = 0.72 → 不可產生灰色地帶
+    for f in &mut frames[15 * fps..18 * fps] {
+        f.layout = Layout::Dual;
+        f.sims[3] = 0.72;
+    }
+    // 25–28 秒：有來源字靜圖的小框衍生版 sim = 0.72 → 應產生灰色地帶
+    for f in &mut frames[25 * fps..28 * fps] {
+        f.layout = Layout::Dual;
+        f.sims[2] = 0.72;
+    }
+    let seg = Segment {
+        n: 5,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let cands: Vec<AiCandidate> = ai_candidates(&frames, &set, &seg, &[])
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Weak)
+        .collect();
+    assert_eq!(cands.len(), 1, "{cands:?}");
+    assert_eq!((cands[0].start, cands[0].end), (25 * fps, 28 * fps));
+    assert_eq!(cands[0].stills, vec![2]);
+}

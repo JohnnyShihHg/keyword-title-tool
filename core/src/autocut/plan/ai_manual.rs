@@ -99,7 +99,7 @@ pub fn ai_candidates(
             });
         }
     }
-    // ② 灰色地帶：沒被遮、但來源字或畫面有幾分像（單行通用字不問）
+    // ② 灰色地帶：沒被遮、但來源字或畫面有幾分像（單行通用字、沒有來源字的靜圖不問——灰色地帶只裁右上角比來源字，避免 AI 把目標字當成參考字誤遮，見 12/18 第 5 段）
     let gaps = out.len();
     let covered = |i: usize| masks.iter().any(|m| i >= m.start && i < m.end);
     let is_weak_label = |f: &FrameInfo| {
@@ -108,11 +108,25 @@ pub fn ai_candidates(
             && !set.templates[f.tmpl as usize].generic
             && !set.templates[f.tmpl as usize].stills.is_empty()
     };
+    let still_has_specific_label = |k: usize| {
+        let specific = |t: Option<usize>| t.is_some_and(|t| !set.templates[t].generic);
+        let st = &set.stills[k];
+        if specific(st.template) {
+            return true;
+        }
+        (st.from_full || st.from_box)
+            && set
+                .stills
+                .iter()
+                .any(|o| !o.from_full && !o.from_box && o.path == st.path && specific(o.template))
+    };
     for &(s, e) in &seg.pieces {
         let weak: Vec<bool> = (s..e)
             .map(|i| {
                 let f = &frames[i];
-                let sim_weak = f.sims.iter().any(|&v| v >= AI_WEAK_SIM);
+                let sim_weak = f.sims.iter().enumerate().any(|(k, &v)| {
+                    v >= AI_WEAK_SIM && !set.is_off(k) && still_has_specific_label(k)
+                });
                 f.program && !covered(i) && (is_weak_label(f) || sim_weak)
             })
             .collect();
@@ -132,7 +146,9 @@ pub fn ai_candidates(
             .unwrap_or_default();
             if let Some((best, sc)) = best_still_by_score(
                 &frames[a..b],
-                (0..set.stills.len()).filter(|&k| set.stills[k].layout == layout && !set.is_off(k)),
+                (0..set.stills.len()).filter(|&k| {
+                    set.stills[k].layout == layout && !set.is_off(k) && still_has_specific_label(k)
+                }),
             ) {
                 if sc / ((b - a) as f32) >= AI_WEAK_SIM && !stills.contains(&best) {
                     stills.push(best);
