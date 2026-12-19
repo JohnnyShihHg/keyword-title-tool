@@ -531,6 +531,7 @@ pub(super) fn maybe_concat_all(
     }
     if marker_matches(&out, &marker, &fp) {
         *shared.all.lock().unwrap() = Some(out.display().to_string());
+        shared.publish(app);
         return;
     }
     shared.all_cancel.store(false, Ordering::SeqCst);

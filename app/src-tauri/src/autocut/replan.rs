@@ -38,6 +38,24 @@ pub(super) fn master_final_settled(
                 .all(|(_, age)| age.is_some_and(|a| a >= MASTER_SETTLE)))
 }
 
+/// 所有段落都已出完（指紋與目前規劃一致）且本次沒有新段落待出時，主動送 `Job::CheckAll` 觸發全集檢查
+/// （避免重開監看時各段皆已命中 `.done`、沒有送任何 `Job::Segment`，導致 `全集.mp4` 是舊版或缺檔卻不重合成）。
+pub(super) fn should_check_all(
+    plan_segs: &[PlanSeg],
+    renders: &HashMap<usize, Render>,
+    to_send_empty: bool,
+) -> bool {
+    to_send_empty
+        && !plan_segs.is_empty()
+        && plan_segs.iter().all(|p| {
+            matches!(
+                (renders.get(&p.n), &p.job),
+                (Some(Render::Done { fingerprint, .. }), Some(job))
+                    if fingerprint == &job.fingerprint
+            )
+        })
+}
+
 impl Watcher {
     pub(super) fn replan(&mut self) {
         self.dirty = false;
@@ -627,6 +645,7 @@ impl Watcher {
         }
         // 完整、還沒出過或判斷結果變了的段送出片（同一個指紋只自動重出一次）
         let mut to_send = Vec::new();
+        let check_all;
         {
             let mut renders = self.shared.renders.lock().unwrap();
             for p in &plan_segs {
@@ -663,6 +682,7 @@ impl Watcher {
                 renders.insert(p.n, Render::Queued);
                 to_send.push(job.clone());
             }
+            check_all = should_check_all(&plan_segs, &renders, to_send.is_empty());
         }
         let ns: Vec<usize> = plan_segs.iter().map(|p| p.n).collect();
         *self.shared.plan.lock().unwrap() = plan_segs;
@@ -675,6 +695,9 @@ impl Watcher {
             for job in to_send {
                 self.log(format!("第 {} 段完整，送去出片", job.n));
                 let _ = tx.send(Job::Segment(Box::new(job)));
+            }
+            if check_all {
+                let _ = tx.send(Job::CheckAll);
             }
         }
         for n in ns {

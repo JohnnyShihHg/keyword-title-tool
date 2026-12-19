@@ -5,13 +5,14 @@ use super::gemini;
 use super::job::anchor;
 use super::mxf_cache::{cleanup_mxf_cache, is_cached_on_disk, master_files};
 use super::render::{has_dual_nvenc, overlay_crop_rgba, OverlayCrop};
-use super::replan::{master_final_settled, master_tail_nonprogram};
+use super::replan::{master_final_settled, master_tail_nonprogram, should_check_all};
 use super::smart::{probe_stream, smart_render};
 use super::stills_share::{on_network, stills_add};
 use super::watcher::{clock_of, is_output_name, since_clock, still_recording_error, wait_stable};
-use super::{AutocutConfig, Shared, TitlesSource, MASTER_SETTLE};
+use super::{AutocutConfig, PlanSeg, Render, RenderJob, Shared, TitlesSource, MASTER_SETTLE};
 use keyword_title_core::autocut::{image, plan, secs, FrameInfo, Layout, FPS, H, W};
 use keyword_title_core::video::{Encoder, Join, RenderSpec};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -428,6 +429,56 @@ mod unit_tests {
         assert!(gemini::is_transient_error("Gemini 回應 429：quota"));
         assert!(!gemini::is_transient_error("Gemini 回應 400：bad request"));
         assert!(!gemini::is_transient_error("已停止"));
+    }
+
+    /// 12/18 重開監看時 6 段皆已命中 `.done`（`to_send` 為空），但 `全集.mp4` 還是舊版：
+    /// 必須主動觸發 `CheckAll` 檢查全集；若有段未完整、指紋不符或本輪已送出單段任務則不重複送。
+    #[test]
+    fn replan_triggers_check_all_only_when_all_segments_already_done() {
+        let mk_seg = |n: usize, fp: Option<&str>| PlanSeg {
+            n,
+            state: "完整",
+            rec_start: Some(0.0),
+            rec_end: Some(60.0),
+            recorded: 60.0,
+            masks: 0,
+            job: fp.map(|f| RenderJob {
+                n,
+                pieces: vec![(0, 1800)],
+                masks: Vec::new(),
+                bars: Vec::new(),
+                files: Vec::new(),
+                out: PathBuf::from(format!("第{n}段.mp4")),
+                work: PathBuf::from(".autocut"),
+                gain_db: 0.0,
+                watermarks: Vec::new(),
+                fingerprint: f.into(),
+            }),
+            bars: Vec::new(),
+            manual: Vec::new(),
+        };
+        let done = |fp: &str| Render::Done {
+            output: "out.mp4".into(),
+            fingerprint: fp.into(),
+        };
+
+        let segs = vec![mk_seg(1, Some("fp1")), mk_seg(2, Some("fp2"))];
+        let mut renders = HashMap::new();
+        renders.insert(1, done("fp1"));
+        renders.insert(2, done("fp2"));
+
+        assert!(should_check_all(&segs, &renders, true));
+        assert!(!should_check_all(&segs, &renders, false));
+        assert!(!should_check_all(&[], &renders, true));
+
+        // 任一段指紋不符（例如關閉自動出片、舊成品未重出）→ 不送 CheckAll
+        renders.insert(2, done("fp2-old"));
+        assert!(!should_check_all(&segs, &renders, true));
+
+        // 任一段未完整（job 為 None）→ 不送 CheckAll
+        let incomplete = vec![mk_seg(1, Some("fp1")), mk_seg(2, None)];
+        renders.insert(2, done("fp2"));
+        assert!(!should_check_all(&incomplete, &renders, true));
     }
 }
 
