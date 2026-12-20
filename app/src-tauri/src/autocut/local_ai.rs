@@ -1663,10 +1663,7 @@ fn affine_physically_valid(aff: &[f64; 6]) -> bool {
         return false;
     }
     let ortho = (a * b + c * d).abs() / (sx * sy);
-    if ortho > XFEAT_AFFINE_ORTHO_MAX {
-        return false;
-    }
-    true
+    ortho <= XFEAT_AFFINE_ORTHO_MAX
 }
 
 #[cfg(test)]
