@@ -634,6 +634,13 @@
 
       <fieldset>
         <legend>自動切段：AI 補判</legend>
+        <div id="aiToolsStatus" class="tools-status"></div>
+        <div class="update-row">
+          <button type="button" id="installAiBtn">下載本機 AI 模型</button>
+          <span id="aiToolsMsg" class="muted"></span>
+        </div>
+        <progress id="aiToolsProgress" class="hidden" max="1" value="0"></progress>
+        <p class="muted">先在本機辨識棚內畫面、來源字和不同版型，省去大部分網路 AI 查詢；不下載也能照常使用。</p>
         <label>AI 金鑰（Gemini）
           <input name="autocut_ai_key" type="password" autocomplete="off" spellcheck="false" placeholder="空白＝不用 AI 幫忙判斷" />
         </label>

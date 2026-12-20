@@ -1,5 +1,6 @@
 //! 時間軸規劃：串起各側錄檔、切分段落、AI 補判與手動遮罩、更新出片佇列與寫出 report.txt。
 
+use super::ai::AiSource;
 use super::gemini;
 use super::job::{clip_to_pieces, in_frame, out_time};
 use super::mxf_cache::{is_master, master_files};
@@ -11,7 +12,7 @@ use super::{
 };
 use keyword_title_core::autocut::plan::{self, MaskSeg, Segment};
 use keyword_title_core::autocut::seam::Seam;
-use keyword_title_core::autocut::{cache, secs, tc, FrameInfo, FPS, START_DELAY};
+use keyword_title_core::autocut::{cache, secs, tc, FrameInfo, Layout, FPS, START_DELAY};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -83,6 +84,7 @@ impl Watcher {
         {
             self.refined.clear();
             self.bar_edges.clear();
+            self.studio_anchors.clear();
         }
         self.last_trims = trims.clone();
         for (s, &trim) in self.scanned.iter().zip(&trims) {
@@ -293,8 +295,9 @@ impl Watcher {
             }
         }
         let mut held_segs: HashSet<usize> = HashSet::new();
-        if self.ai.is_some() {
-            let mut asked = 0usize;
+        if self.ai.is_some() || self.local_ai.is_some() {
+            let mut local_asked = 0usize;
+            let mut cloud_asked = 0usize;
             let mut transient_fails: HashMap<usize, usize> = HashMap::new();
             let t_ai = (now_ms(), Instant::now());
             for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
@@ -303,12 +306,7 @@ impl Watcher {
                 }
                 // AI 接上一段後，新的相鄰鏡頭／空檔要再問，一直問到遮罩不再變（11/06 第 1 段 12:47）
                 let mut seen: HashSet<(usize, usize, u8)> = HashSet::new();
-                let mut rejected_blur: Vec<(
-                    usize,
-                    usize,
-                    keyword_title_core::autocut::Layout,
-                    usize,
-                )> = Vec::new();
+                let mut rejected_blur: Vec<(usize, usize, Layout, usize)> = Vec::new();
                 for _round in 0..20 {
                     if self.shared.stopped() {
                         break;
@@ -340,24 +338,45 @@ impl Watcher {
                     seen.extend(cands.iter().map(key));
                     let before = masks.iter().map(|m| (m.start, m.end)).collect::<Vec<_>>();
                     let rejected_before = rejected_blur.len();
-                    let studio = seg.pieces.first().map(|p| p.0 + (1.5 * FPS) as usize);
+                    let studio = seg
+                        .pieces
+                        .first()
+                        .map(|p| p.0 + (1.5 * FPS) as usize)
+                        .filter(|&idx| {
+                            frames
+                                .get(idx)
+                                .is_some_and(|f| f.program && f.layout == Layout::Full)
+                        });
                     let answers = self.ai_decide_many(&files, &cands, studio);
                     for (c, a) in cands.iter().zip(answers) {
-                        let (same, note, fresh) = match a {
+                        let (same, note, source) = match a {
                             Ok(x) => x,
                             Err(e) => {
                                 if gemini::is_transient_error(&e) {
                                     *transient_fails.entry(seg.n).or_default() += 1;
                                 }
-                                log.push_str(&format!(
-                                    "  ★ AI 補判失敗（第 {} 段 側錄 {}）：{e}\n",
-                                    seg.n,
-                                    tc(secs(c.start))
-                                ));
+                                if self.ai.is_none() && e.starts_with("本機 AI 不確定") {
+                                    log.push_str(&format!(
+                                        "  AI：第 {} 段 側錄 {} – {} → {e}（不遮）\n",
+                                        seg.n,
+                                        tc(secs(c.start)),
+                                        tc(secs(c.end))
+                                    ));
+                                } else {
+                                    log.push_str(&format!(
+                                        "  ★ AI 補判失敗（第 {} 段 側錄 {}）：{e}\n",
+                                        seg.n,
+                                        tc(secs(c.start))
+                                    ));
+                                }
                                 continue;
                             }
                         };
-                        asked += fresh as usize;
+                        match source {
+                            AiSource::Cached => {}
+                            AiSource::Local => local_asked += 1,
+                            AiSource::Cloud => cloud_asked += 1,
+                        }
                         let kind = match c.kind {
                             plan::AiKind::Gap => "空檔",
                             plan::AiKind::Weak => "灰色地帶",
@@ -379,6 +398,7 @@ impl Watcher {
                         } else if c.kind == plan::AiKind::Scene
                             && !note.contains("攝影棚")
                             && !note.contains("圖卡")
+                            && !note.contains("不同來源")
                         {
                             if let Some(&st) = c.stills.first() {
                                 rejected_blur.push((c.start, c.end, c.layout, st));
@@ -394,9 +414,9 @@ impl Watcher {
                 // AI 延伸後前後兩段遮罩間若只剩 ≤ MICRO_GAP_SECS 的短縫（轉場／甩鏡閃現），順手補起來
                 *masks = plan::fill_micro_gaps(&frames, masks);
             }
-            if asked > 0 {
+            if local_asked > 0 || cloud_asked > 0 {
                 self.shared.stages.lock().unwrap().push(StageInfo {
-                    name: format!("AI 補判（問了 {asked} 處）"),
+                    name: format!("AI 補判（本機 {local_asked} 處、雲端 {cloud_asked} 處）"),
                     started: t_ai.0,
                     secs: t_ai.1.elapsed().as_secs_f64(),
                 });
@@ -481,7 +501,15 @@ impl Watcher {
                 let mut shown = Vec::new();
                 let mut ranges = clip_to_pieces(&seg.pieces, &ranges);
                 if spec.skip_studio {
-                    let studio = seg.pieces.first().map(|p| p.0 + (1.5 * FPS) as usize);
+                    let studio = seg
+                        .pieces
+                        .first()
+                        .map(|p| p.0 + (1.5 * FPS) as usize)
+                        .filter(|&idx| {
+                            frames
+                                .get(idx)
+                                .is_some_and(|f| f.program && f.layout == Layout::Full)
+                        });
                     let mut keep: Vec<(usize, usize)> = Vec::new();
                     for (a, b) in ranges {
                         let shots = plan::manual_shots(&frames, a, b);

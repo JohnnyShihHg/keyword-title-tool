@@ -4,7 +4,7 @@
 mod tools;
 
 pub use tools::*;
-pub(crate) use tools::{find_tool, require_tool};
+pub(crate) use tools::{ai_tools_dir, find_tool, require_tool};
 
 use base64::Engine;
 use keyword_title_core::video::{self, Encoder, ProbeInfo, PromoCandidate, RenderSpec, YtdlpLine};

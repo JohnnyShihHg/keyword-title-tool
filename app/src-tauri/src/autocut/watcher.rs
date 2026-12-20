@@ -1,6 +1,7 @@
 //! 監看主迴圈：輪詢資料夾、等檔案寫入穩定、載入靜圖與文稿。
 
 use super::gemini;
+use super::local_ai::{LocalAi, StillAiCache};
 use super::mxf_cache::{is_master, master_files, MxfCache};
 use super::scan::{load_seams, Scanned};
 use super::stills_share::{still_dirs, still_files};
@@ -45,6 +46,9 @@ pub(super) struct Watcher {
     last_since: Option<String>,
     pub(super) bar_edges: HashMap<(usize, usize, bool), usize>,
     pub(super) ai: Option<gemini::Gemini>,
+    pub(super) local_ai: Option<LocalAi>,
+    pub(super) studio_anchors: HashMap<usize, [f32; 512]>,
+    pub(super) still_ai_cache: StillAiCache,
     pub(super) ai_cache: HashMap<String, (bool, String)>,
     pub(super) ai_hold_since: HashMap<usize, Instant>,
     pub(super) ai_hold_released: HashSet<usize>,
@@ -82,6 +86,7 @@ impl Watcher {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "gemini-3.5-flash-lite".into());
         let ai_cache = gemini::load_cache(&work.join("ai.tsv"));
+        let local_ai = crate::video::ai_tools_dir(&app).and_then(|d| LocalAi::try_load(&d));
         let seams = load_seams(&work.join("seams.tsv"));
         let mxf_cache = MxfCache::new(&work, &cfg.date_tag, shared.clone());
         Ok(Watcher {
@@ -89,6 +94,9 @@ impl Watcher {
             last_trims: Vec::new(),
             mxf_cache,
             ai: key.map(|k| gemini::Gemini::new(k, model, shared.stop.clone())),
+            local_ai,
+            studio_anchors: HashMap::new(),
+            still_ai_cache: StillAiCache::default(),
             ai_cache,
             ai_hold_since: HashMap::new(),
             ai_hold_released: HashSet::new(),
@@ -134,6 +142,10 @@ impl Watcher {
                 self.ai_cache.len()
             )),
             None => self.log("AI 補判：關閉（沒有設定金鑰）"),
+        }
+        match &self.local_ai {
+            Some(l) => self.log(format!("本機 AI：已載入（{}）", l.backend_label())),
+            None => self.log("本機 AI：未安裝模型，略過"),
         }
         while !self.shared.stopped() {
             match self.poll().or_else(|e| {
@@ -290,6 +302,7 @@ impl Watcher {
                     let off: usize = self.scanned[..k].iter().map(|s| s.frames.len()).sum();
                     self.refined.clear();
                     self.bar_edges.clear();
+                    self.studio_anchors.retain(|&f, _| f < off);
                     self.drop_ai_cache_from(off);
                 }
                 self.scanned.truncate(k);
@@ -494,6 +507,7 @@ impl Watcher {
             set.templates.len()
         ));
         self.stills = set;
+        self.still_ai_cache.clear();
         self.dirty = true;
         self.ai_hold_released.clear();
         if sig != self.signature {
@@ -503,21 +517,15 @@ impl Watcher {
             self.signature = sig;
             self.scanned.clear();
             self.refined.clear();
+            self.studio_anchors.clear();
             self.dirty = true;
         }
         Ok(())
     }
 
     /// 檔序前面有檔被換成新版（如 -01.MXF → -01N.MXF）時，丟掉格號 ≥ `from_frame` 的 AI 快取並重寫 ai.tsv
-    fn drop_ai_cache_from(&mut self, from_frame: usize) {
-        let before = self.ai_cache.len();
-        self.ai_cache.retain(|k, _| {
-            k.split('|')
-                .next()
-                .and_then(|s| s.parse::<usize>().ok())
-                .is_none_or(|start| start < from_frame)
-        });
-        if self.ai_cache.len() == before {
+    pub(super) fn drop_ai_cache_from(&mut self, from_frame: usize) {
+        if !filter_ai_cache_from(&mut self.ai_cache, from_frame) {
             return;
         }
         let path = self.work.join("ai.tsv");
@@ -549,6 +557,26 @@ impl Watcher {
         }
         Ok(())
     }
+}
+
+/// 保留格號 `< from_frame` 的 AI 快取項目（支援舊版 `<start>|...` 與新版 `local_v1|<sig8>|<start>|...`）
+pub(super) fn filter_ai_cache_from(
+    cache: &mut HashMap<String, (bool, String)>,
+    from_frame: usize,
+) -> bool {
+    let before = cache.len();
+    cache.retain(|k, _| {
+        let p: Vec<&str> = k.split('|').collect();
+        let start_str = if p.first() == Some(&"local_v1") {
+            p.get(2)
+        } else {
+            p.first()
+        };
+        start_str
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_none_or(|start| start < from_frame)
+    });
+    cache.len() != before
 }
 
 /// 「從幾點開始看」→ (當天第幾秒, 有沒有填到秒)。「21:50」「2150」＝到分；「21:55:40」「215540」＝到秒；看不懂＝None

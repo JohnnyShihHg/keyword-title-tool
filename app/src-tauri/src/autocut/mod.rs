@@ -7,6 +7,7 @@ mod chain_all;
 mod commands;
 mod gemini;
 mod job;
+mod local_ai;
 mod mxf_cache;
 mod render;
 mod replan;

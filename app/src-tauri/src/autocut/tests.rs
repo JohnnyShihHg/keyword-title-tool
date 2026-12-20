@@ -1,15 +1,22 @@
-use super::ai::neighbour_verdict;
+use super::ai::{local_sig8, neighbour_verdict, parse_scene_priors};
 use super::chain_all::clip_of;
 use super::commands::{autocut_day_load, autocut_day_save};
 use super::gemini;
 use super::job::anchor;
+use super::local_ai::{
+    compare_source_lines, is_studio_by_clip, LocalAi, StillAiCache, CLIP_STUDIO_THRESHOLD,
+    XFEAT_INLIERS_FALLBACK, XFEAT_INLIERS_NON_STUDIO,
+};
 use super::mxf_cache::{cleanup_mxf_cache, is_cached_on_disk, master_files};
 use super::render::{has_dual_nvenc, overlay_crop_rgba, OverlayCrop};
 use super::replan::{master_final_settled, master_tail_nonprogram, should_check_all};
 use super::smart::{probe_stream, smart_render};
 use super::stills_share::{on_network, stills_add};
-use super::watcher::{clock_of, is_output_name, since_clock, still_recording_error, wait_stable};
+use super::watcher::{
+    clock_of, filter_ai_cache_from, is_output_name, since_clock, still_recording_error, wait_stable,
+};
 use super::{AutocutConfig, PlanSeg, Render, RenderJob, Shared, TitlesSource, MASTER_SETTLE};
+use keyword_title_core::autocut::stills::StillSet;
 use keyword_title_core::autocut::{image, plan, secs, FrameInfo, Layout, FPS, H, W};
 use keyword_title_core::video::{Encoder, Join, RenderSpec};
 use std::collections::HashMap;
@@ -598,5 +605,342 @@ mod smart_render_tests {
         assert_eq!(r, Ok(true));
         let got = probe_stream(&ffprobe, &out).unwrap();
         assert_eq!(got.start, 0.0, "畫面要從 0 開始");
+    }
+}
+
+mod local_ai_integration_tests {
+    use super::*;
+
+    fn synthetic_rgb(w: u32, h: u32, seed: u8) -> image::RgbImage {
+        image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([
+                ((x.wrapping_mul(7) + y.wrapping_mul(13) + seed as u32) % 256) as u8,
+                ((x.wrapping_mul(11) ^ y.wrapping_mul(3) ^ seed as u32) % 256) as u8,
+                ((x + y * 5 + seed as u32 * 17) % 256) as u8,
+            ])
+        })
+    }
+
+    #[test]
+    fn local_sig8_tracks_involved_stills_and_ignores_unrelated() {
+        let dir = std::env::temp_dir().join(format!("kwt-sig8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_a = dir.join("a.png");
+        let p_b = dir.join("b.png");
+        let img_a = synthetic_rgb(64, 36, 1);
+        let img_b1 = synthetic_rgb(64, 36, 2);
+        img_a.save(&p_a).unwrap();
+        img_b1.save(&p_b).unwrap();
+
+        let set1 = StillSet::build(vec![
+            ("a.png".into(), p_a.display().to_string(), img_a.clone()),
+            ("b.png".into(), p_b.display().to_string(), img_b1),
+        ]);
+        let idx_a = set1.stills.iter().position(|s| s.name == "a.png").unwrap();
+        let idx_b = set1.stills.iter().position(|s| s.name == "b.png").unwrap();
+
+        let sig = set1.signature();
+        let sig8_a1 = local_sig8(&sig, &set1, &[idx_a]);
+        let sig8_b1 = local_sig8(&sig, &set1, &[idx_b]);
+        assert_eq!(sig8_a1.len(), 8);
+        assert!(sig8_a1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(sig8_a1, sig8_b1);
+        assert_ne!(sig8_a1, local_sig8("other-sig", &set1, &[idx_a]));
+
+        // 修改 b.png 的大小與內容，a.png 不變 → 只引用 a.png 的 sig8 必須完全不變，引用 b.png 的必須失效
+        let img_b2 = synthetic_rgb(128, 72, 99);
+        img_b2.save(&p_b).unwrap();
+        let set2 = StillSet::build(vec![
+            ("a.png".into(), p_a.display().to_string(), img_a),
+            ("b.png".into(), p_b.display().to_string(), img_b2),
+        ]);
+        let idx_a2 = set2.stills.iter().position(|s| s.name == "a.png").unwrap();
+        let idx_b2 = set2.stills.iter().position(|s| s.name == "b.png").unwrap();
+
+        assert_eq!(
+            local_sig8(&sig, &set2, &[idx_a2]),
+            sig8_a1,
+            "未改動的靜圖 a.png 之快取簽章應維持不變"
+        );
+        assert_ne!(
+            local_sig8(&sig, &set2, &[idx_b2]),
+            sig8_b1,
+            "被替換的靜圖 b.png 之快取簽章應自動改變"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_tsv_stores_legacy_and_local_v1_keys_side_by_side() {
+        let dir = std::env::temp_dir().join(format!("kwt-aitsv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tsv = dir.join("ai.tsv");
+
+        let rows = [
+            ("100|200|Scene|Full|a.jpg|ours2", true, "Gemini：外部"),
+            ("300|400|Gap|Dual|b.jpg", false, "Gemini：不同"),
+            (
+                "local_v1|deadbeef|500|600|Scene|Full|a.jpg|ours2",
+                false,
+                "本機 CLIP：本節目攝影棚",
+            ),
+            (
+                "local_v1|deadbeef|700|800|Shot|Dual|a.jpg",
+                true,
+                "本機 AI：外部素材（來源字／特徵符合）",
+            ),
+        ];
+        for &(k, same, note) in &rows {
+            gemini::append_cache(&tsv, k, same, note);
+        }
+        let loaded = gemini::load_cache(&tsv);
+        assert_eq!(loaded.len(), rows.len());
+        for &(k, same, note) in &rows {
+            assert_eq!(loaded.get(k), Some(&(same, note.to_string())), "key {k}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_ai_thresholds_and_derived_file_layout() {
+        assert!((CLIP_STUDIO_THRESHOLD - 0.840).abs() < 1e-6);
+        assert_eq!(XFEAT_INLIERS_NON_STUDIO, 18);
+        assert_eq!(XFEAT_INLIERS_FALLBACK, 47);
+
+        let mut anchor = [0f32; 512];
+        anchor[0] = 1.0;
+        let mut at_edge = [0f32; 512];
+        at_edge[0] = CLIP_STUDIO_THRESHOLD;
+        at_edge[1] = (1.0 - CLIP_STUDIO_THRESHOLD * CLIP_STUDIO_THRESHOLD).sqrt();
+        assert!(is_studio_by_clip(&at_edge, &[anchor]).is_some());
+
+        let mut below = [0f32; 512];
+        below[0] = CLIP_STUDIO_THRESHOLD - 0.002;
+        below[1] = (1.0 - below[0] * below[0]).sqrt();
+        assert!(is_studio_by_clip(&below, &[anchor]).is_none());
+
+        // 滿版圖自動衍生的「小框」版本：layout=Dual，但檔案本身版型 file_layout() 必須是 Full（供 2B/2C 裁切）
+        let full_img = synthetic_rgb(160, 90, 7);
+        let set = StillSet::build(vec![("full.png".into(), "/s/full.png".into(), full_img)]);
+        let orig = set.stills.iter().find(|s| !s.derived()).unwrap();
+        let derived = set.stills.iter().find(|s| s.from_full).unwrap();
+        assert_eq!(orig.layout, Layout::Full);
+        assert_eq!(orig.file_layout(), Layout::Full);
+        assert_eq!(derived.layout, Layout::Dual);
+        assert_eq!(derived.file_layout(), Layout::Full);
+
+        // 行數不一致（無雙行具體配對時），整串需達 OCR_MISMATCH_FULL_MIN (0.85) 才判同來源
+        assert_eq!(
+            compare_source_lines(
+                &["翻攝微博".into(), "非洲草原獅群".into()],
+                &["翻攝微博非洲草原獅群".into()],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            compare_source_lines(
+                &["翻攝微博".into(), "完全不同的主題".into()],
+                &["翻攝微博非洲草原獅群".into()],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_ai_cache_from_drops_local_and_legacy_entries_at_or_after_offset() {
+        let mut cache = HashMap::from([
+            (
+                "100|200|Scene|Full|a.jpg|ours2".into(),
+                (false, "legacy-keep".into()),
+            ),
+            (
+                "500|600|Gap|Full|a.jpg".into(),
+                (true, "legacy-drop".into()),
+            ),
+            (
+                "local_v1|deadbeef|300|450|Scene|Full|a.jpg|ours2".into(),
+                (false, "local-keep".into()),
+            ),
+            (
+                "local_v1|deadbeef|500|650|Scene|Full|a.jpg|ours2".into(),
+                (true, "local-drop-exact".into()),
+            ),
+            (
+                "local_v1|deadbeef|900|990|Shot|Dual|a.jpg".into(),
+                (true, "local-drop-after".into()),
+            ),
+        ]);
+
+        assert!(filter_ai_cache_from(&mut cache, 500));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("100|200|Scene|Full|a.jpg|ours2"));
+        assert!(cache.contains_key("local_v1|deadbeef|300|450|Scene|Full|a.jpg|ours2"));
+        assert!(!filter_ai_cache_from(&mut cache, 500));
+    }
+
+    #[test]
+    fn parse_scene_priors_validates_sig8_and_legacy_keys() {
+        let dir = std::env::temp_dir().join(format!("kwt-priors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_a = dir.join("a.png");
+        let img_a = synthetic_rgb(64, 36, 5);
+        img_a.save(&p_a).unwrap();
+
+        let set = StillSet::build(vec![("a.png".into(), p_a.display().to_string(), img_a)]);
+        let idx_a = set.stills.iter().position(|s| s.name == "a.png").unwrap();
+        let sig = set.signature();
+        let valid_sig8 = local_sig8(&sig, &set, &[idx_a]);
+
+        let cache = HashMap::from([
+            (
+                "100|200|Scene|Full|a.png|ours2".into(),
+                (true, "legacy-ok".into()),
+            ),
+            (
+                format!("local_v1|{valid_sig8}|300|400|Scene|Full|a.png|ours2"),
+                (false, "local-valid".into()),
+            ),
+            (
+                "local_v1|00000000|500|600|Scene|Full|a.png|ours2".into(),
+                (true, "local-stale-sig8".into()),
+            ),
+            (
+                format!("local_v1|{valid_sig8}|700|800|Scene|Full|missing.png|ours2"),
+                (true, "local-missing-still".into()),
+            ),
+            (
+                format!("local_v1|{valid_sig8}|850|900|Gap|Full|a.png"),
+                (true, "non-scene".into()),
+            ),
+        ]);
+
+        let mut priors = parse_scene_priors(&cache, &sig, &set);
+        priors.sort_by_key(|p| p.0);
+        assert_eq!(
+            priors,
+            vec![
+                (100, 200, "Full".to_string(), true, "legacy-ok".to_string()),
+                (
+                    300,
+                    400,
+                    "Full".to_string(),
+                    false,
+                    "local-valid".to_string()
+                ),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_ai_missing_models_and_staged_smoke_safeguards() {
+        // 風險 4（缺裝）：空資料夾必須回傳 None，絕不 panic（沙盒下亦可執行）
+        let empty = std::env::temp_dir().join(format!("kwt-empty-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(LocalAi::try_load(&empty).is_none());
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// 實機 staged DirectML/CPU + 風險 3/4 冒煙測試（需先 staged `%LOCALAPPDATA%\tw.ebc.keyword-title-tool\tools\` 並於無沙盒環境執行）：
+    ///   cargo test -p keyword-title-tool local_ai_staged_real_models_smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn local_ai_staged_real_models_smoke() {
+        let local_app = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA must be set");
+        let staged = PathBuf::from(local_app)
+            .join("tw.ebc.keyword-title-tool")
+            .join("tools");
+        let ai = LocalAi::try_load(&staged).expect("staged tools 應能正常載入 LocalAi");
+        assert!(
+            matches!(ai.backend_label(), "DirectML" | "CPU"),
+            "unexpected backend: {}",
+            ai.backend_label()
+        );
+        println!("LocalAi backend: {}", ai.backend_label());
+
+        // Stage 2A：CLIP 向量必須有限值且 L2 正規化為 1.0
+        let whole = synthetic_rgb(768, 432, 11);
+        let embs = ai.embed_clip(&[whole]).expect("embed_clip");
+        assert_eq!(embs.len(), 1);
+        let norm: f32 = embs[0].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            embs[0].iter().all(|v| v.is_finite()) && (norm - 1.0).abs() < 1e-3,
+            "unexpected norm {norm}"
+        );
+
+        // Stage 2B：全黑 1080p 畫面（Full / Dual）不得產生任何幻覺文字
+        let black = image::RgbImage::new(W, H);
+        assert!(ai
+            .ocr_source_roi(&black, Layout::Full)
+            .expect("ocr Full")
+            .is_empty());
+        assert!(ai
+            .ocr_source_roi(&black, Layout::Dual)
+            .expect("ocr Dual")
+            .is_empty());
+
+        // Stage 2C：1080p 紋理畫面在 Full / Dual 皆可提取 XFeat 特徵
+        let textured = synthetic_rgb(W, H, 23);
+        let _ = ai
+            .extract_xfeat(&textured, Layout::Full)
+            .expect("xfeat Full");
+        let _ = ai
+            .extract_xfeat(&textured, Layout::Dual)
+            .expect("xfeat Dual");
+
+        // 風險 3（靜圖變動清除記憶體快取）：刪除原檔後先驗證快取命中，clear() 後再驗證重新讀檔失敗
+        let still_dir =
+            std::env::temp_dir().join(format!("kwt-still-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&still_dir);
+        std::fs::create_dir_all(&still_dir).unwrap();
+        let still_path = still_dir.join("sample.png");
+        black.save(&still_path).unwrap();
+        let p_str = still_path.display().to_string();
+
+        let mut cache = StillAiCache::default();
+        assert!(cache
+            .get_or_extract_ocr(&ai, &p_str, Layout::Full)
+            .unwrap()
+            .is_empty());
+        let _ = cache
+            .get_or_extract_xfeat(&ai, &p_str, Layout::Full)
+            .unwrap();
+        std::fs::remove_file(&still_path).unwrap();
+        assert!(cache.get_or_extract_ocr(&ai, &p_str, Layout::Full).is_ok());
+        assert!(cache
+            .get_or_extract_xfeat(&ai, &p_str, Layout::Full)
+            .is_ok());
+        cache.clear();
+        assert!(cache.get_or_extract_ocr(&ai, &p_str, Layout::Full).is_err());
+        assert!(cache
+            .get_or_extract_xfeat(&ai, &p_str, Layout::Full)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&still_dir);
+
+        // 風險 4（僅有 ORT DLL、缺少 .onnx 模型）：try_load 退回 CPU 且各階段回傳 Err，不 panic
+        let ort_only = std::env::temp_dir().join(format!("kwt-ort-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ort_only);
+        std::fs::create_dir_all(ort_only.join("ort")).unwrap();
+        std::fs::create_dir_all(ort_only.join("ai")).unwrap();
+        for dll in ["onnxruntime.dll", "onnxruntime_providers_shared.dll"] {
+            let src = staged.join("ort").join(dll);
+            if src.is_file() {
+                std::fs::copy(src, ort_only.join("ort").join(dll)).unwrap();
+            }
+        }
+        let degraded = LocalAi::try_load(&ort_only).expect("僅缺模型檔時 try_load 應仍回傳 Some");
+        assert_eq!(degraded.backend_label(), "CPU");
+        assert!(degraded.embed_clip(&[synthetic_rgb(768, 432, 1)]).is_err());
+        assert!(degraded.ocr_source_roi(&black, Layout::Full).is_err());
+        assert!(degraded.extract_xfeat(&textured, Layout::Full).is_err());
+        let _ = std::fs::remove_dir_all(&ort_only);
     }
 }

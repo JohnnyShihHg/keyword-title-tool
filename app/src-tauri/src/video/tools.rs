@@ -18,6 +18,27 @@ pub(super) const YTDLP: &str = "yt-dlp";
 const YTDLP_STALE_DAYS: u64 = 60;
 const SECONDS_PER_DAY: u64 = 86_400;
 
+const ORT_DIR: &str = "ort";
+const ORT_VERSION: &str = "1.24.4+dml1.15.4";
+const ORT_VERSION_MARKER: &str = "ort-version.txt";
+const ORT_DLLS: &[&str] = &[
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+    "DirectML.dll",
+];
+
+const AI_DIR: &str = "ai";
+const AI_MODELS_VERSION: &str = "ai-v1";
+const AI_MODELS_VERSION_MARKER: &str = "ai-models-version.txt";
+const AI_FILES: &[&str] = &[
+    "clip_vit_b32_vision.onnx",
+    "ch_PP-OCRv5_det_mobile.onnx",
+    "ch_PP-OCRv5_rec_mobile.onnx",
+    "ch_PP-OCRv5_rec_server.onnx",
+    "ppocrv5_dict.txt",
+    "xfeat_640x352.onnx",
+];
+
 pub(super) fn is_older_than_days(mtime: SystemTime, now: SystemTime, days: u64) -> bool {
     now.duration_since(mtime)
         .is_ok_and(|age| age >= Duration::from_secs(days.saturating_mul(SECONDS_PER_DAY)))
@@ -55,6 +76,19 @@ pub(crate) fn require_tool(app: &AppHandle, tool: &str) -> Result<PathBuf, Strin
         .ok_or_else(|| format!("找不到 {tool}，請到「設定 → 影片工具」按「下載工具」"))
 }
 
+pub(crate) fn ai_tools_dir(app: &AppHandle) -> Option<PathBuf> {
+    tools_dir(app)
+        .ok()
+        .filter(|dir| dir.join(ORT_DIR).join(ORT_DLLS[0]).is_file())
+}
+
+pub(super) fn ai_files_ready(dir: &Path) -> bool {
+    let ort_dir = dir.join(ORT_DIR);
+    let ai_dir = dir.join(AI_DIR);
+    ORT_DLLS.iter().all(|f| ort_dir.join(f).is_file())
+        && AI_FILES.iter().all(|f| ai_dir.join(f).is_file())
+}
+
 #[derive(Serialize)]
 pub struct ToolsStatus {
     ffmpeg: Option<String>,
@@ -66,6 +100,12 @@ pub struct ToolsStatus {
     ffmpeg_outdated: bool,
     /// 程式資料夾裡的 yt-dlp 超過指定天數沒更新，建議更新避免 YouTube 下載失敗
     ytdlp_outdated: bool,
+    /// 本機 AI 執行環境與所有模型檔都已就緒
+    ai_ready: bool,
+    /// 本機 AI 模型資料夾路徑（就緒時才有值）
+    ai_dir: Option<String>,
+    /// 這個平台能不能自動下載本機 AI 模型（目前僅 Windows）
+    can_install_ai: bool,
 }
 
 fn status(app: &AppHandle) -> ToolsStatus {
@@ -82,6 +122,11 @@ fn status(app: &AppHandle) -> ToolsStatus {
                 .and_then(|m| m.modified())
                 .is_ok_and(|mtime| is_older_than_days(mtime, SystemTime::now(), YTDLP_STALE_DAYS))
         });
+    let ai_dir = tools_dir(app)
+        .ok()
+        .filter(|dir| ai_files_ready(dir))
+        .map(|dir| dir.join(AI_DIR).display().to_string());
+    let ai_ready = ai_dir.is_some();
     ToolsStatus {
         ffmpeg: show(FFMPEG),
         ffprobe: show(FFPROBE),
@@ -89,6 +134,9 @@ fn status(app: &AppHandle) -> ToolsStatus {
         can_install: !downloads_for(true, true).is_empty(),
         ffmpeg_outdated,
         ytdlp_outdated,
+        ai_ready,
+        ai_dir,
+        can_install_ai: !ai_downloads().is_empty(),
     }
 }
 
@@ -108,6 +156,16 @@ pub(super) struct Download {
     pub(super) label: &'static str,
     url: &'static str,
     payload: Payload,
+}
+
+impl Download {
+    #[cfg(test)]
+    pub(super) fn dest_paths(&self) -> Vec<&'static str> {
+        match self.payload {
+            Payload::Zip(entries) => entries.iter().map(|(_, dest)| *dest).collect(),
+            Payload::File(name) => vec![name],
+        }
+    }
 }
 
 pub(super) fn downloads_for(ffmpeg: bool, ytdlp: bool) -> Vec<Download> {
@@ -152,6 +210,60 @@ pub(super) fn downloads_for(ffmpeg: bool, ytdlp: bool) -> Vec<Download> {
     list
 }
 
+pub(super) fn ai_downloads() -> Vec<Download> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    vec![
+        Download {
+            label: "ort-dml",
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+            payload: Payload::Zip(&[
+                ("runtimes/win-x64/native/onnxruntime.dll", "ort/onnxruntime.dll"),
+                (
+                    "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
+                    "ort/onnxruntime_providers_shared.dll",
+                ),
+            ]),
+        },
+        Download {
+            label: "directml",
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg",
+            payload: Payload::Zip(&[("bin/x64-win/DirectML.dll", "ort/DirectML.dll")]),
+        },
+        Download {
+            label: "clip",
+            url: "https://huggingface.co/Qdrant/clip-ViT-B-32-vision/resolve/main/model.onnx",
+            payload: Payload::File("ai/clip_vit_b32_vision.onnx"),
+        },
+        Download {
+            label: "ocr-det",
+            url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.5.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_mobile_det.onnx",
+            payload: Payload::File("ai/ch_PP-OCRv5_det_mobile.onnx"),
+        },
+        Download {
+            label: "ocr-rec-mobile",
+            url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.5.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile_infer.onnx",
+            payload: Payload::File("ai/ch_PP-OCRv5_rec_mobile.onnx"),
+        },
+        Download {
+            label: "ocr-rec-server",
+            url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.5.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_server_infer.onnx",
+            payload: Payload::File("ai/ch_PP-OCRv5_rec_server.onnx"),
+        },
+        Download {
+            label: "ocr-dict",
+            url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.5.0/paddle/PP-OCRv5/rec/ch_PP-OCRv5_rec_server_infer/ppocrv5_dict.txt",
+            payload: Payload::File("ai/ppocrv5_dict.txt"),
+        },
+        Download {
+            label: "xfeat",
+            url: "https://github.com/Kazuhito00/XFeat-Image-Matching-ONNX-Sample/raw/main/onnx_model/xfeat_640x352.onnx",
+            payload: Payload::File("ai/xfeat_640x352.onnx"),
+        },
+    ]
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct ToolsProgress {
     pub(super) label: String,
@@ -159,24 +271,38 @@ pub(super) struct ToolsProgress {
     pub(super) total: u64,
 }
 
-/// `which`：`all`、`ffmpeg`、`ytdlp`。yt-dlp 要常更新（YouTube 常改版），所以可以單獨重抓。
+/// `which`：`all`、`ffmpeg`、`ytdlp`、`ai`。yt-dlp 要常更新（YouTube 常改版），所以可以單獨重抓。
 #[tauri::command]
 pub async fn install_tools(app: AppHandle, which: String) -> Result<ToolsStatus, String> {
-    let (ffmpeg, ytdlp) = match which.as_str() {
-        "ffmpeg" => (true, false),
-        "ytdlp" => (false, true),
-        _ => (true, true),
+    let is_ai = which == "ai";
+    let list = if is_ai {
+        ai_downloads()
+    } else {
+        let (ffmpeg, ytdlp) = match which.as_str() {
+            "ffmpeg" => (true, false),
+            "ytdlp" => (false, true),
+            _ => (true, true),
+        };
+        downloads_for(ffmpeg, ytdlp)
     };
-    let list = downloads_for(ffmpeg, ytdlp);
     if list.is_empty() {
-        return Err("這個系統不支援自動下載，請自行安裝 ffmpeg 和 yt-dlp".to_string());
+        return Err(if is_ai {
+            "目前只有 Windows 支援自動下載本機 AI 模型".to_string()
+        } else {
+            "這個系統不支援自動下載，請自行安裝 ffmpeg 和 yt-dlp".to_string()
+        });
     }
     let dir = tools_dir(&app)?;
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        install_into(&dir, &list, &|p| {
+        let emit = |p: ToolsProgress| {
             let _ = app2.emit("tools-progress", p);
-        })
+        };
+        if is_ai {
+            install_ai_into(&dir, &list, &emit)
+        } else {
+            install_into(&dir, &list, &emit)
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -191,6 +317,26 @@ pub(super) fn install_into(
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     list.iter()
         .try_for_each(|d| install_one(dir, d, on_progress))
+}
+
+pub(super) fn install_ai_into(
+    dir: &Path,
+    list: &[Download],
+    on_progress: &dyn Fn(ToolsProgress),
+) -> Result<(), String> {
+    install_into(dir, list, on_progress)?;
+    write_ai_markers(dir)
+}
+
+pub(super) fn write_ai_markers(dir: &Path) -> Result<(), String> {
+    let ort_dir = dir.join(ORT_DIR);
+    let ai_dir = dir.join(AI_DIR);
+    std::fs::create_dir_all(&ort_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&ai_dir).map_err(|e| e.to_string())?;
+    std::fs::write(ort_dir.join(ORT_VERSION_MARKER), ORT_VERSION).map_err(|e| e.to_string())?;
+    std::fs::write(ai_dir.join(AI_MODELS_VERSION_MARKER), AI_MODELS_VERSION)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn install_one(
@@ -257,7 +403,7 @@ fn download_to(
     Ok(())
 }
 
-fn extract(zip_path: &Path, dir: &Path, entries: &[(&str, &str)]) -> Result<(), String> {
+pub(super) fn extract(zip_path: &Path, dir: &Path, entries: &[(&str, &str)]) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("壓縮檔損壞：{e}"))?;
     for (suffix, dest_name) in entries {
@@ -265,21 +411,37 @@ fn extract(zip_path: &Path, dir: &Path, entries: &[(&str, &str)]) -> Result<(), 
             .find(|&i| {
                 archive
                     .by_index(i)
-                    .map(|f| f.name().replace('\\', "/").ends_with(suffix))
+                    .map(|f| {
+                        if f.is_dir() {
+                            return false;
+                        }
+                        let name = f.name().replace('\\', "/");
+                        name == *suffix || name.ends_with(&format!("/{suffix}"))
+                    })
                     .unwrap_or(false)
             })
             .ok_or_else(|| format!("壓縮檔裡找不到 {suffix}"))?;
         let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{dest_name}.extract"));
+        let tmp = dir.join(format!("{}.extract", dest_name.replace('/', "_")));
+        if let Some(parent) = tmp.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        let copy_res = std::io::copy(&mut entry, &mut out);
         drop(out);
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         replace_file(&tmp, &dir.join(dest_name))?;
     }
     Ok(())
 }
 
 fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

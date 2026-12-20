@@ -437,34 +437,56 @@ async function refreshTools() {
   $("installToolsBtn").disabled = !s.can_install;
   $("updateYtdlpBtn").disabled = !s.can_install;
   if (!s.can_install) $("toolsMsg").textContent = "這個系統不支援自動下載，請自行安裝 ffmpeg 和 yt-dlp";
+  const aiStatus = $("aiToolsStatus");
+  if (aiStatus) {
+    aiStatus.replaceChildren(
+      mkEl(
+        "div",
+        null,
+        s.ai_ready ? "✓ 已安裝本機 AI 模型" : "✗ 尚未下載本機 AI 模型",
+        s.ai_dir ? ["：", mkEl("span", { className: "muted", textContent: s.ai_dir })] : null,
+      ),
+    );
+  }
+  const aiBtn = $("installAiBtn");
+  if (aiBtn) {
+    aiBtn.textContent = s.ai_ready ? "重新下載" : "下載本機 AI 模型";
+    aiBtn.disabled = !s.can_install_ai;
+  }
+  const aiMsg = $("aiToolsMsg");
+  if (aiMsg && !s.can_install_ai) {
+    aiMsg.textContent = "目前只有 Windows 支援自動下載本機 AI 模型";
+  }
   return s;
 }
 
 async function installTools(which) {
-  const btns = [$("installToolsBtn"), $("updateYtdlpBtn")];
+  const isAi = which === "ai";
+  const btns = [$("installToolsBtn"), $("updateYtdlpBtn"), $("installAiBtn")].filter(Boolean);
   btns.forEach((b) => (b.disabled = true));
-  const progress = $("toolsProgress");
-  progress.classList.remove("hidden");
+  const progress = $(isAi ? "aiToolsProgress" : "toolsProgress");
+  const msgEl = $(isAi ? "aiToolsMsg" : "toolsMsg");
+  progress?.classList.remove("hidden");
   const unlisten = await listen("tools-progress", ({ payload: p }) => {
-    progress.value = p.total ? p.downloaded / p.total : 0;
+    if (progress) progress.value = p.total ? p.downloaded / p.total : 0;
     const mb = (n) => (n / 1048576).toFixed(0);
-    $("toolsMsg").textContent = `下載 ${p.label}：${mb(p.downloaded)}${p.total ? ` / ${mb(p.total)}` : ""} MB`;
+    if (msgEl) msgEl.textContent = `下載 ${p.label}：${mb(p.downloaded)}${p.total ? ` / ${mb(p.total)}` : ""} MB`;
   });
   try {
     await invoke("install_tools", { which });
-    if (which !== "ffmpeg") ytdlpRuntimeOutdated = false;
-    $("toolsMsg").textContent = "下載完成";
-    if (which !== "ytdlp") {
+    if (!isAi && which !== "ffmpeg") ytdlpRuntimeOutdated = false;
+    if (msgEl) msgEl.textContent = "下載完成";
+    if (!isAi && which !== "ytdlp") {
       $("encoderReport").textContent = "偵測中…";
       invoke("detect_encoder", { force: true })
         .then(showEncoderReport)
         .catch((e) => ($("encoderReport").textContent = `⚠ 偵測失敗：${e}`));
     }
   } catch (e) {
-    $("toolsMsg").textContent = `⚠ ${e}`;
+    if (msgEl) msgEl.textContent = `⚠ ${e}`;
   } finally {
     unlisten();
-    progress.classList.add("hidden");
+    progress?.classList.add("hidden");
     btns.forEach((b) => (b.disabled = false));
     await refreshTools();
   }
@@ -472,6 +494,7 @@ async function installTools(which) {
 
 $("installToolsBtn").addEventListener("click", () => installTools("all"));
 $("updateYtdlpBtn").addEventListener("click", () => installTools("ytdlp"));
+$("installAiBtn")?.addEventListener("click", () => installTools("ai"));
 
 // 設定頁的檔案／資料夾選擇按鈕
 document.querySelectorAll("[data-pick]").forEach((btn) => {

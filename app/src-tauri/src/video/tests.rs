@@ -97,6 +97,145 @@ mod explain_tests {
     }
 }
 
+mod ai_tools_tests {
+    use super::super::tools::{
+        ai_downloads, ai_files_ready, downloads_for, extract, write_ai_markers,
+    };
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ktt_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ai_downloads_covers_expected_targets_and_paths() {
+        let list = ai_downloads();
+        if cfg!(windows) {
+            assert_eq!(list.len(), 8);
+            let mut dests: Vec<&str> = list.iter().flat_map(|d| d.dest_paths()).collect();
+            dests.sort_unstable();
+            assert_eq!(
+                dests,
+                vec![
+                    "ai/ch_PP-OCRv5_det_mobile.onnx",
+                    "ai/ch_PP-OCRv5_rec_mobile.onnx",
+                    "ai/ch_PP-OCRv5_rec_server.onnx",
+                    "ai/clip_vit_b32_vision.onnx",
+                    "ai/ppocrv5_dict.txt",
+                    "ai/xfeat_640x352.onnx",
+                    "ort/DirectML.dll",
+                    "ort/onnxruntime.dll",
+                    "ort/onnxruntime_providers_shared.dll",
+                ]
+            );
+            assert_eq!(downloads_for(true, true).len(), 2);
+        } else {
+            assert!(list.is_empty());
+        }
+    }
+
+    #[test]
+    fn extract_matches_exact_arch_suffix_and_creates_subdirs() {
+        let dir = temp_test_dir("extract_arch");
+        let zip_path = dir.join("multi_arch.nupkg");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (entry, data) in [
+                (
+                    "runtimes/win-arm64/native/DirectML.dll",
+                    b"arm64".as_slice(),
+                ),
+                ("bin/x86-win/DirectML.dll", b"x86".as_slice()),
+                ("bin/x64-xbox-scarlett/DirectML.dll", b"xbox".as_slice()),
+                ("otherDirectML.dll", b"trap".as_slice()),
+                ("bin/x64-win/DirectML.dll", b"x64-win".as_slice()),
+            ] {
+                zw.start_file(entry, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        extract(
+            &zip_path,
+            &dir,
+            &[("bin/x64-win/DirectML.dll", "ort/DirectML.dll")],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("ort/DirectML.dll")).unwrap(),
+            b"x64-win"
+        );
+
+        let trap_zip = dir.join("suffix_boundary.zip");
+        {
+            let file = std::fs::File::create(&trap_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("otherDirectML.dll", opts).unwrap();
+            zw.write_all(b"trap").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract(&trap_zip, &dir, &[("DirectML.dll", "ort/DirectML.dll")]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_files_ready_requires_all_three_ort_dlls_and_all_six_ai_files() {
+        let dir = temp_test_dir("ai_ready");
+        assert!(!ai_files_ready(&dir));
+
+        let ort_files = [
+            "ort/onnxruntime.dll",
+            "ort/onnxruntime_providers_shared.dll",
+            "ort/DirectML.dll",
+        ];
+        let ai_files = [
+            "ai/clip_vit_b32_vision.onnx",
+            "ai/ch_PP-OCRv5_det_mobile.onnx",
+            "ai/ch_PP-OCRv5_rec_mobile.onnx",
+            "ai/ch_PP-OCRv5_rec_server.onnx",
+            "ai/ppocrv5_dict.txt",
+            "ai/xfeat_640x352.onnx",
+        ];
+
+        for rel in ort_files.iter().chain(ai_files[..5].iter()) {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"ok").unwrap();
+        }
+        assert!(!ai_files_ready(&dir));
+
+        std::fs::write(dir.join(ai_files[5]), b"ok").unwrap();
+        assert!(ai_files_ready(&dir));
+
+        std::fs::remove_file(dir.join("ort/DirectML.dll")).unwrap();
+        assert!(!ai_files_ready(&dir));
+
+        std::fs::write(dir.join("ort/DirectML.dll"), b"ok").unwrap();
+        assert!(ai_files_ready(&dir));
+
+        write_ai_markers(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ort/ort-version.txt")).unwrap(),
+            "1.24.4+dml1.15.4"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ai/ai-models-version.txt")).unwrap(),
+            "ai-v1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// 實測同資料夾 promo 自動切換（設定 KTT_TOOLS_DIR 與 KTT_PROMO_DIR）。
 #[test]
 #[ignore]
