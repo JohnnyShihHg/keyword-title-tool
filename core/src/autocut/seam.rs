@@ -7,6 +7,7 @@
 //! 跳過（中間少錄）聲音比不到，只能用檔名時間＋長度算，見 [`gap_secs`]。
 
 use super::cache::name_timestamp;
+use rustfft::{num_complex::Complex, FftPlanner};
 
 /// 比對用的取樣率（ffmpeg 轉單聲道 8kHz s16le）
 pub const SR: usize = 8000;
@@ -52,7 +53,10 @@ fn ncc(a: &[i16], b: &[i16]) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    let (ma, mb) = (a[..n].iter().map(|&v| v as f64).sum::<f64>() / n as f64, b[..n].iter().map(|&v| v as f64).sum::<f64>() / n as f64);
+    let (ma, mb) = (
+        a[..n].iter().map(|&v| v as f64).sum::<f64>() / n as f64,
+        b[..n].iter().map(|&v| v as f64).sum::<f64>() / n as f64,
+    );
     let (mut num, mut da, mut db) = (0.0, 0.0, 0.0);
     for (&x, &y) in a[..n].iter().zip(&b[..n]) {
         let (x, y) = (x as f64 - ma, y as f64 - mb);
@@ -61,7 +65,11 @@ fn ncc(a: &[i16], b: &[i16]) -> f64 {
         db += y * y;
     }
     let den = (da * db).sqrt();
-    if den > 0.0 { num / den } else { 0.0 }
+    if den > 0.0 {
+        num / den
+    } else {
+        0.0
+    }
 }
 
 /// `tail`＝上一檔最後幾秒、`head`＝下一檔最前幾秒（都是 [`SR`] 單聲道）。
@@ -74,20 +82,74 @@ pub fn overlap(tail: &[i16], head: &[i16]) -> Seam {
     }
     // 開頭第一段有聲音的位置（每 50ms 試一次）
     let step = SR / 20;
-    let Some(o) = (0..=head.len() - w).step_by(step).find(|&o| rms(&head[o..o + w]) >= SILENT_RMS) else {
+    let Some(o) = (0..=head.len() - w)
+        .step_by(step)
+        .find(|&o| rms(&head[o..o + w]) >= SILENT_RMS)
+    else {
         return Seam::Silent;
     };
     let probe = &head[o..o + w];
     let mp = probe.iter().map(|&v| v as f64).sum::<f64>() / w as f64;
     let pc: Vec<f64> = probe.iter().map(|&v| v as f64 - mp).collect();
     let pn = pc.iter().map(|v| v * v).sum::<f64>().sqrt();
-    // tail 的滑動和、平方和
+    if pn <= 0.0 {
+        return Seam::Clean { best: 0.0 };
+    }
+    let best = best_ncc_fft(tail, &pc, pn);
+    let (score, p) = best;
+    if score < OVERLAP_NCC {
+        return Seam::Clean {
+            best: score.max(0.0),
+        };
+    }
+    // 對到的位置往前推 o＝重疊在上一檔的起點；整段重疊都要對得上（不只那一小段像）
+    let Some(start) = p.checked_sub(o) else {
+        return Seam::Clean { best: score };
+    };
+    let d = tail.len() - start;
+    if ncc(&tail[p..], &head[o..(o + tail.len() - p).min(head.len())]) < CONFIRM_NCC {
+        return Seam::Clean { best: score };
+    }
+    Seam::Overlap {
+        secs: d as f64 / SR as f64,
+        score,
+    }
+}
+
+fn sliding_corr_fft(tail: &[i16], pc: &[f64]) -> Vec<Complex<f64>> {
+    let w = pc.len();
+    let n_fft = (tail.len() + w).next_power_of_two();
+    let mut tail_buf = vec![Complex::new(0.0f64, 0.0); n_fft];
+    let mut pc_buf = vec![Complex::new(0.0f64, 0.0); n_fft];
+    for (dst, &v) in tail_buf.iter_mut().zip(tail) {
+        dst.re = v as f64;
+    }
+    for (dst, &v) in pc_buf.iter_mut().zip(pc) {
+        dst.re = v;
+    }
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let ifft = planner.plan_fft_inverse(n_fft);
+    fft.process(&mut tail_buf);
+    fft.process(&mut pc_buf);
+    for (t, p) in tail_buf.iter_mut().zip(&pc_buf) {
+        *t *= p.conj();
+    }
+    ifft.process(&mut tail_buf);
+    tail_buf
+}
+
+fn best_ncc_fft(tail: &[i16], pc: &[f64], pn: f64) -> (f64, usize) {
+    let w = pc.len();
     let mut sum = vec![0.0f64; tail.len() + 1];
     let mut sq = vec![0.0f64; tail.len() + 1];
     for (i, &v) in tail.iter().enumerate() {
-        sum[i + 1] = sum[i] + v as f64;
-        sq[i + 1] = sq[i] + v as f64 * v as f64;
+        let x = v as f64;
+        sum[i + 1] = sum[i] + x;
+        sq[i + 1] = sq[i] + x * x;
     }
+    let corr = sliding_corr_fft(tail, pc);
+    let inv_n = 1.0 / corr.len() as f64;
     let mut best = (f64::MIN, 0usize);
     for p in 0..=tail.len() - w {
         let s = sum[p + w] - sum[p];
@@ -96,34 +158,38 @@ pub fn overlap(tail: &[i16], head: &[i16]) -> Seam {
             continue;
         }
         // pc 已經去平均，Σ(x-mx)(y-my)＝Σx(y-my)
-        let num: f64 = tail[p..p + w].iter().zip(&pc).map(|(&x, y)| x as f64 * y).sum();
+        let num = corr[p].re * inv_n;
         let score = num / (var.sqrt() * pn);
         if score > best.0 {
             best = (score, p);
         }
     }
-    let (score, p) = best;
-    if score < OVERLAP_NCC {
-        return Seam::Clean { best: score.max(0.0) };
-    }
-    // 對到的位置往前推 o＝重疊在上一檔的起點；整段重疊都要對得上（不只那一小段像）
-    let Some(start) = p.checked_sub(o) else { return Seam::Clean { best: score } };
-    let d = tail.len() - start;
-    if ncc(&tail[p..], &head[o..(o + tail.len() - p).min(head.len())]) < CONFIRM_NCC {
-        return Seam::Clean { best: score };
-    }
-    Seam::Overlap { secs: d as f64 / SR as f64, score }
+    best
 }
 
 /// 畫面再確認一次（聲音可能被持續的配樂、音效騙到；10/25 23:30 聲音說重複 0.25 秒，畫面只像 2 格）。
 /// `tail`／`head`＝上一檔最後幾格、下一檔最前幾格的縮小灰階（同樣大小），`guess`＝聲音算出的重疊格數。
 /// 在 guess±[`VIDEO_SLACK`] 格裡找「下一檔開頭 k 格＝上一檔最後 k 格」最像的 k；平均每點差不到 [`VIDEO_DIFF`] 才算 → 重疊格數
 pub fn video_overlap(tail: &[Vec<u8>], head: &[Vec<u8>], guess: usize) -> Option<usize> {
-    let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| (*x as f32 - *y as f32).abs()).sum::<f32>() / a.len().max(1) as f32;
+    let diff = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f32 - *y as f32).abs())
+            .sum::<f32>()
+            / a.len().max(1) as f32
+    };
     let lo = guess.saturating_sub(VIDEO_SLACK).max(1);
     let hi = (guess + VIDEO_SLACK).min(tail.len()).min(head.len());
     (lo..=hi)
-        .map(|k| (k, (0..k).map(|j| diff(&tail[tail.len() - k + j], &head[j])).sum::<f32>() / k as f32))
+        .map(|k| {
+            (
+                k,
+                (0..k)
+                    .map(|j| diff(&tail[tail.len() - k + j], &head[j]))
+                    .sum::<f32>()
+                    / k as f32,
+            )
+        })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .filter(|&(_, d)| d < VIDEO_DIFF)
         .map(|(k, _)| k)
@@ -132,11 +198,31 @@ pub fn video_overlap(tail: &[Vec<u8>], head: &[Vec<u8>], guess: usize) -> Option
 /// 開頭沒聲音比不了時只看畫面：k＝1..=tail 長度裡「下一檔開頭 k 格＝上一檔最後 k 格」最像的 k。
 /// 靜止畫面（黑畫面、圖卡）每個 k 都像，所以要最像的 k 明顯比其他 k（差 2 格以上的）好才算
 pub fn video_only_overlap(tail: &[Vec<u8>], head: &[Vec<u8>]) -> Option<usize> {
-    let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| (*x as f32 - *y as f32).abs()).sum::<f32>() / a.len().max(1) as f32;
+    let diff = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f32 - *y as f32).abs())
+            .sum::<f32>()
+            / a.len().max(1) as f32
+    };
     let max = tail.len().min(head.len());
-    let scores: Vec<(usize, f32)> = (1..=max).map(|k| (k, (0..k).map(|j| diff(&tail[tail.len() - k + j], &head[j])).sum::<f32>() / k as f32)).collect();
+    let scores: Vec<(usize, f32)> = (1..=max)
+        .map(|k| {
+            (
+                k,
+                (0..k)
+                    .map(|j| diff(&tail[tail.len() - k + j], &head[j]))
+                    .sum::<f32>()
+                    / k as f32,
+            )
+        })
+        .collect();
     let &(k, best) = scores.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
-    let others = scores.iter().filter(|(j, _)| j.abs_diff(k) >= 2).map(|s| s.1).fold(f32::MAX, f32::min);
+    let others = scores
+        .iter()
+        .filter(|(j, _)| j.abs_diff(k) >= 2)
+        .map(|s| s.1)
+        .fold(f32::MAX, f32::min);
     (best < VIDEO_DIFF && others > VIDEO_DIFF * 2.0 && k >= VIDEO_ONLY_MIN).then_some(k)
 }
 
@@ -183,7 +269,9 @@ mod tests {
         let mut s = seed;
         (0..n)
             .map(|i| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let noise = ((s >> 33) as f64 / (1u64 << 31) as f64) * 2.0 - 1.0;
                 let env = 0.3 + 0.7 * ((i as f64 / SR as f64) * 3.0 + seed as f64).sin().abs();
                 (noise * env * 8000.0) as i16
@@ -207,9 +295,16 @@ mod tests {
         let tail = speech(secs(TAIL_SECS), 3);
         for k in [0.3, 1.2771, 1.5, 3.0] {
             let n = secs(k);
-            let head: Vec<i16> = tail[tail.len() - n..].iter().copied().chain(speech(secs(HEAD_SECS), 4)).take(secs(HEAD_SECS)).collect();
+            let head: Vec<i16> = tail[tail.len() - n..]
+                .iter()
+                .copied()
+                .chain(speech(secs(HEAD_SECS), 4))
+                .take(secs(HEAD_SECS))
+                .collect();
             match overlap(&tail, &head) {
-                Seam::Overlap { secs: d, .. } => assert!((d - n as f64 / SR as f64).abs() < 0.001, "{k}: {d}"),
+                Seam::Overlap { secs: d, .. } => {
+                    assert!((d - n as f64 / SR as f64).abs() < 0.001, "{k}: {d}")
+                }
                 other => panic!("{k}: {other:?}"),
             }
         }
@@ -227,7 +322,9 @@ mod tests {
             .chain(speech(secs(HEAD_SECS), 6))
             .take(secs(HEAD_SECS))
             .collect();
-        assert!(matches!(overlap(&tail, &head), Seam::Overlap { secs, .. } if (secs - 1.2).abs() < 0.001));
+        assert!(
+            matches!(overlap(&tail, &head), Seam::Overlap { secs, .. } if (secs - 1.2).abs() < 0.001)
+        );
     }
 
     #[test]
@@ -238,8 +335,15 @@ mod tests {
         let mut tail = tail;
         let len = tail.len();
         tail[len - n..len - n + secs(0.4)].fill(0);
-        let head: Vec<i16> = tail[len - n..].iter().copied().chain(speech(secs(HEAD_SECS), 12)).take(secs(HEAD_SECS)).collect();
-        assert!(matches!(overlap(&tail, &head), Seam::Overlap { secs, .. } if (secs - 1.3).abs() < 0.001));
+        let head: Vec<i16> = tail[len - n..]
+            .iter()
+            .copied()
+            .chain(speech(secs(HEAD_SECS), 12))
+            .take(secs(HEAD_SECS))
+            .collect();
+        assert!(
+            matches!(overlap(&tail, &head), Seam::Overlap { secs, .. } if (secs - 1.3).abs() < 0.001)
+        );
     }
 
     #[test]
@@ -276,7 +380,14 @@ mod tests {
 
     #[test]
     fn trim_is_in_frames() {
-        assert_eq!(Seam::Overlap { secs: 1.2, score: 1.0 }.trim_frames(), 36);
+        assert_eq!(
+            Seam::Overlap {
+                secs: 1.2,
+                score: 1.0
+            }
+            .trim_frames(),
+            36
+        );
         assert_eq!(Seam::Clean { best: 0.5 }.trim_frames(), 0);
     }
 
@@ -290,5 +401,231 @@ mod tests {
         let d = "#1_Channel 3---2026_10_30---00_08_22---H264  8 bit---1---split001.mp4";
         assert!((gap_secs(c, 598.0, d).unwrap() - 2.0).abs() < 1e-9);
         assert_eq!(gap_secs("a.mp4", 600.0, b), None);
+    }
+
+    fn sliding_ncc_scalar_ref(tail: &[i16], pc: &[f64], pn: f64) -> Vec<f64> {
+        let w = pc.len();
+        let mut sum = vec![0.0f64; tail.len() + 1];
+        let mut sq = vec![0.0f64; tail.len() + 1];
+        for (i, &v) in tail.iter().enumerate() {
+            sum[i + 1] = sum[i] + v as f64;
+            sq[i + 1] = sq[i] + v as f64 * v as f64;
+        }
+        (0..=tail.len() - w)
+            .map(|p| {
+                let s = sum[p + w] - sum[p];
+                let var = (sq[p + w] - sq[p]) - s * s / w as f64;
+                if var <= 0.0 || pn <= 0.0 {
+                    0.0
+                } else {
+                    let num: f64 = tail[p..p + w]
+                        .iter()
+                        .zip(pc)
+                        .map(|(&x, y)| x as f64 * y)
+                        .sum();
+                    num / (var.sqrt() * pn)
+                }
+            })
+            .collect()
+    }
+
+    fn overlap_scalar_ref(tail: &[i16], head: &[i16]) -> Seam {
+        let w = (PROBE_SECS * SR as f64) as usize;
+        if head.len() < w || tail.len() < w {
+            return Seam::Clean { best: 0.0 };
+        }
+        let step = SR / 20;
+        let Some(o) = (0..=head.len() - w)
+            .step_by(step)
+            .find(|&o| rms(&head[o..o + w]) >= SILENT_RMS)
+        else {
+            return Seam::Silent;
+        };
+        let probe = &head[o..o + w];
+        let mp = probe.iter().map(|&v| v as f64).sum::<f64>() / w as f64;
+        let pc: Vec<f64> = probe.iter().map(|&v| v as f64 - mp).collect();
+        let pn = pc.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if pn <= 0.0 {
+            return Seam::Clean { best: 0.0 };
+        }
+        let scores = sliding_ncc_scalar_ref(tail, &pc, pn);
+        let mut best = (f64::MIN, 0usize);
+        for (p, &score) in scores.iter().enumerate() {
+            if score > best.0 {
+                best = (score, p);
+            }
+        }
+        let (score, p) = best;
+        if score < OVERLAP_NCC {
+            return Seam::Clean {
+                best: score.max(0.0),
+            };
+        }
+        let Some(start) = p.checked_sub(o) else {
+            return Seam::Clean { best: score };
+        };
+        let d = tail.len() - start;
+        if ncc(&tail[p..], &head[o..(o + tail.len() - p).min(head.len())]) < CONFIRM_NCC {
+            return Seam::Clean { best: score };
+        }
+        Seam::Overlap {
+            secs: d as f64 / SR as f64,
+            score,
+        }
+    }
+
+    fn assert_seam_close(got: Seam, expected: Seam, label: &str) {
+        match (got, expected) {
+            (
+                Seam::Overlap {
+                    secs: s1,
+                    score: c1,
+                },
+                Seam::Overlap {
+                    secs: s2,
+                    score: c2,
+                },
+            ) => {
+                assert!((s1 - s2).abs() < 1e-12, "{label}: secs {s1} != {s2}");
+                assert!((c1 - c2).abs() < 1e-5, "{label}: score {c1} != {c2}");
+            }
+            (Seam::Clean { best: b1 }, Seam::Clean { best: b2 }) => {
+                assert!((b1 - b2).abs() < 1e-5, "{label}: best {b1} != {b2}");
+            }
+            (Seam::Silent, Seam::Silent) => {}
+            _ => panic!("{label}: {got:?} != {expected:?}"),
+        }
+    }
+
+    #[test]
+    fn fft_matches_time_domain_reference() {
+        let w = (PROBE_SECS * SR as f64) as usize;
+        let mut cases: Vec<(&str, Vec<i16>, Vec<i16>)> = Vec::new();
+        cases.push((
+            "clean",
+            speech(secs(TAIL_SECS), 1),
+            speech(secs(HEAD_SECS), 2),
+        ));
+        let tail_ov = speech(secs(TAIL_SECS), 3);
+        for k in [0.3, 1.2771, 1.5, 3.0] {
+            let n = secs(k);
+            let head: Vec<i16> = tail_ov[tail_ov.len() - n..]
+                .iter()
+                .copied()
+                .chain(speech(secs(HEAD_SECS), 4))
+                .take(secs(HEAD_SECS))
+                .collect();
+            cases.push(("exact_overlap", tail_ov.clone(), head));
+        }
+        // 重編碼雜訊
+        let tail_n = speech(secs(TAIL_SECS), 5);
+        let n = secs(1.2);
+        let noise = speech(n, 9);
+        let head_n: Vec<i16> = tail_n[tail_n.len() - n..]
+            .iter()
+            .zip(&noise)
+            .map(|(&v, &z)| (v as f64 * 0.9 + z as f64 * 0.04) as i16)
+            .chain(speech(secs(HEAD_SECS), 6))
+            .take(secs(HEAD_SECS))
+            .collect();
+        cases.push(("noisy_overlap", tail_n, head_n));
+        // 開頭靜音
+        let mut tail_s = speech(secs(TAIL_SECS), 11);
+        let len = tail_s.len();
+        let n_s = secs(1.3);
+        tail_s[len - n_s..len - n_s + secs(0.4)].fill(0);
+        let head_s: Vec<i16> = tail_s[len - n_s..]
+            .iter()
+            .copied()
+            .chain(speech(secs(HEAD_SECS), 12))
+            .take(secs(HEAD_SECS))
+            .collect();
+        cases.push(("leading_silence", tail_s, head_s));
+        // 靜音與常數探針
+        cases.push((
+            "silent",
+            speech(secs(TAIL_SECS), 7),
+            vec![3i16; secs(HEAD_SECS)],
+        ));
+        cases.push((
+            "dc_probe",
+            speech(secs(TAIL_SECS), 8),
+            vec![200i16; secs(HEAD_SECS)],
+        ));
+        cases.push((
+            "dc_tail",
+            vec![500i16; secs(TAIL_SECS)],
+            speech(secs(HEAD_SECS), 10),
+        ));
+
+        let mut global_max_diff = 0.0f64;
+        for (name, tail, head) in &cases {
+            let got = overlap(tail, head);
+            let exp = overlap_scalar_ref(tail, head);
+            assert_seam_close(got, exp, name);
+
+            let step = SR / 20;
+            if let Some(o) = (0..=head.len() - w)
+                .step_by(step)
+                .find(|&o| rms(&head[o..o + w]) >= SILENT_RMS)
+            {
+                let probe = &head[o..o + w];
+                let mp = probe.iter().map(|&v| v as f64).sum::<f64>() / w as f64;
+                let pc: Vec<f64> = probe.iter().map(|&v| v as f64 - mp).collect();
+                let pn = pc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if pn > 0.0 {
+                    let scalar = sliding_ncc_scalar_ref(tail, &pc, pn);
+                    let mut sum = vec![0.0f64; tail.len() + 1];
+                    let mut sq = vec![0.0f64; tail.len() + 1];
+                    for (i, &v) in tail.iter().enumerate() {
+                        sum[i + 1] = sum[i] + v as f64;
+                        sq[i + 1] = sq[i] + v as f64 * v as f64;
+                    }
+                    let corr = sliding_corr_fft(tail, &pc);
+                    let inv_n = 1.0 / corr.len() as f64;
+                    for (p, &s_ref) in scalar.iter().enumerate() {
+                        let s = sum[p + w] - sum[p];
+                        let var = (sq[p + w] - sq[p]) - s * s / w as f64;
+                        let s_fft = if var <= 0.0 {
+                            0.0
+                        } else {
+                            corr[p].re * inv_n / (var.sqrt() * pn)
+                        };
+                        let diff = (s_fft - s_ref).abs();
+                        assert!(diff < 1e-5, "{name} p={p}: diff={diff}");
+                        global_max_diff = global_max_diff.max(diff);
+                    }
+                }
+            }
+        }
+        println!("seam::fft_matches_time_domain_reference max_diff = {global_max_diff:.3e}");
+    }
+
+    #[test]
+    fn fft_benchmark_vs_time_domain() {
+        let tail = speech(secs(TAIL_SECS), 3);
+        let head = speech(secs(HEAD_SECS), 4);
+        let iters = 5;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(overlap_scalar_ref(&tail, &head));
+        }
+        let scalar_dt = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(overlap(&tail, &head));
+        }
+        let fft_dt = t1.elapsed();
+
+        let speedup = scalar_dt.as_secs_f64() / fft_dt.as_secs_f64().max(1e-9);
+        println!(
+            "seam benchmark ({iters}x {}x{}): scalar={:.2}ms fft={:.2}ms speedup={speedup:.2}x",
+            tail.len(),
+            (PROBE_SECS * SR as f64) as usize,
+            scalar_dt.as_secs_f64() * 1000.0,
+            fft_dt.as_secs_f64() * 1000.0
+        );
     }
 }

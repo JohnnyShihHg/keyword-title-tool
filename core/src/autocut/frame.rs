@@ -16,9 +16,60 @@ pub struct Mask {
     pub bits: Vec<bool>,
     pub bbox: (usize, usize),
     pub count: usize,
+    stride: usize,
+    rows: Vec<u64>,
+}
+
+#[inline]
+fn shifted_word(other_row: &[u64], wi: usize, ox: i32) -> u64 {
+    let s = (wi as i64) * 64 + (ox as i64);
+    let q = s.div_euclid(64);
+    let r = s.rem_euclid(64) as u32;
+    let get = |idx: i64| -> u64 {
+        if idx >= 0 && (idx as usize) < other_row.len() {
+            other_row[idx as usize]
+        } else {
+            0
+        }
+    };
+    if r == 0 {
+        get(q)
+    } else {
+        (get(q) >> r) | (get(q + 1) << (64 - r))
+    }
 }
 
 impl Mask {
+    /// 從既有的位元陣列建構 `Mask`（保留呼叫端指定的 `bbox` 與 `count` 並預編列位元組）
+    pub fn from_bits(
+        w: usize,
+        h: usize,
+        bits: Vec<bool>,
+        bbox: (usize, usize),
+        count: usize,
+    ) -> Mask {
+        assert_eq!(bits.len(), w * h);
+        let stride = w.div_ceil(64);
+        let mut rows = vec![0u64; h * stride];
+        for y in 0..h {
+            let row_bits = &bits[y * w..(y + 1) * w];
+            let row_words = &mut rows[y * stride..(y + 1) * stride];
+            for (x, &b) in row_bits.iter().enumerate() {
+                if b {
+                    row_words[x >> 6] |= 1u64 << (x & 63);
+                }
+            }
+        }
+        Mask {
+            w,
+            h,
+            bits,
+            bbox,
+            count,
+            stride,
+            rows,
+        }
+    }
     /// 亮點＝比 21×21 鄰近平均亮 30 以上、且本身 ≥ 120（白字、灰字都算，模糊背景不算）
     pub fn from_fn(w: usize, h: usize, f: impl Fn(usize, usize) -> f32) -> Mask {
         let lum: Vec<f32> = (0..w * h).map(|i| f(i % w, i / w)).collect();
@@ -51,13 +102,7 @@ impl Mask {
         let row = (0..h).find(|&y| (0..w).filter(|&x| bits[y * w + x]).count() >= 2);
         let col = (0..w).find(|&x| (0..h).filter(|&y| bits[y * w + x]).count() >= 2);
         let count = bits.iter().filter(|b| **b).count();
-        Mask {
-            w,
-            h,
-            bits,
-            bbox: (col.unwrap_or(0), row.unwrap_or(0)),
-            count,
-        }
+        Mask::from_bits(w, h, bits, (col.unwrap_or(0), row.unwrap_or(0)), count)
     }
 
     /// 來源字有幾行。範圍最上面會切到「東森新聞」台標的字腳、亮的背景（天空、街景）也會被當成亮點，
@@ -119,14 +164,6 @@ impl Mask {
         if lo / hi < 0.3 {
             return (lo / hi, 0.0); // IoU 不可能超過這個比例，省得逐點比
         }
-        let on_self = |x: i32, y: i32| self.bits[y as usize * self.w + x as usize];
-        let on_other = |x: i32, y: i32| {
-            x >= 0
-                && y >= 0
-                && (x as usize) < other.w
-                && (y as usize) < other.h
-                && other.bits[y as usize * other.w + x as usize]
-        };
         let base_x = other.bbox.0 as i32 - self.bbox.0 as i32;
         let base_y = other.bbox.1 as i32 - self.bbox.1 as i32;
         let (mut full, mut at) = (0f32, (base_x, base_y));
@@ -134,10 +171,15 @@ impl Mask {
             for dx in -2..=2 {
                 let (ox, oy) = (base_x + dx, base_y + dy);
                 let mut inter = 0usize;
-                for y in 0..self.h as i32 {
-                    for x in 0..self.w as i32 {
-                        if on_self(x, y) && on_other(x + ox, y + oy) {
-                            inter += 1;
+                let y_lo = (-oy).max(0) as usize;
+                let y_hi = (self.h as i32).min(other.h as i32 - oy).max(0) as usize;
+                for y in y_lo..y_hi {
+                    let sy = &self.rows[y * self.stride..(y + 1) * self.stride];
+                    let oy_row = (y as i32 + oy) as usize;
+                    let oy_slice = &other.rows[oy_row * other.stride..(oy_row + 1) * other.stride];
+                    for (wi, &sw) in sy.iter().enumerate() {
+                        if sw != 0 {
+                            inter += (sw & shifted_word(oy_slice, wi, ox)).count_ones() as usize;
                         }
                     }
                 }
@@ -149,30 +191,90 @@ impl Mask {
         }
         // 第二行以下：樣板有字的範圍切成一個字寬（≈ 行高）一塊
         let (ox, oy) = at;
-        let split = split.min(self.h) as i32;
-        let rows: Vec<i32> = (split..self.h as i32)
-            .filter(|&y| (0..self.w as i32).any(|x| on_self(x, y)))
-            .collect();
-        let cols: Vec<i32> = (0..self.w as i32)
-            .filter(|&x| (split..self.h as i32).any(|y| on_self(x, y)))
-            .collect();
-        let (Some(&y0), Some(&y1), Some(&x0), Some(&x1)) =
-            (rows.first(), rows.last(), cols.first(), cols.last())
-        else {
+        let split = split.min(self.h);
+        let mut y0 = None;
+        let mut y1 = 0usize;
+        let mut col_or = vec![0u64; self.stride];
+        for y in split..self.h {
+            let sy = &self.rows[y * self.stride..(y + 1) * self.stride];
+            let mut row_any = false;
+            for (wi, &w) in sy.iter().enumerate() {
+                if w != 0 {
+                    col_or[wi] |= w;
+                    row_any = true;
+                }
+            }
+            if row_any {
+                if y0.is_none() {
+                    y0 = Some(y);
+                }
+                y1 = y;
+            }
+        }
+        let Some(y0) = y0 else {
             return (full, 0.0);
         };
-        let char_w = ((y1 - y0 + 1) as f32 * 0.9).max(8.0) as i32;
-        let n = (((x1 - x0 + 1) as f32 / char_w as f32).round() as i32).max(1);
+        let x0 = col_or
+            .iter()
+            .enumerate()
+            .find_map(|(wi, &w)| (w != 0).then(|| wi * 64 + w.trailing_zeros() as usize));
+        let x1 = col_or
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(wi, &w)| (w != 0).then(|| wi * 64 + 63 - w.leading_zeros() as usize));
+        let (Some(x0), Some(x1)) = (x0, x1) else {
+            return (full, 0.0);
+        };
+        let (y0_i, y1_i, x0_i, x1_i) = (y0 as i32, y1 as i32, x0 as i32, x1 as i32);
+        let char_w = ((y1_i - y0_i + 1) as f32 * 0.9).max(8.0) as i32;
+        let n = (((x1_i - x0_i + 1) as f32 / char_w as f32).round() as i32).max(1);
         let mut worst = 1f32;
+        let mut col_masks = vec![0u64; self.stride];
         for k in 0..n {
-            let (a, b) = (x0 + (x1 - x0 + 1) * k / n, x0 + (x1 - x0 + 1) * (k + 1) / n);
+            let a = (x0_i + (x1_i - x0_i + 1) * k / n) as usize;
+            let b = (x0_i + (x1_i - x0_i + 1) * (k + 1) / n) as usize;
+            if b <= a {
+                continue;
+            }
+            for (wi, cm) in col_masks.iter_mut().enumerate() {
+                let lo = wi * 64;
+                let hi = lo + 64;
+                let c0 = lo.max(a);
+                let c1 = hi.min(b);
+                if c0 < c1 {
+                    let start_bit = (c0 - lo) as u32;
+                    let end_bit = (c1 - lo) as u32;
+                    let m_lo = !0u64 << start_bit;
+                    let m_hi = if end_bit == 64 {
+                        !0u64
+                    } else {
+                        (1u64 << end_bit) - 1
+                    };
+                    *cm = m_lo & m_hi;
+                } else {
+                    *cm = 0;
+                }
+            }
             let (mut s, mut o, mut inter) = (0usize, 0usize, 0usize);
             for y in y0..=y1 {
-                for x in a..b {
-                    let (p, q) = (on_self(x, y), on_other(x + ox, y + oy));
-                    s += p as usize;
-                    o += q as usize;
-                    inter += (p && q) as usize;
+                let sy = &self.rows[y * self.stride..(y + 1) * self.stride];
+                let oy_i = y as i32 + oy;
+                let oy_slice = if oy_i >= 0 && (oy_i as usize) < other.h {
+                    let oy_u = oy_i as usize;
+                    Some(&other.rows[oy_u * other.stride..(oy_u + 1) * other.stride])
+                } else {
+                    None
+                };
+                for (wi, &cm) in col_masks.iter().enumerate() {
+                    if cm == 0 {
+                        continue;
+                    }
+                    let sw = sy[wi] & cm;
+                    let ow = oy_slice.map_or(0, |row| shifted_word(row, wi, ox) & cm);
+                    s += sw.count_ones() as usize;
+                    o += ow.count_ones() as usize;
+                    inter += (sw & ow).count_ones() as usize;
                 }
             }
             if s < 15 {
@@ -504,13 +606,8 @@ mod tests {
                     bits[y * 180..y * 180 + n].fill(true);
                 }
             }
-            Mask {
-                w: 180,
-                h: 90,
-                count: bits.iter().filter(|b| **b).count(),
-                bits,
-                bbox: (0, 0),
-            }
+            let count = bits.iter().filter(|b| **b).count();
+            Mask::from_bits(180, 90, bits, (0, 0), count)
         };
         // 「翻攝 Youtube」＋下面零星亮點、離很遠的一塊亮背景、最底下兩列
         assert_eq!(
@@ -527,19 +624,14 @@ mod tests {
         // 兩行（「翻攝 X」＋「藍澤鵬程」）
         assert_eq!(mask(&[(15, 40, 50), (50, 74, 60)]).text_lines(), 2);
         // 雙框（110 寬）第一行很淡也算
-        let mut dual = Mask {
-            w: 110,
-            h: 75,
-            bits: vec![false; 110 * 75],
-            bbox: (0, 0),
-            count: 0,
-        };
+        let mut dual_bits = vec![false; 110 * 75];
         for y in 17..=31 {
-            dual.bits[y * 110..y * 110 + if y % 2 == 0 { 3 } else { 6 }].fill(true);
+            dual_bits[y * 110..y * 110 + if y % 2 == 0 { 3 } else { 6 }].fill(true);
         }
         for y in 41..=55 {
-            dual.bits[y * 110..y * 110 + 20].fill(true);
+            dual_bits[y * 110..y * 110 + 20].fill(true);
         }
+        let dual = Mask::from_bits(110, 75, dual_bits, (0, 0), 0);
         assert_eq!(dual.text_lines(), 2);
     }
 
@@ -587,5 +679,193 @@ mod tests {
         assert!((ncc(&a, &a) - 1.0).abs() < 1e-4);
         assert!((ncc(&a, &inv) + 1.0).abs() < 1e-4);
         assert_eq!(ncc(&a, &flat), 0.0);
+    }
+
+    fn iou_parts_scalar(a: &Mask, b: &Mask, split: usize) -> (f32, f32) {
+        if a.count == 0 || b.count == 0 {
+            return (0.0, 0.0);
+        }
+        let (lo, hi) = (a.count.min(b.count) as f32, a.count.max(b.count) as f32);
+        if lo / hi < 0.3 {
+            return (lo / hi, 0.0);
+        }
+        let on_self = |x: i32, y: i32| a.bits[y as usize * a.w + x as usize];
+        let on_other = |x: i32, y: i32| {
+            x >= 0
+                && y >= 0
+                && (x as usize) < b.w
+                && (y as usize) < b.h
+                && b.bits[y as usize * b.w + x as usize]
+        };
+        let base_x = b.bbox.0 as i32 - a.bbox.0 as i32;
+        let base_y = b.bbox.1 as i32 - a.bbox.1 as i32;
+        let (mut full, mut at) = (0f32, (base_x, base_y));
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let (ox, oy) = (base_x + dx, base_y + dy);
+                let mut inter = 0usize;
+                for y in 0..a.h as i32 {
+                    for x in 0..a.w as i32 {
+                        if on_self(x, y) && on_other(x + ox, y + oy) {
+                            inter += 1;
+                        }
+                    }
+                }
+                let v = inter as f32 / (a.count + b.count - inter) as f32;
+                if v > full {
+                    (full, at) = (v, (ox, oy));
+                }
+            }
+        }
+        let (ox, oy) = at;
+        let split = split.min(a.h) as i32;
+        let rows: Vec<i32> = (split..a.h as i32)
+            .filter(|&y| (0..a.w as i32).any(|x| on_self(x, y)))
+            .collect();
+        let cols: Vec<i32> = (0..a.w as i32)
+            .filter(|&x| (split..a.h as i32).any(|y| on_self(x, y)))
+            .collect();
+        let (Some(&y0), Some(&y1), Some(&x0), Some(&x1)) =
+            (rows.first(), rows.last(), cols.first(), cols.last())
+        else {
+            return (full, 0.0);
+        };
+        let char_w = ((y1 - y0 + 1) as f32 * 0.9).max(8.0) as i32;
+        let n = (((x1 - x0 + 1) as f32 / char_w as f32).round() as i32).max(1);
+        let mut worst = 1f32;
+        for k in 0..n {
+            let (ax, bx) = (x0 + (x1 - x0 + 1) * k / n, x0 + (x1 - x0 + 1) * (k + 1) / n);
+            let (mut s, mut o, mut inter) = (0usize, 0usize, 0usize);
+            for y in y0..=y1 {
+                for x in ax..bx {
+                    let (p, q) = (on_self(x, y), on_other(x + ox, y + oy));
+                    s += p as usize;
+                    o += q as usize;
+                    inter += (p && q) as usize;
+                }
+            }
+            if s < 15 {
+                continue;
+            }
+            worst = worst.min(inter as f32 / (s + o - inter) as f32);
+        }
+        (full, worst)
+    }
+
+    fn rand_mask(w: usize, h: usize, pct: u64, bbox: (usize, usize), seed: &mut u64) -> Mask {
+        let mut bits = vec![false; w * h];
+        for b in &mut bits {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = ((*seed >> 32) % 100) < pct;
+        }
+        let count = bits.iter().filter(|b| **b).count();
+        Mask::from_bits(w, h, bits, bbox, count)
+    }
+
+    fn make_label_mask(w: usize, h: usize, shift_x: usize, shift_y: usize) -> Mask {
+        let mut bits = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let lx = x.wrapping_sub(shift_x);
+                let ly = y.wrapping_sub(shift_y);
+                let l1 = (10..32).contains(&ly)
+                    && (10..w.saturating_sub(10)).contains(&lx)
+                    && (lx + ly).is_multiple_of(3);
+                let l2 = (44..68).contains(&ly)
+                    && (8..w.saturating_sub(8)).contains(&lx)
+                    && (lx * 2 + ly).is_multiple_of(3);
+                bits[y * w + x] = l1 || l2;
+            }
+        }
+        let count = bits.iter().filter(|b| **b).count();
+        Mask::from_bits(w, h, bits, (shift_x + 10, shift_y + 10), count)
+    }
+
+    #[test]
+    fn iou_parts_bitset_matches_scalar_exactly() {
+        let assert_exact = |a: &Mask, b: &Mask, split: usize, tag: &str| {
+            let (fb, wb) = a.iou_parts(b, split);
+            let (fs, ws) = iou_parts_scalar(a, b, split);
+            assert_eq!(fb.to_bits(), fs.to_bits(), "{tag} full: {fb} != {fs}");
+            assert_eq!(wb.to_bits(), ws.to_bits(), "{tag} worst: {wb} != {ws}");
+        };
+
+        // 180x90 與 110x75 相同及微調位移（±2）
+        let m180 = make_label_mask(180, 90, 2, 2);
+        for dy in 0..=4 {
+            for dx in 0..=4 {
+                let other = make_label_mask(180, 90, dx, dy);
+                assert_exact(&m180, &other, 42, &format!("180x90 dx={dx} dy={dy}"));
+            }
+        }
+        let m110 = make_label_mask(110, 75, 2, 2);
+        assert_exact(&m110, &make_label_mask(110, 75, 4, 3), 40, "110x75");
+
+        // 大位移 |ox| > 64 與 |oy| 大於多列
+        let big_a = make_label_mask(180, 90, 0, 0);
+        let big_b = make_label_mask(180, 90, 70, 15);
+        assert_exact(&big_a, &big_b, 42, "large_pos_shift");
+        assert_exact(&big_b, &big_a, 42, "large_neg_shift");
+
+        // 跨 word 邊界（ox = -65, +65, -128, +129）
+        let mut s = 42u64;
+        for ox in [-129i32, -128, -65, -64, -63, 63, 64, 65, 128, 129] {
+            let a = rand_mask(180, 90, 50, (100, 10), &mut s);
+            let bx = (100i32 + ox).max(0) as usize;
+            let b = rand_mask(180, 90, 50, (bx, 12), &mut s);
+            assert_exact(&a, &b, 45, &format!("word_boundary ox={ox}"));
+        }
+
+        // 尺寸不同
+        assert_exact(&m180, &m110, 42, "180_vs_110");
+        assert_exact(&m110, &m180, 40, "110_vs_180");
+
+        // 空遮罩、split >= h、第二行無亮點、s < 15 稀疏塊
+        let empty = Mask::from_bits(180, 90, vec![false; 180 * 90], (0, 0), 0);
+        assert_exact(&m180, &empty, 42, "other_empty");
+        assert_exact(&empty, &m180, 42, "self_empty");
+        assert_exact(&m180, &m180, 90, "split_at_h");
+        assert_exact(&m180, &m180, 120, "split_past_h");
+        let sparse = rand_mask(180, 90, 2, (5, 5), &mut s);
+        assert_exact(&sparse, &m180, 42, "sparse_s_lt_15");
+
+        // 隨機稀疏與稠密遮罩（多種寬度與分割列）
+        for case in 0..30 {
+            let (w1, h1) = [(64, 50), (65, 60), (110, 75), (128, 80), (180, 90)][case % 5];
+            let (w2, h2) = [(64, 50), (110, 75), (180, 90)][case % 3];
+            let pct1 = if case % 2 == 0 { 45 } else { 15 };
+            let pct2 = if case % 3 == 0 { 55 } else { 20 };
+            let a = rand_mask(w1, h1, pct1, (case % 20, case % 10), &mut s);
+            let b = rand_mask(w2, h2, pct2, ((case * 7) % 30, (case * 3) % 12), &mut s);
+            assert_exact(&a, &b, h1 / 2, &format!("random_{case}"));
+        }
+    }
+
+    #[test]
+    fn iou_parts_benchmark_vs_scalar() {
+        let a = make_label_mask(180, 90, 2, 2);
+        let b = make_label_mask(180, 90, 3, 1);
+        let iters = 200;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(iou_parts_scalar(&a, &b, 42));
+        }
+        let scalar_dt = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(a.iou_parts(&b, 42));
+        }
+        let bitset_dt = t1.elapsed();
+
+        let speedup = scalar_dt.as_secs_f64() / bitset_dt.as_secs_f64().max(1e-9);
+        println!(
+            "frame::iou_parts benchmark ({iters}x 180x90): scalar={:.2}ms bitset={:.2}ms speedup={speedup:.2}x",
+            scalar_dt.as_secs_f64() * 1000.0,
+            bitset_dt.as_secs_f64() * 1000.0
+        );
     }
 }

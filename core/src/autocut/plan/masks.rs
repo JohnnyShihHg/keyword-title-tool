@@ -22,6 +22,8 @@ pub const SIM_NCC_WITH_LABEL: f32 = 0.90;
 pub const REAL_STILL_PREFER: f32 = 0.85;
 /// 靠畫面相似命中（SIM_NCC）的遮罩，往前後延伸到相似度還有這麼高的格（雙框只有左框在換，整張畫面看不出鏡頭切換）
 pub const SIM_EXTEND: f32 = 0.55;
+/// 靠畫面相似延伸遮罩（SIM_EXTEND）從原命中段前後最多各延伸幾秒（避免相似背景一路延燒整場）
+pub const SIM_EXTEND_SECS: usize = 10;
 
 /// 夾心空檔最長幾秒（前後都在遮，中間這幾秒直接補）
 pub const SANDWICH_SECS: f64 = 8.0;
@@ -144,11 +146,12 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
             .collect();
         if !ks.is_empty() {
             let like = |i: usize| ks.iter().any(|&k| frames[i].sims[k] >= SIM_EXTEND);
-            let lim = 10 * fps;
-            while s > r0 && s + lim > e && like(s - 1) {
+            let lim = SIM_EXTEND_SECS * fps;
+            let (s0, e0) = (s, e);
+            while s > r0 && s0 - s < lim && like(s - 1) {
                 s -= 1;
             }
-            while e < r1 && e < s + lim + (e - s) && like(e) {
+            while e < r1 && e - e0 < lim && like(e) {
                 e += 1;
             }
         }
@@ -163,13 +166,16 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
             let (i, j) = (start + a, start + b);
             // 本身沒有證據（補洞／延伸）→ 沿用前一段（沒有相連的前段就不遮）
             if !frames[i..j].iter().any(evidence) {
-                if let Some(last) = segs.last_mut().filter(|l| l.end == i) {
-                    last.end = j;
+                if let Some(last) = segs.last_mut().filter(|l| l.end >= i && l.layout == layout) {
+                    last.end = last.end.max(j);
                 }
                 continue;
             }
-            if let Some(last) = segs.last_mut().filter(|l| j - i < 10 && l.end == i) {
-                last.end = j;
+            if let Some(last) = segs
+                .last_mut()
+                .filter(|l| j - i < 10 && l.end >= i && l.layout == layout)
+            {
+                last.end = last.end.max(j);
                 continue;
             }
             let max_iou = frames[i..j]
@@ -221,9 +227,11 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
                 }
             }
             if let Some(last) = segs.last_mut().filter(|l| {
-                l.layout == layout && l.still == still && i >= l.end && i - l.end <= two_sec
+                l.layout == layout && l.still == still && i >= l.start && i <= l.end + two_sec
             }) {
-                last.end = j;
+                last.end = last.end.max(j);
+                last.by_label |= by_label;
+                last.iou = last.iou.max(max_iou);
                 continue;
             }
             segs.push(MaskSeg {
@@ -240,9 +248,22 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
         }
     }
     // 雙框相隔 ≤ 8 秒且中間一直是雙框，或滿版同一張靜圖相隔 ≤ 8 秒且沒換鏡頭 → 併成一段
+    segs.sort_by_key(|m| (m.start, m.end));
     let mut merged: Vec<MaskSeg> = Vec::new();
-    for m in segs {
+    for mut m in segs {
         if let Some(last) = merged.last_mut() {
+            if m.start < last.end {
+                if m.layout == last.layout && (m.layout == Layout::Dual || m.still == last.still) {
+                    last.end = last.end.max(m.end);
+                    last.by_label |= m.by_label;
+                    last.iou = last.iou.max(m.iou);
+                    continue;
+                }
+                m.start = last.end;
+                if m.start >= m.end {
+                    continue;
+                }
+            }
             let cut_between = (last.end.saturating_sub(3).max(r0 + 1)..(m.start + 3).min(r1))
                 .any(|i| is_any_cut(frames, i));
             let near = m.layout == last.layout
@@ -251,7 +272,9 @@ pub fn plan_masks(frames: &[FrameInfo], set: &StillSet, range: (usize, usize)) -
                 && (last.end..m.start).all(|i| layout_at(i) == m.layout)
                 && (m.start == last.end || !cut_between);
             if near && (m.layout == Layout::Dual || m.still == last.still) {
-                last.end = m.end;
+                last.end = last.end.max(m.end);
+                last.by_label |= m.by_label;
+                last.iou = last.iou.max(m.iou);
                 continue;
             }
         }
@@ -439,4 +462,129 @@ pub fn rotate_masks(set: &StillSet, n: usize, masks: &[MaskSeg], every: f64) -> 
         .iter()
         .flat_map(|m| rotate_mask(set, m, every))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autocut::frame::Mask;
+    use crate::autocut::stills::{Still, StillSet};
+    use crate::autocut::{H, W};
+    use image::{GrayImage, RgbImage};
+
+    fn unlabeled_still_set() -> StillSet {
+        let mut set = StillSet::build(vec![("s.jpg".into(), "/s.jpg".into(), RgbImage::new(W, H))]);
+        // 測試只留一張無來源字雙框靜圖（避免滿版 SHOT_EXTEND_SECS=15 先行延伸干擾 SIM_EXTEND 驗證）
+        set.stills.truncate(1);
+        set.stills[0] = Still {
+            name: "s.jpg".into(),
+            path: "/s.jpg".into(),
+            segment: None,
+            layout: Layout::Dual,
+            template: None,
+            source: set.stills[0].source.clone(),
+            small: GrayImage::new(80, 45),
+            from_full: false,
+            from_box: false,
+        };
+        let _ = Mask::from_fn(4, 4, |_, _| 0.0);
+        set
+    }
+
+    fn sim_frames(n: usize, sim: f32) -> Vec<FrameInfo> {
+        (0..n)
+            .map(|_| FrameInfo {
+                program: true,
+                layout: Layout::Dual,
+                luma: 100.0,
+                cut_diff: 0.0,
+                tmpl: -1,
+                iou: 0.0,
+                label_lines: 0,
+                sims: vec![sim],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sim_extend_bounds_for_long_run() {
+        let set = unlabeled_still_set();
+        let fps = FPS as usize;
+        let lim = SIM_EXTEND_SECS * fps;
+        // 50 秒節目：15..27 秒 (12s >= 10s) 靠 SIM_NCC 命中，前後各 15 秒為 SIM_EXTEND 門檻內 (0.60)
+        let mut frames = sim_frames(50 * fps, 0.2);
+        for f in &mut frames[..45 * fps] {
+            f.sims[0] = 0.60;
+        }
+        let (s0, e0) = (15 * fps, 27 * fps);
+        for f in &mut frames[s0..e0] {
+            f.sims[0] = SIM_NCC;
+        }
+        let m = plan_masks(&frames, &set, (0, frames.len()));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(
+            (m[0].start, m[0].end),
+            (s0 - lim, e0 + lim),
+            "≥ 10 秒的命中段也應往前後各延伸 SIM_EXTEND_SECS 秒"
+        );
+    }
+
+    #[test]
+    fn sim_extend_bounds_for_short_run() {
+        let set = unlabeled_still_set();
+        let fps = FPS as usize;
+        let lim = SIM_EXTEND_SECS * fps;
+        // 40 秒節目：18..21 秒 (3s < 10s) 靠 SIM_NCC 命中，前後各 15 秒為 0.60
+        let mut frames = sim_frames(40 * fps, 0.2);
+        for f in &mut frames[2 * fps..37 * fps] {
+            f.sims[0] = 0.60;
+        }
+        let (s0, e0) = (18 * fps, 21 * fps);
+        for f in &mut frames[s0..e0] {
+            f.sims[0] = SIM_NCC;
+        }
+        let m = plan_masks(&frames, &set, (0, frames.len()));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(
+            (m[0].start, m[0].end),
+            (s0 - lim, e0 + lim),
+            "< 10 秒的命中段應從原起訖往前後各延伸 SIM_EXTEND_SECS 秒"
+        );
+    }
+
+    #[test]
+    fn sim_extend_clamps_to_range_bounds() {
+        let set = unlabeled_still_set();
+        let fps = FPS as usize;
+        // 區間只有 12 秒，命中段在 3..6 秒（距邊界皆 < 10 秒）→ 夾到 range 兩端
+        let mut frames = sim_frames(20 * fps, 0.60);
+        for f in &mut frames[6 * fps..9 * fps] {
+            f.sims[0] = SIM_NCC;
+        }
+        let (r0, r1) = (3 * fps, 15 * fps);
+        let m = plan_masks(&frames, &set, (r0, r1));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].start, m[0].end), (r0, r1));
+    }
+
+    #[test]
+    fn sim_extend_overlapping_runs_merge_cleanly() {
+        let set = unlabeled_still_set();
+        let fps = FPS as usize;
+        let lim = SIM_EXTEND_SECS * fps;
+        // 兩段命中（12..14 秒、26..28 秒）相距 12 秒（< 20 秒），中間都是 0.60 → 延伸後重疊並乾淨合併
+        let mut frames = sim_frames(45 * fps, 0.2);
+        for f in &mut frames[fps..40 * fps] {
+            f.sims[0] = 0.60;
+        }
+        for f in &mut frames[12 * fps..14 * fps] {
+            f.sims[0] = SIM_NCC;
+        }
+        for f in &mut frames[26 * fps..28 * fps] {
+            f.sims[0] = SIM_NCC;
+        }
+        let m = plan_masks(&frames, &set, (0, frames.len()));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].start, m[0].end), (12 * fps - lim, 28 * fps + lim));
+    }
 }

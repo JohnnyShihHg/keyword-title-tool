@@ -2,9 +2,12 @@
 
 use super::mxf_cache::is_master;
 use super::watcher::Watcher;
+#[cfg(any(windows, test))]
 use super::OCR_THREADS;
 use crate::video::{collect_tail, command};
 use keyword_title_core::autocut::seam::{self, Seam};
+#[cfg(any(windows, test))]
+use keyword_title_core::autocut::OCR_BOX;
 use keyword_title_core::autocut::{
     cache, frame, image, scan_filter, secs, tc, FrameInfo, CANVAS_BYTES,
 };
@@ -12,7 +15,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
+#[cfg(any(windows, test))]
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+#[cfg(any(windows, test))]
+use std::sync::Mutex;
+
+/// 單張標題條 BGRA 原始影像大小（1480×90×4 = 532,800 bytes）
+#[cfg(any(windows, test))]
+const OCR_FRAME_BYTES: usize = OCR_BOX.2 as usize * OCR_BOX.3 as usize * 4;
+/// OCR 串流通道容量：每條 worker 預留 2 格，兼顧平行吞吐與記憶體上限（約 6.4 MB）
+#[cfg(any(windows, test))]
+const OCR_CHANNEL_CAP: usize = OCR_THREADS * 2;
+/// Windows 命名管道輸入緩衝區大小（約 4 張標題條），避免 ffmpeg 寫端短暫阻塞
+#[cfg(windows)]
+const PIPE_BUFFER_BYTES: u32 = (OCR_FRAME_BYTES * 4) as u32;
 
 pub(super) struct Scanned {
     pub(super) name: String,
@@ -50,14 +68,9 @@ impl Watcher {
                 Err(why) => self.log(format!("{name}：快取不能沿用（{why}），重新掃描")),
             }
         }
-        let ocr_dir = self.work.join(format!("{name}.ocr"));
         let want_ocr = ocr_cached.is_none();
-        if want_ocr {
-            let _ = std::fs::remove_dir_all(&ocr_dir);
-            std::fs::create_dir_all(&ocr_dir).map_err(|e| e.to_string())?;
-        }
-        let frames = self.shared.stage(&self.app, &format!("掃描 {name}"), || {
-            self.analyze(path, want_ocr.then_some(ocr_dir.as_path()))
+        let (frames, ocr_new) = self.shared.stage(&self.app, &format!("掃描 {name}"), || {
+            self.analyze(path, want_ocr)
         })?;
         if self.shared.stopped() {
             return Err("已停止".into());
@@ -65,12 +78,9 @@ impl Watcher {
         let ocr = match ocr_cached {
             Some(o) => o,
             None => {
-                let ocr = self
-                    .shared
-                    .stage(&self.app, &format!("OCR {name}"), || run_ocr(&ocr_dir))?;
+                let ocr = ocr_new.unwrap_or_default();
                 std::fs::write(&ocr_path, cache::encode_ocr(&ocr))
                     .map_err(|e| format!("寫不進 OCR 結果：{e}"))?;
-                let _ = std::fs::remove_dir_all(&ocr_dir);
                 ocr
             }
         };
@@ -88,18 +98,43 @@ impl Watcher {
         })
     }
 
-    /// 解碼一個側錄檔、逐格判斷。`ocr_dir` 有給就同時每 2 秒截一張標題條（bar_000000.png 起）
-    fn analyze(&self, path: &Path, ocr_dir: Option<&Path>) -> Result<Vec<FrameInfo>, String> {
+    /// 解碼一個側錄檔、逐格判斷；`want_ocr` 為 true 時透過記憶體管道同步每 2 秒辨識標題條，不落盤 PNG
+    fn analyze(
+        &self,
+        path: &Path,
+        want_ocr: bool,
+    ) -> Result<(Vec<FrameInfo>, Option<BTreeMap<usize, String>>), String> {
+        #[cfg(not(windows))]
+        if want_ocr {
+            ocr::Engine::new()?;
+        }
+
+        #[cfg(windows)]
+        let ocr_pipe = if want_ocr {
+            Some(pipe::NamedPipe::create(PIPE_BUFFER_BYTES)?)
+        } else {
+            None
+        };
+
         let mut cmd = command(&self.ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "0", "-i"])
-            .arg(path)
-            .args(["-filter_complex", &scan_filter(ocr_dir.is_some())])
-            .args([
-                "-map", "[out]", "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-            ]);
-        if let Some(dir) = ocr_dir {
-            cmd.args(["-map", "[ocr]", "-start_number", "0"])
-                .arg(dir.join("bar_%06d.png"));
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "0",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-filter_complex", &scan_filter(want_ocr)])
+        .args([
+            "-map", "[out]", "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]);
+        #[cfg(windows)]
+        if let Some(p) = ocr_pipe.as_ref() {
+            cmd.args(["-map", "[ocr]", "-an", "-f", "rawvideo", "-pix_fmt", "bgra"])
+                .arg(p.path());
         }
         let mut child = cmd
             .stdin(Stdio::null())
@@ -109,7 +144,16 @@ impl Watcher {
             .map_err(|e| format!("無法執行 ffmpeg：{e}"))?;
         let mut out = child.stdout.take().unwrap();
         let err_tail = collect_tail(child.stderr.take().unwrap());
-        *self.shared.scan_child.lock().unwrap() = Some(child);
+        {
+            let mut slot = self.shared.scan_child.lock().unwrap();
+            if self.shared.stopped() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("已停止".into());
+            }
+            *slot = Some(child);
+        }
+
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -118,55 +162,123 @@ impl Watcher {
         // 檔與檔交界的第一格沒有前一格可比，cut_diff 記 0
         let mut prev: Option<image::GrayImage> = None;
         let stills = &self.stills;
-        let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(2);
-        let reader = std::thread::spawn(move || loop {
-            let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(batch);
-            while bufs.len() < batch {
-                let mut b = vec![0u8; CANVAS_BYTES];
-                if out.read_exact(&mut b).is_err() {
+        let (out_tx, out_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(2);
+
+        #[cfg(windows)]
+        let out_eof_event = pipe::WinEvent::new_manual(false)?;
+        #[cfg(windows)]
+        let out_eof_ref = &out_eof_event;
+
+        let ocr_abort = AtomicBool::new(false);
+        let ocr_abort_ref = &ocr_abort;
+
+        let (pipe_res, ocr_res) = std::thread::scope(|sc| {
+            let _out_reader = sc.spawn(move || {
+                loop {
+                    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(batch);
+                    while bufs.len() < batch {
+                        let mut b = vec![0u8; CANVAS_BYTES];
+                        if out.read_exact(&mut b).is_err() {
+                            break;
+                        }
+                        bufs.push(b);
+                    }
+                    if bufs.is_empty() {
+                        break;
+                    }
+                    let eof = bufs.len() < batch;
+                    if out_tx.send(bufs).is_err() || eof {
+                        break;
+                    }
+                }
+                #[cfg(windows)]
+                out_eof_ref.signal();
+            });
+
+            #[cfg(windows)]
+            let (pipe_handle, ocr_handle) = if let Some(p) = ocr_pipe {
+                let (ocr_tx, ocr_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(OCR_CHANNEL_CAP);
+                let ocr_h = sc.spawn(move || run_ocr_stream(ocr_rx, ocr_abort_ref));
+                let pipe_h = sc.spawn(move || -> Result<(), String> {
+                    let stop_pred =
+                        || self.shared.stopped() || ocr_abort_ref.load(Ordering::Acquire);
+                    if p.connect(&stop_pred, out_eof_ref)? == pipe::ConnectOutcome::Connected {
+                        let mut idx = 0usize;
+                        loop {
+                            if stop_pred() {
+                                break;
+                            }
+                            let mut buf = vec![0u8; OCR_FRAME_BYTES];
+                            match p.read_exact_frame(&mut buf, &stop_pred)? {
+                                pipe::FrameRead::Full => {
+                                    if ocr_tx.send((idx, buf)).is_err() {
+                                        break;
+                                    }
+                                    idx += 1;
+                                }
+                                pipe::FrameRead::Eof | pipe::FrameRead::Aborted => break,
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                (Some(pipe_h), Some(ocr_h))
+            } else {
+                (None, None)
+            };
+
+            #[cfg(not(windows))]
+            let (pipe_handle, ocr_handle): (
+                Option<std::thread::ScopedJoinHandle<'_, Result<(), String>>>,
+                Option<std::thread::ScopedJoinHandle<'_, Result<BTreeMap<usize, String>, String>>>,
+            ) = {
+                let _ = ocr_abort_ref;
+                (None, None)
+            };
+
+            for bufs in out_rx {
+                if self.shared.stopped() {
                     break;
                 }
-                bufs.push(b);
-            }
-            if bufs.is_empty() {
-                break;
-            }
-            let eof = bufs.len() < batch;
-            if tx.send(bufs).is_err() || eof {
-                break;
-            }
-        });
-        for bufs in rx {
-            if self.shared.stopped() {
-                break;
-            }
-            let chunk = bufs.len().div_ceil(threads);
-            let results: Vec<(FrameInfo, image::GrayImage)> = std::thread::scope(|sc| {
-                let hs: Vec<_> = bufs
-                    .chunks(chunk)
-                    .map(|part| {
-                        sc.spawn(|| {
-                            part.iter()
-                                .map(|b| frame::judge(b, stills))
-                                .collect::<Vec<_>>()
+                let chunk = bufs.len().div_ceil(threads);
+                let results: Vec<(FrameInfo, image::GrayImage)> = std::thread::scope(|fsc| {
+                    let hs: Vec<_> = bufs
+                        .chunks(chunk)
+                        .map(|part| {
+                            fsc.spawn(|| {
+                                part.iter()
+                                    .map(|b| frame::judge(b, stills))
+                                    .collect::<Vec<_>>()
+                            })
                         })
-                    })
-                    .collect();
-                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-            });
-            for (mut info, whole) in results {
-                info.cut_diff = prev
-                    .as_ref()
-                    .map(|p| frame::frame_diff(p, &whole))
-                    .unwrap_or(0.0);
-                prev = Some(whole);
-                frames.push(info);
+                        .collect();
+                    hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                });
+                for (mut info, whole) in results {
+                    info.cut_diff = prev
+                        .as_ref()
+                        .map(|p| frame::frame_diff(p, &whole))
+                        .unwrap_or(0.0);
+                    prev = Some(whole);
+                    frames.push(info);
+                }
+                if self.shared.stopped() {
+                    break;
+                }
             }
-            if self.shared.stopped() {
-                break;
-            }
-        }
-        drop(reader);
+
+            let p_res = pipe_handle
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("OCR 管道讀取執行緒當掉".into()))
+                })
+                .transpose();
+            let o_res = ocr_handle
+                .map(|h| h.join().unwrap_or_else(|_| Err("OCR 執行緒當掉".into())))
+                .transpose();
+            (p_res, o_res)
+        });
+
         let status = self
             .shared
             .scan_child
@@ -181,7 +293,9 @@ impl Watcher {
         if !ok && frames.is_empty() {
             return Err(format!("掃描失敗：{}", err_tail.join().unwrap_or_default()));
         }
-        Ok(frames)
+        pipe_res?;
+        let ocr = ocr_res?;
+        Ok((frames, ocr))
     }
 
     pub(super) fn seam(&mut self, i: usize) -> Option<Seam> {
@@ -422,39 +536,66 @@ fn append_seam(path: &Path, key: &str, s: &Seam) {
     }
 }
 
-fn run_ocr(dir: &Path) -> Result<BTreeMap<usize, String>, String> {
-    let mut imgs: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter_map(|p| {
-            let k = p
-                .file_stem()?
-                .to_str()?
-                .strip_prefix("bar_")?
-                .parse()
-                .ok()?;
-            Some((k, p))
-        })
-        .collect();
-    imgs.sort();
-    if imgs.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let chunk = imgs.len().div_ceil(OCR_THREADS);
+#[cfg(windows)]
+fn run_ocr_stream(
+    rx: mpsc::Receiver<(usize, Vec<u8>)>,
+    abort: &AtomicBool,
+) -> Result<BTreeMap<usize, String>, String> {
+    run_ocr_workers(rx, OCR_THREADS, abort, || {
+        let engine = ocr::Engine::new()?;
+        Ok(move |bgra: &[u8]| engine.recognize_bgra(bgra, OCR_BOX.2, OCR_BOX.3))
+    })
+}
+
+#[cfg(any(windows, test))]
+fn run_ocr_workers<R, F>(
+    rx: mpsc::Receiver<(usize, Vec<u8>)>,
+    threads: usize,
+    abort: &AtomicBool,
+    make_worker: F,
+) -> Result<BTreeMap<usize, String>, String>
+where
+    F: Fn() -> Result<R, String> + Sync,
+    R: FnMut(&[u8]) -> Result<String, String>,
+{
+    let workers = threads.max(1);
+    let rx = Mutex::new(rx);
     let parts: Vec<Result<Vec<(usize, String)>, String>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = imgs
-            .chunks(chunk)
-            .map(|part| {
-                sc.spawn(move || {
-                    let engine = ocr::Engine::new()?;
-                    part.iter()
-                        .map(|(k, p)| {
-                            let img = image::open(p)
-                                .map_err(|e| format!("讀不到 {}：{e}", p.display()))?
-                                .to_rgb8();
-                            Ok((*k, engine.recognize(&img)?))
-                        })
-                        .collect()
+        let hs: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut recognizer: Option<R> = None;
+                    let mut local = Vec::new();
+                    loop {
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let item = match rx.lock().unwrap().recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        };
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let rec = match recognizer.as_mut() {
+                            Some(r) => r,
+                            None => match make_worker() {
+                                Ok(r) => recognizer.insert(r),
+                                Err(e) => {
+                                    abort.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
+                            },
+                        };
+                        match rec(&item.1) {
+                            Ok(text) => local.push((item.0, text)),
+                            Err(e) => {
+                                abort.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(local)
                 })
             })
             .collect();
@@ -462,6 +603,7 @@ fn run_ocr(dir: &Path) -> Result<BTreeMap<usize, String>, String> {
             .map(|h| h.join().unwrap_or_else(|_| Err("OCR 執行緒當掉".into())))
             .collect()
     });
+    drop(rx);
     let mut out = BTreeMap::new();
     for p in parts {
         out.extend(p?);
@@ -470,8 +612,380 @@ fn run_ocr(dir: &Path) -> Result<BTreeMap<usize, String>, String> {
 }
 
 #[cfg(windows)]
+mod pipe {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+
+    const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_NO_DATA: u32 = 232;
+    const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    /// 命名管道等待連線／讀取時輪詢停止旗標的間隔（毫秒）
+    const PIPE_POLL_MS: u32 = 50;
+
+    static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
+
+    impl Overlapped {
+        fn with_event(h_event: Handle) -> Self {
+            Self {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event,
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut c_void,
+        ) -> Handle;
+        fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut Overlapped) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *const Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *const Overlapped) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn SetEvent(h_event: Handle) -> i32;
+        fn ResetEvent(h_event: Handle) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const Handle,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    fn last_win_err() -> u32 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+    }
+
+    fn cancel_overlapped(handle: Handle, ov: &Overlapped) {
+        unsafe {
+            CancelIoEx(handle, ov);
+            let mut transferred = 0u32;
+            GetOverlappedResult(handle, ov, &mut transferred, 1);
+        }
+    }
+
+    struct OwnedHandle(Handle);
+
+    unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub struct WinEvent(OwnedHandle);
+
+    impl WinEvent {
+        pub fn new_manual(initial: bool) -> Result<Self, String> {
+            let h = unsafe {
+                CreateEventW(
+                    std::ptr::null_mut(),
+                    1,
+                    i32::from(initial),
+                    std::ptr::null(),
+                )
+            };
+            if h.is_null() {
+                return Err(format!("建立 Win32 事件失敗（錯誤 {}）", last_win_err()));
+            }
+            Ok(Self(OwnedHandle(h)))
+        }
+
+        pub fn signal(&self) {
+            unsafe {
+                SetEvent(self.0 .0);
+            }
+        }
+
+        fn reset(&self) {
+            unsafe {
+                ResetEvent(self.0 .0);
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum ConnectOutcome {
+        Connected,
+        Aborted,
+        StreamEndedBeforeConnect,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum FrameRead {
+        Full,
+        Eof,
+        Aborted,
+    }
+
+    enum ReadOutcome {
+        Bytes(usize),
+        Eof,
+        Aborted,
+    }
+
+    pub struct NamedPipe {
+        handle: OwnedHandle,
+        io_event: WinEvent,
+        path: String,
+    }
+
+    impl Drop for NamedPipe {
+        fn drop(&mut self) {
+            unsafe {
+                DisconnectNamedPipe(self.handle.0);
+            }
+        }
+    }
+
+    impl NamedPipe {
+        pub fn create(in_buf_bytes: u32) -> Result<Self, String> {
+            let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = format!(r"\\.\pipe\kwt_ocr_{}_{seq}", std::process::id());
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    0,
+                    in_buf_bytes,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return Err(format!("建立命名管道失敗（錯誤 {}）", last_win_err()));
+            }
+            let handle = OwnedHandle(h);
+            let io_event = WinEvent::new_manual(false)?;
+            Ok(Self {
+                handle,
+                io_event,
+                path,
+            })
+        }
+
+        pub fn path(&self) -> &str {
+            &self.path
+        }
+
+        pub fn connect(
+            &self,
+            stop: &dyn Fn() -> bool,
+            abort_event: &WinEvent,
+        ) -> Result<ConnectOutcome, String> {
+            self.io_event.reset();
+            let mut ov = Overlapped::with_event(self.io_event.0 .0);
+            let ok = unsafe { ConnectNamedPipe(self.handle.0, &mut ov) };
+            if ok != 0 {
+                return Ok(ConnectOutcome::Connected);
+            }
+            let err = last_win_err();
+            if err == ERROR_PIPE_CONNECTED {
+                return Ok(ConnectOutcome::Connected);
+            }
+            if err != ERROR_IO_PENDING {
+                return Err(format!("命名管道連線失敗（錯誤 {err}）"));
+            }
+
+            let handles = [self.io_event.0 .0, abort_event.0 .0];
+            loop {
+                if stop() {
+                    cancel_overlapped(self.handle.0, &ov);
+                    return Ok(ConnectOutcome::Aborted);
+                }
+                let w = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, PIPE_POLL_MS) };
+                if w == WAIT_OBJECT_0 {
+                    let mut transferred = 0u32;
+                    let res =
+                        unsafe { GetOverlappedResult(self.handle.0, &ov, &mut transferred, 0) };
+                    if res != 0 || last_win_err() == ERROR_PIPE_CONNECTED {
+                        return Ok(ConnectOutcome::Connected);
+                    }
+                    let e = last_win_err();
+                    return Err(format!("命名管道等待連線失敗（錯誤 {e}）"));
+                }
+                if w == WAIT_OBJECT_0 + 1 {
+                    if unsafe { WaitForSingleObject(self.io_event.0 .0, 0) } == WAIT_OBJECT_0 {
+                        let mut transferred = 0u32;
+                        let res =
+                            unsafe { GetOverlappedResult(self.handle.0, &ov, &mut transferred, 0) };
+                        if res != 0 || last_win_err() == ERROR_PIPE_CONNECTED {
+                            return Ok(ConnectOutcome::Connected);
+                        }
+                    }
+                    cancel_overlapped(self.handle.0, &ov);
+                    return Ok(if stop() {
+                        ConnectOutcome::Aborted
+                    } else {
+                        ConnectOutcome::StreamEndedBeforeConnect
+                    });
+                }
+                if w == WAIT_TIMEOUT {
+                    continue;
+                }
+                let e = last_win_err();
+                cancel_overlapped(self.handle.0, &ov);
+                return Err(format!("命名管道等待失敗（錯誤 {e}）"));
+            }
+        }
+
+        fn read_some(
+            &self,
+            buf: &mut [u8],
+            stop: &dyn Fn() -> bool,
+        ) -> Result<ReadOutcome, String> {
+            self.io_event.reset();
+            let mut ov = Overlapped::with_event(self.io_event.0 .0);
+            let mut bytes_read = 0u32;
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    to_read,
+                    &mut bytes_read,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(if bytes_read == 0 {
+                    ReadOutcome::Eof
+                } else {
+                    ReadOutcome::Bytes(bytes_read as usize)
+                });
+            }
+            let err = last_win_err();
+            if matches!(
+                err,
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA
+            ) {
+                return Ok(ReadOutcome::Eof);
+            }
+            if err != ERROR_IO_PENDING {
+                return Err(format!("命名管道讀取失敗（錯誤 {err}）"));
+            }
+            loop {
+                if stop() {
+                    cancel_overlapped(self.handle.0, &ov);
+                    return Ok(ReadOutcome::Aborted);
+                }
+                match unsafe { WaitForSingleObject(self.io_event.0 .0, PIPE_POLL_MS) } {
+                    WAIT_OBJECT_0 => {
+                        let mut n = 0u32;
+                        let res = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut n, 0) };
+                        if res != 0 {
+                            return Ok(if n == 0 {
+                                ReadOutcome::Eof
+                            } else {
+                                ReadOutcome::Bytes(n as usize)
+                            });
+                        }
+                        let e = last_win_err();
+                        if matches!(
+                            e,
+                            ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA
+                        ) {
+                            return Ok(ReadOutcome::Eof);
+                        }
+                        if e == ERROR_OPERATION_ABORTED && stop() {
+                            return Ok(ReadOutcome::Aborted);
+                        }
+                        return Err(format!("命名管道讀取結果失敗（錯誤 {e}）"));
+                    }
+                    WAIT_TIMEOUT => continue,
+                    _ => {
+                        let e = last_win_err();
+                        cancel_overlapped(self.handle.0, &ov);
+                        return Err(format!("命名管道 WaitForSingleObject 失敗（錯誤 {e}）"));
+                    }
+                }
+            }
+        }
+
+        pub fn read_exact_frame(
+            &self,
+            buf: &mut [u8],
+            stop: &dyn Fn() -> bool,
+        ) -> Result<FrameRead, String> {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match self.read_some(&mut buf[filled..], stop)? {
+                    ReadOutcome::Bytes(n) => filled += n,
+                    ReadOutcome::Eof => return Ok(FrameRead::Eof),
+                    ReadOutcome::Aborted => return Ok(FrameRead::Aborted),
+                }
+            }
+            Ok(FrameRead::Full)
+        }
+    }
+}
+
+#[cfg(windows)]
 mod ocr {
-    use keyword_title_core::autocut::image::RgbImage;
     use windows::core::HSTRING;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -489,15 +1003,17 @@ mod ocr {
             })
         }
 
-        pub fn recognize(&self, img: &RgbImage) -> Result<String, String> {
+        pub fn recognize_bgra(&self, bgra: &[u8], w: u32, h: u32) -> Result<String, String> {
             let e = |e: windows::core::Error| format!("OCR 失敗：{e}");
-            let (w, h) = img.dimensions();
-            let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-            for p in img.pixels() {
-                bgra.extend([p[2], p[1], p[0], 255]);
+            let expected = (w as usize) * (h as usize) * 4;
+            if bgra.len() != expected {
+                return Err(format!(
+                    "OCR 影像大小不符：預期 {expected} bytes，實際 {} bytes",
+                    bgra.len()
+                ));
             }
             let writer = DataWriter::new().map_err(e)?;
-            writer.WriteBytes(&bgra).map_err(e)?;
+            writer.WriteBytes(bgra).map_err(e)?;
             let buf = writer.DetachBuffer().map_err(e)?;
             let bmp = SoftwareBitmap::CreateCopyFromBuffer(
                 &buf,
@@ -525,8 +1041,6 @@ mod ocr {
 
 #[cfg(not(windows))]
 mod ocr {
-    use keyword_title_core::autocut::image::RgbImage;
-
     pub struct Engine;
 
     impl Engine {
@@ -534,8 +1048,387 @@ mod ocr {
             Err("OCR 只支援 Windows（使用 Windows 內建的繁體中文 OCR）".into())
         }
 
-        pub fn recognize(&self, _img: &RgbImage) -> Result<String, String> {
+        #[allow(dead_code)]
+        pub fn recognize_bgra(&self, _bgra: &[u8], _w: u32, _h: u32) -> Result<String, String> {
             unreachable!()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_ocr_workers_preserve_indices_and_encode_tsv() {
+        let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(OCR_CHANNEL_CAP);
+        let abort = AtomicBool::new(false);
+        let total = 25usize;
+        let producer = std::thread::spawn(move || {
+            for i in 0..total {
+                let mut frame = vec![0u8; OCR_FRAME_BYTES];
+                frame[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                tx.send((i, frame)).unwrap();
+            }
+        });
+        let got = run_ocr_workers(rx, OCR_THREADS, &abort, || {
+            Ok(|bgra: &[u8]| {
+                assert_eq!(bgra.len(), OCR_FRAME_BYTES);
+                let idx = u32::from_le_bytes(bgra[0..4].try_into().unwrap());
+                if idx % 5 == 0 {
+                    Ok(String::new())
+                } else {
+                    Ok(format!("標題 {idx}"))
+                }
+            })
+        })
+        .unwrap();
+        producer.join().unwrap();
+
+        assert_eq!(got.len(), total);
+        for i in 0..total {
+            let expected = if i % 5 == 0 {
+                String::new()
+            } else {
+                format!("標題 {i}")
+            };
+            assert_eq!(got.get(&i), Some(&expected));
+        }
+
+        let tsv = cache::encode_ocr(&got);
+        let decoded = cache::decode_ocr(&tsv);
+        assert_eq!(decoded, got);
+        assert_eq!(decoded.get(&0).map(String::as_str), Some(""));
+        assert_eq!(decoded.get(&1).map(String::as_str), Some("標題 1"));
+        assert_eq!(decoded.get(&24).map(String::as_str), Some("標題 24"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bgra_ocr_rejects_wrong_size_and_accepts_blank_frame() {
+        let Ok(engine) = ocr::Engine::new() else {
+            return;
+        };
+        assert!(engine
+            .recognize_bgra(&[0u8; 16], OCR_BOX.2, OCR_BOX.3)
+            .is_err());
+        let blank = vec![255u8; OCR_FRAME_BYTES];
+        let text = engine.recognize_bgra(&blank, OCR_BOX.2, OCR_BOX.3).unwrap();
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn ocr_worker_error_sets_abort_and_unblocks_sender() {
+        let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(2);
+        let abort = AtomicBool::new(false);
+        let producer = std::thread::spawn(move || {
+            for i in 0..50usize {
+                if tx.send((i, vec![i as u8; 16])).is_err() {
+                    return true;
+                }
+            }
+            false
+        });
+        let res = run_ocr_workers(rx, 4, &abort, || {
+            Ok(|bgra: &[u8]| {
+                if bgra[0] >= 3 {
+                    Err("模擬 OCR 失敗".to_string())
+                } else {
+                    Ok("ok".to_string())
+                }
+            })
+        });
+        assert_eq!(res, Err("模擬 OCR 失敗".to_string()));
+        assert!(abort.load(Ordering::Acquire));
+        assert!(producer.join().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_streams_split_frames_and_discards_partial_tail() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let pipe = pipe::NamedPipe::create(PIPE_BUFFER_BYTES).unwrap();
+        let abort_event = pipe::WinEvent::new_manual(false).unwrap();
+        let pipe_path = pipe.path().to_string();
+
+        let expected: Vec<Vec<u8>> = (0..3u8)
+            .map(|k| {
+                let mut f = vec![0u8; OCR_FRAME_BYTES];
+                for (j, b) in f.iter_mut().enumerate() {
+                    *b = k.wrapping_add((j % 251) as u8);
+                }
+                f
+            })
+            .collect();
+        let send_frames = expected.clone();
+
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&pipe_path)
+                .unwrap();
+            let mut payload = Vec::with_capacity(OCR_FRAME_BYTES * 3 + 123);
+            for frame in &send_frames {
+                payload.extend_from_slice(frame);
+            }
+            // 故意附加不足一格的殘餘 bytes，確認 EOF 會安全丟棄
+            payload.extend_from_slice(&[0xAB; 123]);
+            for chunk in payload.chunks(77_777) {
+                f.write_all(chunk).unwrap();
+            }
+            f.flush().unwrap();
+        });
+
+        let t0 = Instant::now();
+        assert_eq!(
+            pipe.connect(&|| false, &abort_event).unwrap(),
+            pipe::ConnectOutcome::Connected
+        );
+        let mut received = Vec::new();
+        loop {
+            let mut buf = vec![0u8; OCR_FRAME_BYTES];
+            match pipe.read_exact_frame(&mut buf, &|| false).unwrap() {
+                pipe::FrameRead::Full => received.push(buf),
+                pipe::FrameRead::Eof => break,
+                pipe::FrameRead::Aborted => panic!("unexpected abort"),
+            }
+        }
+        writer.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_connect_unblocks_on_abort_event_without_writer() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let pipe = pipe::NamedPipe::create(PIPE_BUFFER_BYTES).unwrap();
+        let abort_event = Arc::new(pipe::WinEvent::new_manual(false).unwrap());
+        let abort_tx = abort_event.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            abort_tx.signal();
+        });
+        let t0 = Instant::now();
+        let out = pipe.connect(&|| false, &abort_event).unwrap();
+        trigger.join().unwrap();
+        assert_eq!(out, pipe::ConnectOutcome::StreamEndedBeforeConnect);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_connect_unblocks_on_stop_flag_without_writer() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let pipe = pipe::NamedPipe::create(PIPE_BUFFER_BYTES).unwrap();
+        let abort_event = pipe::WinEvent::new_manual(false).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stop2.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        let out = pipe
+            .connect(&|| stop.load(Ordering::Acquire), &abort_event)
+            .unwrap();
+        trigger.join().unwrap();
+        assert_eq!(out, pipe::ConnectOutcome::Aborted);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_read_unblocks_on_stop_flag_while_writer_stalls() {
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let pipe = pipe::NamedPipe::create(PIPE_BUFFER_BYTES).unwrap();
+        let abort_event = pipe::WinEvent::new_manual(false).unwrap();
+        let pipe_path = pipe.path().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&pipe_path)
+                .unwrap();
+            // 只寫 100 bytes 就停住不關檔，模擬 ffmpeg 卡住或慢速時使用者按停止
+            f.write_all(&[1u8; 100]).unwrap();
+            f.flush().unwrap();
+            let _ = done_rx.recv();
+        });
+
+        assert_eq!(
+            pipe.connect(&|| false, &abort_event).unwrap(),
+            pipe::ConnectOutcome::Connected
+        );
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stop2.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        let mut buf = vec![0u8; OCR_FRAME_BYTES];
+        let res = pipe
+            .read_exact_frame(&mut buf, &|| stop.load(Ordering::Acquire))
+            .unwrap();
+        assert_eq!(res, pipe::FrameRead::Aborted);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        let _ = done_tx.send(());
+        trigger.join().unwrap();
+        writer.join().unwrap();
+    }
+
+    /// 真實 ffmpeg 7.1.1 命名管道端到端驗證（不產生任何 bar_*.png）：
+    ///   cargo test -p keyword-title-tool ffmpeg_named_pipe_zero_png_smoke -- --ignored --nocapture
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn ffmpeg_named_pipe_zero_png_smoke() {
+        use std::time::{Duration, Instant};
+
+        let local_app = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA not set");
+        let ffmpeg = PathBuf::from(local_app)
+            .join("tw.ebc.keyword-title-tool")
+            .join("tools")
+            .join("ffmpeg.exe");
+        assert!(ffmpeg.is_file(), "missing ffmpeg at {}", ffmpeg.display());
+
+        let work = std::env::temp_dir().join(format!("kwt-scan-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        // 1. 正常串流：5 秒 1080p 測試訊號，應同時讀到 ~150 格 [out] 與 3 格 [ocr]，且零 PNG 落盤
+        let ocr_pipe = pipe::NamedPipe::create(PIPE_BUFFER_BYTES).unwrap();
+        let out_eof_event = pipe::WinEvent::new_manual(false).unwrap();
+        let mut child = command(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=5:size=1920x1080:rate=30000/1001",
+                "-filter_complex",
+                &scan_filter(true),
+                "-map",
+                "[out]",
+                "-an",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+                "-map",
+                "[ocr]",
+                "-an",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgra",
+            ])
+            .arg(ocr_pipe.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let abort = AtomicBool::new(false);
+
+        let (out_count, ocr_map) = std::thread::scope(|sc| {
+            let out_h = sc.spawn(|| {
+                let mut n = 0usize;
+                let mut buf = vec![0u8; CANVAS_BYTES];
+                while stdout.read_exact(&mut buf).is_ok() {
+                    n += 1;
+                }
+                out_eof_event.signal();
+                n
+            });
+            let (ocr_tx, ocr_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(OCR_CHANNEL_CAP);
+            let ocr_h = sc.spawn(|| run_ocr_stream(ocr_rx, &abort));
+            let ocr_pipe_ref = &ocr_pipe;
+            let out_eof_ref = &out_eof_event;
+            let pipe_h = sc.spawn(move || -> Result<(), String> {
+                if ocr_pipe_ref.connect(&|| false, out_eof_ref)? == pipe::ConnectOutcome::Connected
+                {
+                    let mut idx = 0usize;
+                    loop {
+                        let mut buf = vec![0u8; OCR_FRAME_BYTES];
+                        match ocr_pipe_ref.read_exact_frame(&mut buf, &|| false)? {
+                            pipe::FrameRead::Full => {
+                                if ocr_tx.send((idx, buf)).is_err() {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                            pipe::FrameRead::Eof | pipe::FrameRead::Aborted => break,
+                        }
+                    }
+                }
+                Ok(())
+            });
+            pipe_h.join().unwrap().unwrap();
+            let map = ocr_h.join().unwrap().unwrap();
+            let cnt = out_h.join().unwrap();
+            (cnt, map)
+        });
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(out_count >= 145, "out_count={out_count}");
+        assert_eq!(ocr_map.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+
+        // 2. 提前結束：不存在的輸入檔讓 ffmpeg 立刻失敗退出，ConnectNamedPipe 必須不卡死
+        let bad_pipe = pipe::NamedPipe::create(PIPE_BUFFER_BYTES).unwrap();
+        let bad_eof = pipe::WinEvent::new_manual(false).unwrap();
+        let mut bad_child = command(&ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(work.join("missing.mp4"))
+            .args(["-filter_complex", &scan_filter(true)])
+            .args([
+                "-map", "[out]", "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ])
+            .args(["-map", "[ocr]", "-an", "-f", "rawvideo", "-pix_fmt", "bgra"])
+            .arg(bad_pipe.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut bad_out = bad_child.stdout.take().unwrap();
+        let t0 = Instant::now();
+        let conn = std::thread::scope(|sc| {
+            let bad_eof_ref = &bad_eof;
+            let _out_h = sc.spawn(move || {
+                let mut tmp = [0u8; 4096];
+                while bad_out.read(&mut tmp).unwrap_or(0) > 0 {}
+                bad_eof_ref.signal();
+            });
+            bad_pipe.connect(&|| false, &bad_eof).unwrap()
+        });
+        assert_eq!(conn, pipe::ConnectOutcome::StreamEndedBeforeConnect);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(!bad_child.wait().unwrap().success());
+
+        let _ = std::fs::remove_dir_all(&work);
+        println!(
+            "ffmpeg_named_pipe_zero_png_smoke: out_count={out_count}, ocr_frames={}",
+            ocr_map.len()
+        );
     }
 }
