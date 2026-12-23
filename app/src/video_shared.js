@@ -493,6 +493,7 @@ async function setClip(key, path, extra = {}) {
 // --- 工具狀態 ---
 
 let ytdlpRuntimeOutdated = false;
+let ytdlpRuntimeDenoMissing = false;
 
 function openToolsSettings() {
   document.querySelector('.tab[data-page="settings"]').click();
@@ -509,19 +510,29 @@ listen("ytdlp-outdated", () => {
   ytdlpRuntimeOutdated = true;
   refreshTools();
 });
+listen("ytdlp-deno-missing", () => {
+  ytdlpRuntimeDenoMissing = true;
+  refreshTools();
+});
 
 async function refreshTools() {
   const s = await invoke("tools_status");
   const ok = s.ffmpeg && s.ffprobe;
+  if (s.deno) ytdlpRuntimeDenoMissing = false;
   const ytdlpOld = !!(s.ytdlp_outdated || ytdlpRuntimeOutdated);
+  const denoMissing = !!(s.deno_missing || ytdlpRuntimeDenoMissing);
   const row = (name, path) =>
     mkEl("div", null, `${path ? "✓" : "✗"} ${name}：`, mkEl("span", { className: "muted", textContent: path || "未安裝" }));
   $("toolsStatus").replaceChildren(
     row("ffmpeg", s.ffmpeg),
     row("ffprobe", s.ffprobe),
     row("yt-dlp", s.ytdlp),
+    row("deno", s.deno),
     ...(s.ffmpeg_outdated
       ? [mkEl("div", { className: "tools-outdated", textContent: "⚠ ffmpeg 有新的相容版本（支援較舊的 NVIDIA 顯示卡），請按「重新下載全部」" })]
+      : []),
+    ...(denoMissing
+      ? [mkEl("div", { className: "tools-outdated", textContent: "⚠ 缺少 deno（YouTube 下載需要），請按「只更新 yt-dlp」自動安裝" })]
       : []),
     ...(ytdlpOld
       ? [mkEl("div", { className: "tools-outdated", textContent: "⚠ yt-dlp 版本過舊，請按「只更新 yt-dlp」避免 YouTube 下載失敗" })]
@@ -533,19 +544,21 @@ async function refreshTools() {
       ? "還沒有影片工具（ffmpeg、yt-dlp）。"
       : s.ffmpeg_outdated
         ? "影片工具需要更新（讓舊的 NVIDIA 顯示卡也能硬體加速）。"
-        : "yt-dlp 版本過舊，下載 YouTube 可能失敗。",
+        : denoMissing
+          ? "缺少 deno 執行環境，下載 YouTube 可能失敗。"
+          : "yt-dlp 版本過舊，下載 YouTube 可能失敗。",
     mkEl("button", { id: "gotoToolsBtn2", className: "small", textContent: !ok ? "前往設定下載" : "前往設定更新" }),
   );
-  warn.classList.toggle("hidden", !!ok && !s.ffmpeg_outdated && !ytdlpOld);
+  warn.classList.toggle("hidden", !!ok && !s.ffmpeg_outdated && !ytdlpOld && !denoMissing);
   const acWarn = $("acYtdlpWarning");
   if (acWarn) {
     acWarn.replaceChildren(
-      "yt-dlp 版本過舊，抓 YouTube 可能失敗。",
+      denoMissing ? "缺少 deno 執行環境，抓 YouTube 可能失敗。" : "yt-dlp 版本過舊，抓 YouTube 可能失敗。",
       ...(s.can_install ? [mkEl("button", { type: "button", className: "small", textContent: "前往設定更新" })] : []),
     );
-    acWarn.classList.toggle("hidden", !ytdlpOld);
+    acWarn.classList.toggle("hidden", !ytdlpOld && !denoMissing);
   }
-  $("installToolsBtn").textContent = ok && s.ytdlp ? "重新下載全部" : "下載工具";
+  $("installToolsBtn").textContent = ok && s.ytdlp && s.deno ? "重新下載全部" : "下載工具";
   $("installToolsBtn").disabled = !s.can_install;
   $("updateYtdlpBtn").disabled = !s.can_install;
   if (!s.can_install) $("toolsMsg").textContent = "這個系統不支援自動下載，請自行安裝 ffmpeg 和 yt-dlp";
@@ -586,7 +599,10 @@ async function installTools(which) {
   });
   try {
     await invoke("install_tools", { which });
-    if (!isAi && which !== "ffmpeg") ytdlpRuntimeOutdated = false;
+    if (!isAi && which !== "ffmpeg") {
+      ytdlpRuntimeOutdated = false;
+      ytdlpRuntimeDenoMissing = false;
+    }
     if (msgEl) msgEl.textContent = "下載完成";
     if (!isAi && which !== "ytdlp") {
       $("encoderReport").textContent = "偵測中…";

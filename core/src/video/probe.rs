@@ -483,6 +483,16 @@ pub fn thumbnail_cache_key(
 
 /// yt-dlp 下載參數：最高 1080p、合併成 mp4，進度一行一行印出來，最後印出存檔路徑。
 pub fn ytdlp_args(url: &str, output_template: &str, ffmpeg_dir: &str) -> Vec<String> {
+    ytdlp_args_with_deno(url, output_template, ffmpeg_dir, None)
+}
+
+/// 同 [`ytdlp_args`]，有本機 `deno` 時透過 `--js-runtimes` 交給 yt-dlp 解 YouTube JS 簽章。
+pub fn ytdlp_args_with_deno(
+    url: &str,
+    output_template: &str,
+    ffmpeg_dir: &str,
+    deno_path: Option<&str>,
+) -> Vec<String> {
     let mut args = strings(&[
         // 優先 H.264（avc1）＋AAC（mp4a），避免抓到 VP9／AV1 跟電視台素材規格不同
         "-f",
@@ -503,6 +513,9 @@ pub fn ytdlp_args(url: &str, output_template: &str, ffmpeg_dir: &str) -> Vec<Str
         "--ffmpeg-location",
     ]);
     args.push(ffmpeg_dir.to_string());
+    if let Some(deno) = deno_path.map(str::trim).filter(|p| !p.is_empty()) {
+        args.extend(["--js-runtimes".into(), format!("deno:{deno}")]);
+    }
     args.extend(["-o".into(), output_template.to_string(), url.to_string()]);
     args
 }
@@ -534,21 +547,47 @@ pub fn ytdlp_is_outdated_warning(stderr: &str) -> bool {
     AGE_HINTS.iter().any(|h| lower.contains(h))
 }
 
-/// yt-dlp 失敗時，判斷 stderr 是否指向需要更新 yt-dlp（版本過舊、403、簽章或格式解析失敗）。
-pub fn ytdlp_needs_update(stderr: &str) -> bool {
-    if ytdlp_is_outdated_warning(stderr) {
-        return true;
-    }
+/// yt-dlp stderr 是否印出缺少 JavaScript 執行環境（deno）警告。
+pub fn ytdlp_missing_js_runtime(stderr: &str) -> bool {
     let lower = stderr.to_lowercase();
-    const UPDATE_HINTS: [&str; 6] = [
+    const JS_HINTS: [&str; 2] = [
+        "no supported javascript runtime",
+        "javascript runtime could be found",
+    ];
+    JS_HINTS.iter().any(|h| lower.contains(h))
+}
+
+fn ytdlp_is_extraction_failure(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    const EXTRACTION_HINTS: [&str; 7] = [
         "http error 403",
         "403: forbidden",
         "unable to extract",
         "signature extraction failed",
         "nsig extraction failed",
         "requested format is not available",
+        "challenge solving failed",
     ];
-    UPDATE_HINTS.iter().any(|h| lower.contains(h))
+    EXTRACTION_HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// yt-dlp 因缺少 deno（JS runtime）導致 403／解簽章／格式失敗時回傳 true（影片已下架等無關錯誤不誤報）。
+pub fn ytdlp_needs_deno(stderr: &str) -> bool {
+    !ytdlp_is_outdated_warning(stderr)
+        && ytdlp_missing_js_runtime(stderr)
+        && ytdlp_is_extraction_failure(stderr)
+}
+
+/// yt-dlp 失敗時，判斷 stderr 是否指向需要更新 yt-dlp（版本過舊、403、簽章或格式解析失敗）。
+/// 若實際原因是缺少 deno（JS runtime），回傳 false，避免誤報「yt-dlp 版本過舊」。
+pub fn ytdlp_needs_update(stderr: &str) -> bool {
+    if ytdlp_is_outdated_warning(stderr) {
+        return true;
+    }
+    if ytdlp_missing_js_runtime(stderr) {
+        return false;
+    }
+    ytdlp_is_extraction_failure(stderr)
 }
 
 /// 從 yt-dlp stderr 抽出真正失敗的那一行（優先抓 `ERROR:`，略過 `WARNING:` 及其縮排續行）。
@@ -592,10 +631,17 @@ fn extract_ytdlp_cause(stderr: &str) -> String {
         .to_string()
 }
 
-/// 把 yt-dlp 的失敗輸出整理成人看得懂的訊息：略過開頭 WARNING 雜訊，疑似舊版或改版時提醒更新。
+/// 把 yt-dlp 的失敗輸出整理成人看得懂的訊息：略過開頭 WARNING 雜訊，區分缺少 deno 與版本過舊。
 pub fn explain_ytdlp_error(stderr: &str) -> String {
     let cause = extract_ytdlp_cause(stderr);
-    if ytdlp_needs_update(stderr) {
+    if ytdlp_needs_deno(stderr) {
+        if cause.is_empty() {
+            "缺少 deno（YouTube 下載需要），請到「設定 → 影片工具」按「只更新 yt-dlp」自動安裝"
+                .to_string()
+        } else {
+            format!("缺少 deno（YouTube 下載需要），請到「設定 → 影片工具」按「只更新 yt-dlp」自動安裝：{cause}")
+        }
+    } else if ytdlp_needs_update(stderr) {
         if cause.is_empty() {
             "請更新 yt-dlp（設定 → 影片工具 → 只更新 yt-dlp）".to_string()
         } else {

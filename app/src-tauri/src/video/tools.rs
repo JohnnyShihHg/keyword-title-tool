@@ -14,6 +14,7 @@ const FFMPEG_BUILD: &str = "7.1.1-essentials";
 const FFMPEG_BUILD_MARKER: &str = "ffmpeg-build.txt";
 pub(super) const FFPROBE: &str = "ffprobe";
 pub(super) const YTDLP: &str = "yt-dlp";
+pub(super) const DENO: &str = "deno";
 /// yt-dlp 超過這個天數沒更新就提醒（YouTube 常改版，yt-dlp 超過 90 天自己也會印過舊警告，提前到 60 天提醒）。
 const YTDLP_STALE_DAYS: u64 = 60;
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -94,12 +95,15 @@ pub struct ToolsStatus {
     ffmpeg: Option<String>,
     ffprobe: Option<String>,
     ytdlp: Option<String>,
+    deno: Option<String>,
     /// 這個平台能不能自動下載（Windows、Apple Silicon Mac）
     can_install: bool,
     /// 程式資料夾裡的 ffmpeg 不是目前指定的版本，建議重新下載
     ffmpeg_outdated: bool,
     /// 程式資料夾裡的 yt-dlp 超過指定天數沒更新，建議更新避免 YouTube 下載失敗
     ytdlp_outdated: bool,
+    /// yt-dlp 已裝但缺少 deno（新版 YouTube 解簽章需要），建議按「只更新 yt-dlp」自動補裝
+    deno_missing: bool,
     /// 本機 AI 執行環境與所有模型檔都已就緒
     ai_ready: bool,
     /// 本機 AI 模型資料夾路徑（就緒時才有值）
@@ -122,6 +126,9 @@ fn status(app: &AppHandle) -> ToolsStatus {
                 .and_then(|m| m.modified())
                 .is_ok_and(|mtime| is_older_than_days(mtime, SystemTime::now(), YTDLP_STALE_DAYS))
         });
+    let ytdlp = show(YTDLP);
+    let deno = show(DENO);
+    let deno_missing = !downloads_for(false, true).is_empty() && ytdlp.is_some() && deno.is_none();
     let ai_dir = tools_dir(app)
         .ok()
         .filter(|dir| ai_files_ready(dir))
@@ -130,10 +137,12 @@ fn status(app: &AppHandle) -> ToolsStatus {
     ToolsStatus {
         ffmpeg: show(FFMPEG),
         ffprobe: show(FFPROBE),
-        ytdlp: show(YTDLP),
+        ytdlp,
+        deno,
         can_install: !downloads_for(true, true).is_empty(),
         ffmpeg_outdated,
         ytdlp_outdated,
+        deno_missing,
         ai_ready,
         ai_dir,
         can_install_ai: !ai_downloads().is_empty(),
@@ -184,6 +193,11 @@ pub(super) fn downloads_for(ffmpeg: bool, ytdlp: bool) -> Vec<Download> {
                 url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
                 payload: Payload::File("yt-dlp.exe"),
             });
+            list.push(Download {
+                label: "deno",
+                url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
+                payload: Payload::Zip(&[("deno.exe", "deno.exe")]),
+            });
         }
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         if ffmpeg {
@@ -204,6 +218,11 @@ pub(super) fn downloads_for(ffmpeg: bool, ytdlp: bool) -> Vec<Download> {
                 label: "yt-dlp",
                 url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
                 payload: Payload::File("yt-dlp"),
+            });
+            list.push(Download {
+                label: "deno",
+                url: "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip",
+                payload: Payload::Zip(&[("deno", "deno")]),
             });
         }
     }

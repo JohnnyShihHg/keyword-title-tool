@@ -404,6 +404,17 @@ fn ytdlp_lines() {
         "{format}"
     );
     assert_eq!(args.last().unwrap(), "https://youtu.be/x");
+    assert!(!args.contains(&"--js-runtimes".to_string()));
+
+    let with_deno = ytdlp_args_with_deno(
+        "https://youtu.be/x",
+        "/tmp/%(id)s.%(ext)s",
+        "/tools",
+        Some("C:\\tools\\deno.exe"),
+    );
+    assert!(with_deno
+        .windows(2)
+        .any(|w| w == ["--js-runtimes", "deno:C:\\tools\\deno.exe"]));
 }
 
 #[test]
@@ -425,13 +436,24 @@ ERROR: unable to download video data: HTTP Error 403: Forbidden";
     assert!(msg.contains("HTTP Error 403: Forbidden"), "{msg}");
     assert!(!msg.contains("WARNING:"), "{msg}");
 
-    // 即使沒印 90 天警告，403 也提醒更新 yt-dlp
+    // 即使沒印 90 天警告，有 JS runtime 仍 403 也提醒更新 yt-dlp
     let fresh_403 = "\
-WARNING: [youtube] No supported JavaScript runtime could be found.
+WARNING: [youtube] Some other warning
 ERROR: unable to download video data: HTTP Error 403: Forbidden";
     assert!(!ytdlp_is_outdated_warning(fresh_403));
+    assert!(!ytdlp_missing_js_runtime(fresh_403));
     assert!(ytdlp_needs_update(fresh_403));
     assert!(explain_ytdlp_error(fresh_403).starts_with("請更新 yt-dlp"));
+
+    // 缺少 deno（JS runtime）導致 403 時，不可誤報「yt-dlp 版本過舊」，應提示補裝 deno
+    let missing_deno_403 = "\
+WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default
+ERROR: unable to download video data: HTTP Error 403: Forbidden";
+    assert!(ytdlp_missing_js_runtime(missing_deno_403));
+    assert!(!ytdlp_needs_update(missing_deno_403));
+    let deno_msg = explain_ytdlp_error(missing_deno_403);
+    assert!(deno_msg.starts_with("缺少 deno"), "{deno_msg}");
+    assert!(deno_msg.contains("HTTP Error 403: Forbidden"), "{deno_msg}");
 
     // 非版本問題（例如影片已下架）只顯示真正原因，不被前面的 WARNING 蓋掉
     let unavailable = "\

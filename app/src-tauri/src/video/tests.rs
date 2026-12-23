@@ -167,7 +167,12 @@ mod ai_tools_tests {
                     "ort/onnxruntime_providers_shared.dll",
                 ]
             );
-            assert_eq!(downloads_for(true, true).len(), 2);
+            assert_eq!(downloads_for(true, true).len(), 3);
+            let ytdlp_only: Vec<&str> = downloads_for(false, true)
+                .iter()
+                .flat_map(|d| d.dest_paths())
+                .collect();
+            assert_eq!(ytdlp_only, vec!["yt-dlp.exe", "deno.exe"]);
         } else {
             assert!(list.is_empty());
         }

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tools::{FFMPEG, FFPROBE, YTDLP};
+use tools::{DENO, FFMPEG, FFPROBE, YTDLP};
 
 /// 失敗時只保留 stderr 最後幾行，避免無限累積記憶體並聚焦最後原因
 const STDERR_TAIL_LINES: usize = 12;
@@ -757,6 +757,7 @@ pub async fn download_youtube(app: AppHandle, url: String) -> Result<String, Str
     }
     let ytdlp = require_tool(&app, YTDLP)?;
     let ffmpeg = require_tool(&app, FFMPEG)?;
+    let deno_path = find_tool(&app, DENO).map(|p| p.display().to_string());
     let dir = app
         .path()
         .app_cache_dir()
@@ -773,7 +774,12 @@ pub async fn download_youtube(app: AppHandle, url: String) -> Result<String, Str
             .display()
             .to_string();
         let mut child = command(&ytdlp)
-            .args(video::ytdlp_args(&url, &template, &ffmpeg_dir))
+            .args(video::ytdlp_args_with_deno(
+                &url,
+                &template,
+                &ffmpeg_dir,
+                deno_path.as_deref(),
+            ))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -797,7 +803,9 @@ pub async fn download_youtube(app: AppHandle, url: String) -> Result<String, Str
         let status = child.wait().map_err(|e| e.to_string())?;
         let stderr = stderr_tail.join().unwrap_or_default();
         if !status.success() {
-            if video::ytdlp_needs_update(&stderr) {
+            if video::ytdlp_needs_deno(&stderr) {
+                let _ = app.emit("ytdlp-deno-missing", ());
+            } else if video::ytdlp_needs_update(&stderr) {
                 let _ = app.emit("ytdlp-outdated", ());
             }
             return Err(video::explain_ytdlp_error(&stderr));
