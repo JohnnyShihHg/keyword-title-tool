@@ -136,6 +136,13 @@ pub(crate) fn parse_rational(s: &str) -> Option<f64> {
     (d > 0.0 && n > 0.0).then(|| n / d)
 }
 
+/// 時間軸總覽縮圖預設高度（像素）：軌道高度約 70px，90px 兼顧高 DPI 清晰度與解碼速度
+pub const TIMELINE_THUMB_HEIGHT: u32 = 90;
+/// 單次批次 ffmpeg 最多同時抽幾張縮圖：避開 Windows 指令列長度上限，同時限制單程序開啟控制代碼數
+pub const TIMELINE_THUMB_BATCH_SIZE: usize = 16;
+/// 時間軸總覽縮圖最大請求張數：避免異常傳值造成過多解碼工作
+pub const TIMELINE_THUMB_MAX_COUNT: usize = 60;
+
 /// 縮圖要截的時間點：平均分布，避開頭尾（頭尾常是黑畫面）。
 pub fn thumbnail_times(duration: f64, count: usize) -> Vec<f64> {
     if duration <= 0.0 || count == 0 {
@@ -354,17 +361,124 @@ pub fn audio_waveform_peaks(pcm_s16le: &[u8], bars: usize) -> Vec<f32> {
     peaks
 }
 
-/// 截一張縮圖（輸出到 stdout 的 JPEG）。`-ss` 放在 `-i` 前面是快速跳轉。
+/// 截一張精準縮圖（輸出到 stdout 的 JPEG），供切點下一段首格等需要格準度的場景使用。
 pub fn thumbnail_args(path: &str, at: f64, height: u32) -> Vec<String> {
     let mut args = strings(&["-hide_banner", "-v", "error", "-ss"]);
     args.push(secs(at));
-    args.extend(["-i".into(), path.to_string()]);
+    args.extend([
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-i".into(),
+        path.to_string(),
+    ]);
     args.extend(strings(&["-frames:v", "1", "-vf"]));
-    args.push(format!("scale=-2:{height}"));
+    args.push(format!("scale=-2:{height}:flags=fast_bilinear"));
     args.extend(strings(&[
         "-q:v", "6", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
     ]));
     args
+}
+
+/// 截一張時間軸總覽縮圖：加 `-noaccurate_seek` 只解最近關鍵影格，不逐格解碼整個 GOP。
+pub fn timeline_thumbnail_single_args(path: &str, at: f64, height: u32) -> Vec<String> {
+    let mut args = strings(&["-hide_banner", "-v", "error", "-noaccurate_seek", "-ss"]);
+    args.push(secs(at.max(0.0)));
+    args.extend([
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-threads".into(),
+        "1".into(),
+        "-i".into(),
+        path.to_string(),
+    ]);
+    args.extend(strings(&["-frames:v", "1", "-vf"]));
+    args.push(format!("scale=-2:{height}:flags=fast_bilinear"));
+    args.extend(strings(&[
+        "-q:v", "6", "-f", "image2", "-c:v", "mjpeg", "pipe:1",
+    ]));
+    args
+}
+
+/// 單一 ffmpeg 程序一次抽出同支影片多張時間軸縮圖（MJPEG 串流到 stdout，用 [`split_jpeg_stream`] 拆開）。
+/// 每個時間點都用 `-noaccurate_seek` 只解最近關鍵影格，大幅減少 Windows 子程序建立與 GOP 解碼時間。
+pub fn timeline_thumbnail_batch_args(path: &str, times: &[f64], height: u32) -> Vec<String> {
+    match times {
+        [] => Vec::new(),
+        [at] => timeline_thumbnail_single_args(path, *at, height),
+        _ => {
+            let mut args = strings(&["-hide_banner", "-v", "error"]);
+            let mut filters = Vec::with_capacity(times.len() + 1);
+            let mut concat_inputs = String::with_capacity(times.len() * 5);
+            for (i, &t) in times.iter().enumerate() {
+                args.extend([
+                    "-noaccurate_seek".into(),
+                    "-ss".into(),
+                    secs(t.max(0.0)),
+                    "-an".into(),
+                    "-sn".into(),
+                    "-dn".into(),
+                    "-threads".into(),
+                    "1".into(),
+                    "-i".into(),
+                    path.to_string(),
+                ]);
+                filters.push(format!(
+                    "[{i}:v]trim=end_frame=1,scale=-2:{height}:flags=fast_bilinear,setpts=PTS-STARTPTS[v{i}]"
+                ));
+                concat_inputs.push_str(&format!("[v{i}]"));
+            }
+            filters.push(format!(
+                "{concat_inputs}concat=n={}:v=1:a=0[out]",
+                times.len()
+            ));
+            args.extend([
+                "-filter_complex".into(),
+                filters.join(";"),
+                "-map".into(),
+                "[out]".into(),
+                "-fps_mode".into(),
+                "passthrough".into(),
+                "-q:v".into(),
+                "6".into(),
+                "-f".into(),
+                "image2pipe".into(),
+                "-vcodec".into(),
+                "mjpeg".into(),
+                "pipe:1".into(),
+            ]);
+            args
+        }
+    }
+}
+
+/// 128-bit FNV-1a 決定性雜湊（官方常數），不依賴外部 crate，跨版本穩定。
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// 產生時間軸縮圖的本機磁碟快取檔名。綁定路徑、檔案修改時間／大小與抽樣區間，檔案異動即自動失效。
+pub fn thumbnail_cache_key(
+    path: &str,
+    mtime: u64,
+    file_len: u64,
+    start: f64,
+    duration: f64,
+    count: usize,
+    height: u32,
+) -> String {
+    let start_ms = (start.max(0.0) * 1000.0).round() as u64;
+    let dur_ms = (duration.max(0.0) * 1000.0).round() as u64;
+    let payload = format!("{path}|{mtime}|{file_len}|{start_ms}|{dur_ms}|{count}|{height}");
+    format!("v1_{:032x}.mjpeg", fnv1a_128(payload.as_bytes()))
 }
 
 /// yt-dlp 下載參數：最高 1080p、合併成 mp4，進度一行一行印出來，最後印出存檔路徑。

@@ -13,17 +13,61 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tools::{FFMPEG, FFPROBE, YTDLP};
 
 /// 失敗時只保留 stderr 最後幾行，避免無限累積記憶體並聚焦最後原因
 const STDERR_TAIL_LINES: usize = 12;
+/// 時間軸縮圖同時執行的 ffmpeg 批次上限：4 路併發兼顧載入速度與避免拖垮 CPU／硬碟
+const THUMB_MAX_CONCURRENT_JOBS: usize = 4;
+/// 本機磁碟縮圖快取檔案上限：每檔約 20～40KB，保留 200 檔約 5～8MB，超過自動清最舊
+const THUMB_DISK_CACHE_MAX_FILES: usize = 200;
+/// 批次抽圖失敗退回逐張模式時的同時執行數
+const THUMB_FALLBACK_CHUNK_SIZE: usize = 4;
 
 type ProbeCache = Mutex<HashMap<String, (u64, u64, ProbeInfo)>>;
 type PromoEnvCache = Mutex<HashMap<String, (u64, u64, Vec<f64>)>>;
+
+/// 限制同時執行的縮圖批次數（無外部套件的輕量信號量）。
+struct ThumbGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+    limit: usize,
+}
+
+impl Default for ThumbGate {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+            limit: THUMB_MAX_CONCURRENT_JOBS,
+        }
+    }
+}
+
+struct ThumbPermit(Arc<ThumbGate>);
+
+impl Drop for ThumbPermit {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap();
+        *active = active.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+impl ThumbGate {
+    fn acquire(self: &Arc<Self>) -> ThumbPermit {
+        let mut active = self.active.lock().unwrap();
+        while *active >= self.limit {
+            active = self.cv.wait(active).unwrap();
+        }
+        *active += 1;
+        ThumbPermit(self.clone())
+    }
+}
 
 #[derive(Default)]
 pub struct VideoState {
@@ -34,6 +78,7 @@ pub struct VideoState {
     encoder: Mutex<Option<EncoderReport>>,
     probe_cache: Arc<ProbeCache>,
     promo_env_cache: Arc<PromoEnvCache>,
+    thumb_gate: Arc<ThumbGate>,
 }
 
 /// 開子程序。Windows 上要加 CREATE_NO_WINDOW，否則每次呼叫 ffmpeg 都會閃一個黑色命令列視窗。
@@ -212,51 +257,207 @@ pub async fn resolve_promo(
     .map_err(|e| e.to_string())?
 }
 
+static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn load_cached_thumbs(cache_path: &Path, expected_count: usize) -> Option<Vec<String>> {
+    let bytes = std::fs::read(cache_path).ok()?;
+    let frames = video::split_jpeg_stream(&bytes);
+    if frames.len() != expected_count {
+        return None;
+    }
+    Some(frames.into_iter().map(jpeg_data_url).collect())
+}
+
+pub(super) fn save_cached_thumbs(cache_dir: &Path, cache_path: &Path, mjpeg_bytes: &[u8]) {
+    if mjpeg_bytes.is_empty() || std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_path.with_extension(format!("tmp_{}_{seq}", std::process::id()));
+    if std::fs::write(&tmp, mjpeg_bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, cache_path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    prune_thumb_cache(cache_dir, THUMB_DISK_CACHE_MAX_FILES);
+}
+
+pub(super) fn prune_thumb_cache(cache_dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("mjpeg") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    for (_, path) in files.iter().take(files.len() - max_files) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn extract_thumbnails_fallback(
+    ffmpeg: &Path,
+    path: &str,
+    times: &[f64],
+    height: u32,
+) -> (Vec<String>, Option<Vec<u8>>) {
+    let mut urls = vec![String::new(); times.len()];
+    let mut raw_frames: Vec<Option<Vec<u8>>> = vec![None; times.len()];
+    for (chunk_index, chunk) in times.chunks(THUMB_FALLBACK_CHUNK_SIZE).enumerate() {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|&t| {
+                let (ffmpeg, path) = (ffmpeg.to_path_buf(), path.to_string());
+                std::thread::spawn(move || {
+                    command(&ffmpeg)
+                        .args(video::timeline_thumbnail_single_args(&path, t, height))
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success() && !o.stdout.is_empty())
+                        .map(|o| o.stdout)
+                })
+            })
+            .collect();
+        for (i, h) in handles.into_iter().enumerate() {
+            if let Some(bytes) = h.join().ok().flatten() {
+                let idx = chunk_index * THUMB_FALLBACK_CHUNK_SIZE + i;
+                urls[idx] = jpeg_data_url(&bytes);
+                raw_frames[idx] = Some(bytes);
+            }
+        }
+    }
+    let all_ok = raw_frames.iter().all(Option::is_some);
+    let combined = all_ok.then(|| {
+        let total_len: usize = raw_frames.iter().flatten().map(Vec::len).sum();
+        let mut buf = Vec::with_capacity(total_len);
+        for bytes in raw_frames.into_iter().flatten() {
+            buf.extend_from_slice(&bytes);
+        }
+        buf
+    });
+    (urls, combined)
+}
+
+fn extract_thumbnails_sync(
+    ffmpeg: &Path,
+    path: &str,
+    times: &[f64],
+    height: u32,
+) -> (Vec<String>, Option<Vec<u8>>) {
+    let mut results = Vec::with_capacity(times.len());
+    let mut combined_raw = Vec::new();
+    let mut all_ok = true;
+
+    for chunk in times.chunks(video::TIMELINE_THUMB_BATCH_SIZE) {
+        let batch_out = command(ffmpeg)
+            .args(video::timeline_thumbnail_batch_args(path, chunk, height))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        let batch_ok = batch_out.as_ref().and_then(|o| {
+            if !o.status.success() || o.stdout.is_empty() {
+                return None;
+            }
+            let frames = video::split_jpeg_stream(&o.stdout);
+            (frames.len() == chunk.len()).then_some(frames)
+        });
+        if let Some(frames) = batch_ok {
+            for frame in frames {
+                results.push(jpeg_data_url(frame));
+                if all_ok {
+                    combined_raw.extend_from_slice(frame);
+                }
+            }
+        } else {
+            let (fallback_urls, fallback_raw) =
+                extract_thumbnails_fallback(ffmpeg, path, chunk, height);
+            results.extend(fallback_urls);
+            if let Some(raw) = fallback_raw {
+                if all_ok {
+                    combined_raw.extend_from_slice(&raw);
+                }
+            } else {
+                all_ok = false;
+            }
+        }
+    }
+
+    (results, all_ok.then_some(combined_raw))
+}
+
 /// 回傳 data URL（`data:image/jpeg;base64,...`），失敗的那張回傳空字串。
-/// `start` / `duration` 為要取樣的範圍（有裁切時只取裁切後那段）。
+/// `start` / `duration` 為要取樣的範圍；會優先命中本機磁碟快取，未命中時單一 ffmpeg 批次抽取。
 #[tauri::command]
 pub async fn video_thumbnails(
     app: AppHandle,
+    state: State<'_, VideoState>,
     path: String,
     start: f64,
     duration: f64,
     count: usize,
 ) -> Result<Vec<String>, String> {
     let ffmpeg = require_tool(&app, FFMPEG)?;
-    let times: Vec<f64> = video::thumbnail_times(duration, count.min(60))
+    let clamped_count = count.min(video::TIMELINE_THUMB_MAX_COUNT);
+    let times: Vec<f64> = video::thumbnail_times(duration, clamped_count)
         .into_iter()
         .map(|t| t + start)
         .collect();
+    if times.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cache_dir = app.path().app_cache_dir().ok().map(|d| d.join("thumbs"));
+    let gate = state.thumb_gate.clone();
+
     tauri::async_runtime::spawn_blocking(move || {
-        let mut results = vec![String::new(); times.len()];
-        // 一次跑 4 個，長影片也只要幾秒
-        for (chunk_index, chunk) in times.chunks(4).enumerate() {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&t| {
-                    let (ffmpeg, path) = (ffmpeg.clone(), path.clone());
-                    std::thread::spawn(move || {
-                        command(&ffmpeg)
-                            .args(video::thumbnail_args(&path, t, 90))
-                            .stderr(Stdio::null())
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success() && !o.stdout.is_empty())
-                            .map(|o| {
-                                format!(
-                                    "data:image/jpeg;base64,{}",
-                                    base64::engine::general_purpose::STANDARD.encode(o.stdout)
-                                )
-                            })
-                            .unwrap_or_default()
-                    })
-                })
-                .collect();
-            for (i, h) in handles.into_iter().enumerate() {
-                results[chunk_index * 4 + i] = h.join().unwrap_or_default();
+        let height = video::TIMELINE_THUMB_HEIGHT;
+        let cache_target = cache_dir.as_ref().and_then(|dir| {
+            let (mtime, len) = file_stamp(Path::new(&path))?;
+            let key =
+                video::thumbnail_cache_key(&path, mtime, len, start, duration, times.len(), height);
+            Some((dir.clone(), dir.join(key)))
+        });
+
+        if let Some((_, cache_path)) = &cache_target {
+            if let Some(hit) = load_cached_thumbs(cache_path, times.len()) {
+                return Ok(hit);
             }
         }
-        Ok(results)
+
+        let _permit = gate.acquire();
+        // 拿到執行權後再檢查一次快取，避免併發同檔請求重複跑 ffmpeg
+        if let Some((_, cache_path)) = &cache_target {
+            if let Some(hit) = load_cached_thumbs(cache_path, times.len()) {
+                return Ok(hit);
+            }
+        }
+
+        let (urls, raw_mjpeg) = extract_thumbnails_sync(&ffmpeg, &path, &times, height);
+        if let (Some((dir, cache_path)), Some(raw)) = (&cache_target, raw_mjpeg.as_deref()) {
+            save_cached_thumbs(dir, cache_path, raw);
+        }
+        Ok(urls)
     })
     .await
     .map_err(|e| e.to_string())?

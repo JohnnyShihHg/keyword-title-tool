@@ -336,6 +336,55 @@ fn thumbnails_spread_evenly() {
 }
 
 #[test]
+fn timeline_thumbnail_batch_args_uses_single_process_keyframe_seek() {
+    assert!(timeline_thumbnail_batch_args("clip.mp4", &[], 90).is_empty());
+
+    // 單張時不走 concat，直接使用單張關鍵影格跳轉參數
+    let one = timeline_thumbnail_batch_args("clip.mp4", &[12.5], 90);
+    assert!(one.contains(&"-noaccurate_seek".to_string()));
+    assert!(one.contains(&"-an".to_string()));
+    assert!(!one.contains(&"-filter_complex".to_string()));
+    assert!(one.windows(2).any(|w| w == ["-ss", "12.5"]));
+
+    // 多張時合併成單一 ffmpeg 呼叫與 image2pipe MJPEG 輸出
+    let many = timeline_thumbnail_batch_args("clip.mp4", &[10.0, 30.0, 50.0], 90);
+    assert_eq!(many.iter().filter(|a| *a == "-i").count(), 3);
+    assert_eq!(many.iter().filter(|a| *a == "-noaccurate_seek").count(), 3);
+    let fc_idx = many.iter().position(|a| a == "-filter_complex").unwrap();
+    let fc = &many[fc_idx + 1];
+    assert!(fc
+        .contains("[0:v]trim=end_frame=1,scale=-2:90:flags=fast_bilinear,setpts=PTS-STARTPTS[v0]"));
+    assert!(fc
+        .contains("[2:v]trim=end_frame=1,scale=-2:90:flags=fast_bilinear,setpts=PTS-STARTPTS[v2]"));
+    assert!(fc.contains("[v0][v1][v2]concat=n=3:v=1:a=0[out]"));
+    assert!(many.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+    assert!(many.windows(2).any(|w| w == ["-vcodec", "mjpeg"]));
+    assert_eq!(many.last().unwrap(), "pipe:1");
+}
+
+#[test]
+fn thumbnail_cache_key_is_deterministic_and_invalidates_on_changes() {
+    let k1 = thumbnail_cache_key("C:\\clip.mp4", 1000, 500_000, 0.0, 600.0, 12, 90);
+    let k2 = thumbnail_cache_key("C:\\clip.mp4", 1000, 500_000, 0.0, 600.0, 12, 90);
+    assert_eq!(k1, k2);
+    assert!(k1.starts_with("v1_") && k1.ends_with(".mjpeg"));
+
+    // 檔案修改時間、大小或抽樣參數一變，快取鍵就必須不同
+    assert_ne!(
+        k1,
+        thumbnail_cache_key("C:\\clip.mp4", 1001, 500_000, 0.0, 600.0, 12, 90)
+    );
+    assert_ne!(
+        k1,
+        thumbnail_cache_key("C:\\clip.mp4", 1000, 500_001, 0.0, 600.0, 12, 90)
+    );
+    assert_ne!(
+        k1,
+        thumbnail_cache_key("C:\\clip.mp4", 1000, 500_000, 0.0, 600.0, 8, 90)
+    );
+}
+
+#[test]
 fn ytdlp_lines() {
     assert!(
         matches!(parse_ytdlp_line("PROGRESS  42.3%"), Some(YtdlpLine::Progress(p)) if (p - 42.3).abs() < 1e-9)

@@ -21,10 +21,12 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
   let lastOutputKey = null;
   let overwriteArmed = null;
   let drawSeq = 0;
+  let thumbSeq = 0;
   let prefetchSeq = 0;
+  let prefetchTimer = 0;
   let stripSeq = 0;
 
-  const tl = { seq: [], placements: [], total: 0 };
+  const tl = { seq: [], placements: [], total: 0, usedTotal: 0 };
   const trim = { key: null, strip: null, reqSeq: 0, fetchingKey: null, dragging: false };
   const playState = {
     seq: 0,
@@ -90,13 +92,60 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     if (mySeq !== drawSeq) return;
     draw(plan);
     updatePreviewBtn();
-    loadThumbs(plan.seq);
-    prefetchCutStrips();
+    const myPrefetchSeq = ++prefetchSeq;
+    clearTimeout(prefetchTimer);
+    prefetchTimer = 0;
+    await loadThumbs(plan.seq);
+    if (mySeq !== drawSeq || myPrefetchSeq !== prefetchSeq) return;
+    schedulePrefetchCutStrips(myPrefetchSeq);
   };
 
   const sumUsed = (seq) => seq.reduce((sum, item) => sum + usedDuration(store[item.key]), 0);
   const thumbCount = (used, total) => Math.max(3, Math.round((TIMELINE_THUMBS * used) / Math.max(total, 1)));
-  const thumbKey = (clip, count) => `${clip.path}|${clip.start ?? 0}|${usedDuration(clip)}|${count}`;
+
+  /** 解析一段素材目前可直接顯示的縮圖（優先從範圍補抽或全片池切片，0ms 不重跑 ffmpeg）。 */
+  function resolveClipThumbs(clip, usedTotal) {
+    const fullDur = clip.info.duration;
+    const start = Math.min(clip.start ?? 0, fullDur);
+    const used = usedDuration(clip);
+    const end = start + used;
+    const displayCount = thumbCount(used, usedTotal);
+    const poolCount = thumbPoolCount(fullDur);
+    const poolKey = thumbFetchKey(clip.path, 0, fullDur, poolCount);
+    const pool = thumbCache.get(poolKey);
+    const rangeReq = quantizedRangeRequest(start, end, fullDur, displayCount);
+    const rangeKey = thumbFetchKey(clip.path, rangeReq.start, rangeReq.duration, rangeReq.count);
+    const rangePool = thumbCache.get(rangeKey);
+
+    if (rangePool?.length) {
+      const sliced = selectThumbsForRange(rangePool, rangeReq.start, rangeReq.duration, start, end, displayCount, fullDur);
+      return { thumbs: sliced.thumbs, needsPool: false, needsRefine: false, poolCount, rangeReq };
+    }
+    if (pool?.length) {
+      const sliced = selectThumbsForRange(pool, 0, fullDur, start, end, displayCount, fullDur);
+      return { thumbs: sliced.thumbs, needsPool: false, needsRefine: sliced.needsRefine, poolCount, rangeReq };
+    }
+    return { thumbs: null, needsPool: poolCount > 0, needsRefine: false, poolCount, rangeReq };
+  }
+
+  function renderThumbsInto(container, thumbs) {
+    if (!container) return;
+    if (thumbs?.length) {
+      container.replaceChildren(...thumbs.map((src) => (src ? mkEl("img", { src }) : mkEl("div"))));
+    } else {
+      container.replaceChildren(mkEl("span", { className: "muted", textContent: "縮圖讀取中…" }));
+    }
+  }
+
+  /** 單段縮圖完成後只更新該段的 `.thumbs` 容器，不重呼 `plan_video` 也不拆建整條時間軸。 */
+  function patchClipThumbs(clipKey) {
+    const clip = store[clipKey];
+    if (!clip) return;
+    const block = [...el("Timeline").querySelectorAll(".clip")].find((b) => b.dataset.clipKey === clipKey);
+    if (!block) return;
+    const resolved = resolveClipThumbs(clip, tl.usedTotal);
+    if (resolved.thumbs?.length) renderThumbsInto(block.querySelector(".thumbs"), resolved.thumbs);
+  }
 
   function clipRange(item) {
     const c = store[item.key];
@@ -205,6 +254,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
 
     // 照實際比例的話 20 秒 promo 在 30 分鐘影片旁邊只剩一條線，所以每段至少佔一定寬度
     const usedTotal = sumUsed(seq);
+    tl.usedTotal = usedTotal;
     const minShare = seq.length > 4 ? 0.06 : 0.15;
     const widthOf = (used) => String(Math.max(used, usedTotal * minShare));
 
@@ -220,14 +270,9 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
           }),
         );
       }
-      const cached = thumbCache.get(thumbKey(clip, thumbCount(used, usedTotal)));
-      const thumbs = mkEl(
-        "div",
-        { className: "thumbs" },
-        ...(cached
-          ? cached.map((src) => (src ? mkEl("img", { src }) : mkEl("div")))
-          : [mkEl("span", { className: "muted", textContent: "縮圖讀取中…" })]),
-      );
+      const { thumbs: cached } = resolveClipThumbs(clip, usedTotal);
+      const thumbs = mkEl("div", { className: "thumbs" });
+      renderThumbsInto(thumbs, cached);
       const handle =
         hooks.setEnd && item.kind !== "promo"
           ? mkEl("div", {
@@ -239,6 +284,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
         "div",
         {
           className: `clip ${SLOT_CLASS[item.kind]}`,
+          dataset: { clipKey: item.key },
           style: { flexGrow: widthOf(used) },
           title: `${item.label}：${baseName(clip.path)}（${fmtTime(used)}）`,
           on: {
@@ -263,23 +309,37 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
   }
 
   async function loadThumbs(seq) {
-    const total = sumUsed(seq);
-    for (const item of seq) {
+    const myThumbSeq = ++thumbSeq;
+    const usedTotal = sumUsed(seq);
+    const jobs = seq.map(async (item) => {
       const clip = store[item.key];
-      if (!clip) continue;
-      const used = usedDuration(clip);
-      const count = thumbCount(used, total);
-      const key = thumbKey(clip, count);
-      if (thumbCache.has(key)) continue;
-      try {
-        const thumbs = await invoke("video_thumbnails", { path: clip.path, start: clip.start ?? 0, duration: used, count });
-        thumbCache.set(key, thumbs);
-        draw(await panel.plan());
-      } catch (e) {
-        // 縮圖失敗不影響輸出
-        console.debug("縮圖讀取失敗", e);
+      if (!clip) return;
+      const state = resolveClipThumbs(clip, usedTotal);
+      if (state.needsPool) {
+        try {
+          await fetchThumbsCached(clip.path, 0, clip.info.duration, state.poolCount);
+          if (myThumbSeq !== thumbSeq) return;
+          patchClipThumbs(item.key);
+        } catch (e) {
+          // 縮圖失敗不影響輸出
+          console.debug("縮圖讀取失敗", e);
+          return;
+        }
       }
-    }
+      // 重度裁切（例如 1 小時 YT 只取 1 分鐘）才補抽一次量子化區間縮圖，期間已先用全片池畫面佔位
+      const after = store[item.key] ? resolveClipThumbs(store[item.key], tl.usedTotal || usedTotal) : null;
+      if (after?.needsRefine) {
+        try {
+          const { start, duration, count } = after.rangeReq;
+          await fetchThumbsCached(clip.path, start, duration, count);
+          if (myThumbSeq !== thumbSeq) return;
+          patchClipThumbs(item.key);
+        } catch (e) {
+          console.debug("範圍縮圖補抽失敗", e);
+        }
+      }
+    });
+    await Promise.all(jobs);
   }
 
   // --- 逐格／逐秒步進 ---
@@ -338,9 +398,18 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     return job;
   }
 
-  async function prefetchCutStrips() {
+  function schedulePrefetchCutStrips(mySeq) {
     if (!hooks.setEnd) return;
-    const mySeq = ++prefetchSeq;
+    clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = 0;
+      if (mySeq !== prefetchSeq) return;
+      prefetchCutStrips(mySeq);
+    }, CUT_STRIP_PREFETCH_DELAY_MS);
+  }
+
+  async function prefetchCutStrips(mySeq) {
+    if (!hooks.setEnd) return;
     const items = trimmableItems();
     for (const j of items) {
       if (mySeq !== prefetchSeq) return;

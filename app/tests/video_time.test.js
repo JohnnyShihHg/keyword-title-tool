@@ -13,6 +13,13 @@ function loadTimeFns() {
   const ctx = vm.createContext({
     CUT_PREVIEW_SECS: 3,
     CUT_PLAY_END_MARGIN_SECS: 0.02,
+    THUMB_POOL_SHORT_SECS: 60,
+    THUMB_POOL_MEDIUM_SECS: 300,
+    THUMB_POOL_LONG_SECS: 1200,
+    THUMB_RANGE_QUANT_SECS: 5,
+    THUMB_MIN_DISTINCT_IN_RANGE: 3,
+    THUMB_REFINE_COVERAGE_RATIO: 0.6,
+    THUMB_RANGE_MAX_COUNT: 12,
   });
   vm.runInContext(src.slice(start, end), ctx);
   return ctx;
@@ -159,4 +166,42 @@ test("上半切點播放計畫：正確計算前後 3 秒範圍、無縫切換�
   assert.equal(tailOnly.hasNext, false);
   assert.equal(tailOnly.halfFlash, 0);
   assert.equal(cutPreviewPhaseAction("a", 11.49, false, tailOnly), "done");
+});
+
+test("全片縮圖池依單檔長度決定張數，並能從池中穩定切片不因總長或微調重抽", () => {
+  const { thumbPoolCount, selectThumbsForRange, quantizedRangeRequest } = loadTimeFns();
+
+  assert.equal(thumbPoolCount(0), 0);
+  assert.equal(thumbPoolCount(45), 4);
+  assert.equal(thumbPoolCount(240), 8);
+  assert.equal(thumbPoolCount(900), 12);
+  assert.equal(thumbPoolCount(2200), 16);
+
+  // 模擬 12 分鐘檔案（12 張全片池），閃白切到前 3 分 12 秒（192s），要顯示 3 張
+  // 池內時間點為 30, 90, 150, 210...，前 192s 已有 3 張不同圖，不需要觸發重抽
+  const pool12 = Array.from({ length: 12 }, (_, i) => `img-${i}`);
+  const s6 = selectThumbsForRange(pool12, 0, 720, 0, 192, 3, 720);
+  assert.equal(s6.thumbs.length, 3);
+  assert.deepEqual([...s6.thumbs], ["img-0", "img-1", "img-2"]);
+  assert.equal(s6.distinctInRange, 3);
+  assert.equal(s6.needsRefine, false);
+
+  // 微調切點 ±0.03s 或總長改變使顯示張數由 3 變 4，仍直接從池切片
+  const s6Nudged = selectThumbsForRange(pool12, 0, 720, 0, 192.03, 4, 720);
+  assert.equal(s6Nudged.thumbs.length, 4);
+  assert.equal(s6Nudged.needsRefine, false);
+
+  // 重度裁切（60 分鐘影片只取中間 1 分鐘）：區間內僅 1 張（1237.5s），先回傳佔位圖並標記 needsRefine
+  const pool16 = Array.from({ length: 16 }, (_, i) => `yt-${i}`);
+  const heavy = selectThumbsForRange(pool16, 0, 3600, 1200, 1260, 6, 3600);
+  assert.equal(heavy.thumbs.length, 6);
+  assert.equal(heavy.distinctInRange, 1);
+  assert.equal(heavy.needsRefine, true);
+
+  // 量子化區間對齊 5 秒邊界：微調 1201.1 → 1201.13 仍落在同一快取桶
+  const q1 = quantizedRangeRequest(1201.1, 1258.2, 3600, 6);
+  const q2 = quantizedRangeRequest(1201.13, 1258.23, 3600, 6);
+  assert.deepEqual({ ...q1 }, { ...q2 });
+  assert.equal(q1.start, 1200);
+  assert.equal(q1.duration, 60);
 });

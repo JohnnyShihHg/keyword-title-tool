@@ -79,13 +79,14 @@ const segRows = {};
 const fullSegNums = () => Object.keys(segRows).map(Number).sort((a, b) => a - b);
 const fullMainClips = () => fullSegNums().map((n) => store[`s${n}`]).filter(Boolean);
 
-async function syncFullPromos() {
-  if (!settings) return;
-  const changed = await refreshPromos(fullMainClips());
-  if (changed) {
+async function syncFullPromos({ silent = false } = {}) {
+  if (!settings) return false;
+  const changed = await refreshPromos(fullMainClips(), { silent });
+  if (changed && !silent) {
     await applyAllSegTrims();
     detectAllSegPromoTails();
   }
+  return changed;
 }
 
 function usesCutAt(n) {
@@ -99,8 +100,8 @@ function promoTailSecs() {
   return Math.max(0, promo.info.duration + (settings?.promo_tail_adjust_secs ?? 0));
 }
 
-/** 依勾選狀態算出第 n 段的結束點，寫回 store，並更新該列的說明。 */
-async function applySegTrim(n) {
+/** 依勾選狀態算出第 n 段的結束點，寫回 store，並更新該列的說明（silent＝批次載入時由呼叫端統一重畫）。 */
+async function applySegTrim(n, { silent = false } = {}) {
   const clip = store[`s${n}`];
   const t = segTrim[n];
   const row = segRows[n];
@@ -172,7 +173,7 @@ async function applySegTrim(n) {
     row.trimInfo.classList.toggle("warn", (t.on && !t.ok) || overlap != null);
   }
   renderFlashUi(n);
-  full.refresh();
+  if (!silent) full.refresh();
 }
 
 /** 找出切點落在片尾 45 秒 promo 內（會殘留原本片尾 promo）的段落清單。 */
@@ -189,8 +190,8 @@ function promoOverlapWarnings() {
   return list;
 }
 
-async function applyAllSegTrims() {
-  for (const n of fullSegNums()) await applySegTrim(n);
+async function applyAllSegTrims({ silent = false } = {}) {
+  for (const n of fullSegNums()) await applySegTrim(n, { silent });
 }
 
 // 選「切在閃白」的段從開頭 2 分半之後找第一個閃白（帶子接 YT 的位置）。
@@ -360,7 +361,7 @@ async function detectSegFlash(n, { from, next = false } = {}) {
 }
 
 /** 第 n 段放入影片（選擇檔案和拖曳共用），接著套用砍片尾；選「切在閃白」的段自動抓閃白。 */
-async function loadSegment(n, path) {
+async function loadSegment(n, path, { batch = false } = {}) {
   const row = segRows[n];
   const prevPath = store[`s${n}`]?.path;
   // 換了不同影片檔時重置回該段預設模式（1/2/4/5 砍片尾、3/6 閃白），避免上一集切過「閃白／切點」殘留到下一集
@@ -382,18 +383,20 @@ async function loadSegment(n, path) {
   delete segPromoTail[n];
   if (row.timeInput) row.timeInput.value = "";
   try {
-    const c = await setClip(`s${n}`, path, { fresh: true });
+    const c = await setClip(`s${n}`, path, { fresh: true, silent: batch });
     row.info.textContent = `${baseName(path)} · ${describe(c.info)}`;
     row.info.classList.remove("empty");
-    await syncFullPromos();
+    if (!batch) await syncFullPromos();
   } catch (e) {
     row.info.textContent = `⚠ ${e}`;
     row.info.classList.remove("empty");
   }
-  await applySegTrim(n);
-  renderFlashUi(n);
-  if (usesCutAt(n) && segTrim[n].on) detectSegFlash(n);
-  else if (!usesCutAt(n) && segTrim[n].on) detectSegPromoTail(n);
+  if (!batch) {
+    await applySegTrim(n);
+    renderFlashUi(n);
+    if (usesCutAt(n) && segTrim[n].on) detectSegFlash(n);
+    else if (!usesCutAt(n) && segTrim[n].on) detectSegPromoTail(n);
+  }
 }
 
 /** 全集第 n 段的那一列 */
@@ -657,7 +660,20 @@ async function dropIntoFull(paths, from) {
   if (clash.size) msgs.push(`⚠ 好幾支都是同一段，沒有放入：${[...clash].map((n) => `第${segName(n)}段`).join("、")}`);
   status.textContent = msgs.join("　");
   flyInto(placed.map((n) => ({ name: baseName(bySeg.get(n)), target: segRows[n].el })), from);
-  await Promise.all(placed.map((n) => loadSegment(n, bySeg.get(n))));
+  await Promise.all(placed.map((n) => loadSegment(n, bySeg.get(n), { batch: true })));
+  if (!placed.length) return;
+  const promoChanged = await syncFullPromos({ silent: true });
+  if (promoChanged) {
+    await applyAllSegTrims({ silent: true });
+  } else {
+    for (const n of placed) await applySegTrim(n, { silent: true });
+  }
+  full.refresh();
+  for (const n of placed) {
+    if (usesCutAt(n) && segTrim[n].on) detectSegFlash(n);
+    else if (!usesCutAt(n) && segTrim[n].on) detectSegPromoTail(n);
+  }
+  if (promoChanged) detectAllSegPromoTails();
 }
 
 {

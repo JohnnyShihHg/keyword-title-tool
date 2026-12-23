@@ -11,6 +11,20 @@ const VIDEO_EXTENSIONS = ["mp4", "mov", "mkv", "m4v", "avi", "mxf", "webm"];
 const OUTPUT = { width: 1920, height: 1080, fps: "30000/1001" };
 /** 整條 timeline 大約放幾張縮圖 */
 const TIMELINE_THUMBS = 36;
+/** 全片縮圖池分級門檻（秒）：依單檔自身長度抽固定張數，避免因全集總長或微調切點造成快取失效 */
+const THUMB_POOL_SHORT_SECS = 60;
+const THUMB_POOL_MEDIUM_SECS = 300;
+const THUMB_POOL_LONG_SECS = 1200;
+/** 重度裁切補抽範圍縮圖時的區間量子化步長（秒）：對齊 5 秒邊界，微調 ±1 格不會重跑 ffmpeg */
+const THUMB_RANGE_QUANT_SECS = 5;
+/** 全片池在裁切區間內至少要有幾張不同縮圖才免補抽；低於此數且裁切比例過小時才補抽 */
+const THUMB_MIN_DISTINCT_IN_RANGE = 3;
+/** 裁切後剩餘長度低於原片此比例且區間縮圖不足時，才觸發範圍補抽 */
+const THUMB_REFINE_COVERAGE_RATIO = 0.6;
+/** 範圍補抽最多抽幾張縮圖（在單次批次上限內） */
+const THUMB_RANGE_MAX_COUNT = 12;
+/** 左下角縮圖與現有切點優先跑完後，延遲多久（毫秒）才在背景預抽其餘切點膠捲條 */
+const CUT_STRIP_PREFETCH_DELAY_MS = 250;
 /** 點切點、巡切點時，切點前後各播幾秒（跟微調器的「播放這個接點」一樣） */
 const CUT_PREVIEW_SECS = 3;
 /** 切點膠捲條：切點前後各預抽 2.5 秒（總長 5 秒），涵蓋微調與看尾音的常見範圍 */
@@ -39,6 +53,7 @@ const CUT_PLAY_END_MARGIN_SECS = 0.02;
 const store = {};
 const probeCache = new Map();
 const thumbCache = new Map();
+const thumbPending = new Map();
 const cutStripCache = new Map();
 const cutStripPending = new Map();
 
@@ -232,6 +247,69 @@ function cutPreviewPhaseAction(phase, currentTime, ended, plan, marginSecs = CUT
   return "done";
 }
 
+/** 依單檔長度決定全片縮圖池張數（最多 16 張，符合後端單次批次 ffmpeg 上限）。 */
+function thumbPoolCount(fullDuration) {
+  if (!(fullDuration > 0)) return 0;
+  if (fullDuration <= THUMB_POOL_SHORT_SECS) return 4;
+  if (fullDuration <= THUMB_POOL_MEDIUM_SECS) return 8;
+  if (fullDuration <= THUMB_POOL_LONG_SECS) return 12;
+  return 16;
+}
+
+/** 與 Rust 端 `thumbnail_times` 一致的平均取樣時間點。 */
+function sampleTimestamps(start, duration, count) {
+  if (!(duration > 0) || !(count > 0)) return [];
+  const step = duration / count;
+  const out = new Array(count);
+  for (let i = 0; i < count; i++) out[i] = start + step * (i + 0.5);
+  return out;
+}
+
+/**
+ * 從已抽好的縮圖池（涵蓋 `[poolStart, poolStart + poolDuration]`）切出顯示用的 `displayCount` 張圖。
+ * 回傳 `{ thumbs, distinctInRange, needsRefine }`；若裁切比例過小且區間內不同縮圖太少，`needsRefine` 為 true。
+ */
+function selectThumbsForRange(pool, poolStart, poolDuration, start, end, displayCount, fullDuration = poolDuration) {
+  if (!pool?.length || !(poolDuration > 0) || !(displayCount > 0)) {
+    return { thumbs: [], distinctInRange: 0, needsRefine: false };
+  }
+  const used = Math.max(0, end - start);
+  const poolTimes = sampleTimestamps(poolStart, poolDuration, pool.length);
+  const inRangeIdx = [];
+  for (let i = 0; i < poolTimes.length; i++) {
+    if (poolTimes[i] >= start && poolTimes[i] <= end) inRangeIdx.push(i);
+  }
+  const candidates = inRangeIdx.length ? inRangeIdx : poolTimes.map((_, i) => i);
+  const wantTimes = sampleTimestamps(start, Math.max(used, 0.001), displayCount);
+  const thumbs = wantTimes.map((wt) => {
+    let best = candidates[0];
+    let bestDist = Math.abs(poolTimes[best] - wt);
+    for (let k = 1; k < candidates.length; k++) {
+      const idx = candidates[k];
+      const d = Math.abs(poolTimes[idx] - wt);
+      if (d < bestDist) {
+        best = idx;
+        bestDist = d;
+      }
+    }
+    return pool[best];
+  });
+  const needDistinct = Math.min(displayCount, THUMB_MIN_DISTINCT_IN_RANGE);
+  const coverage = fullDuration > 0 ? used / fullDuration : 1;
+  const needsRefine = coverage < THUMB_REFINE_COVERAGE_RATIO && inRangeIdx.length < needDistinct;
+  return { thumbs, distinctInRange: inRangeIdx.length, needsRefine };
+}
+
+/** 重度裁切補抽時的量子化區間：對齊 5 秒邊界，避免微調 ±1 格就重抽。 */
+function quantizedRangeRequest(start, end, fullDuration, displayCount) {
+  const safeDur = Math.max(0, fullDuration || 0);
+  const qStart = Math.max(0, Math.floor(Math.max(0, start) / THUMB_RANGE_QUANT_SECS) * THUMB_RANGE_QUANT_SECS);
+  const qEnd = Math.min(safeDur, Math.ceil(Math.min(safeDur, Math.max(start, end)) / THUMB_RANGE_QUANT_SECS) * THUMB_RANGE_QUANT_SECS);
+  const duration = Math.max(0.1, qEnd - qStart);
+  const count = Math.min(THUMB_RANGE_MAX_COUNT, Math.max(4, displayCount));
+  return { start: qStart, duration, count };
+}
+
 // --- 完成提示：提示框＋提示音 ---
 // 提示音用 Web Audio 即時合成（正弦／三角波＋音量包絡），不用音效檔。每個音：[相對開始秒數, Hz, 長度秒, 波形]
 
@@ -369,12 +447,46 @@ function pickVideo() {
   return dialog.open({ multiple: false, filters: [{ name: "影片", extensions: VIDEO_EXTENSIONS }] });
 }
 
-/** 設定素材（path 為空就移除），完成後重畫兩個 panel。 */
+function thumbFetchKey(path, start, duration, count) {
+  return `${path}|${Math.round(Math.max(0, start) * 1000)}|${Math.round(Math.max(0, duration) * 1000)}|${count}`;
+}
+
+function clearThumbCacheForPath(path) {
+  const prefix = `${path}|`;
+  for (const k of [...thumbCache.keys()]) {
+    if (k.startsWith(prefix)) thumbCache.delete(k);
+  }
+  for (const k of [...thumbPending.keys()]) {
+    if (k.startsWith(prefix)) thumbPending.delete(k);
+  }
+}
+
+/** 帶去重與記憶體快取的縮圖抽取：同檔同區間併發請求會共用同一次後端呼叫。 */
+function fetchThumbsCached(path, start, duration, count) {
+  if (!path || !(duration > 0) || !(count > 0)) return Promise.resolve([]);
+  const key = thumbFetchKey(path, start, duration, count);
+  if (thumbCache.has(key)) return Promise.resolve(thumbCache.get(key));
+  if (thumbPending.has(key)) return thumbPending.get(key);
+  const job = invoke("video_thumbnails", { path, start, duration, count })
+    .then((thumbs) => {
+      const list = thumbs || [];
+      if (thumbPending.get(key) === job && list.length) thumbCache.set(key, list);
+      return list;
+    })
+    .finally(() => {
+      if (thumbPending.get(key) === job) thumbPending.delete(key);
+    });
+  thumbPending.set(key, job);
+  return job;
+}
+
+/** 設定素材（path 為空就移除），完成後重畫兩個 panel（silent＝批次載入時先不重畫）。 */
 async function setClip(key, path, extra = {}) {
-  const { fresh = false, ...rest } = extra;
+  const { fresh = false, silent = false, ...rest } = extra;
+  if (fresh && path) clearThumbCacheForPath(path);
   if (!path) delete store[key];
   else store[key] = { path, info: await probe(path, { fresh }), start: null, end: null, ...rest };
-  panels.forEach((p) => p.refresh());
+  if (!silent) panels.forEach((p) => p.refresh());
   return store[key];
 }
 
@@ -548,7 +660,7 @@ async function resolvePromo(configuredPath, clips = []) {
 let promoRefreshSeq = 0;
 
 /** 依全集目前放入的段落更新 promo；若 45 秒 promo 切換了檔案（長度改變），回傳 true 讓呼叫端重算砍片尾切點。 */
-async function refreshPromos(mainClips = []) {
+async function refreshPromos(mainClips = [], { silent = false } = {}) {
   const mySeq = ++promoRefreshSeq;
   let promo45Changed = false;
   for (const [key, secs, path] of [
@@ -561,7 +673,7 @@ async function refreshPromos(mainClips = []) {
       show(`⚠ 還沒指定 ${secs} 秒 promo，請到設定選擇檔案`);
       if (store[key]) {
         if (key === "promo45") promo45Changed = true;
-        await setClip(key, null);
+        await setClip(key, null, { silent });
       }
       continue;
     }
@@ -570,7 +682,7 @@ async function refreshPromos(mainClips = []) {
       if (mySeq !== promoRefreshSeq) return false;
       if (store[key]?.path !== res.path) {
         if (key === "promo45") promo45Changed = true;
-        await setClip(key, res.path);
+        await setClip(key, res.path, { silent });
       }
       const note = res.switched ? "，自動對齊" : "";
       show(`${secs} 秒：${baseName(res.path)}（${fmtTime(res.info.duration)}${note}）`);

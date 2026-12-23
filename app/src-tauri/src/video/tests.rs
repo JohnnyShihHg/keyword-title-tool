@@ -95,6 +95,41 @@ mod explain_tests {
         assert!(super::super::tools::is_older_than_days(stale, now, 60));
         assert!(!super::super::tools::is_older_than_days(future, now, 60));
     }
+
+    #[test]
+    fn thumb_disk_cache_roundtrip_and_prune() {
+        let dir = std::env::temp_dir().join(format!("ktt_thumb_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let frame1: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x11, 0xFF, 0xD9];
+        let frame2: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x22, 0xFF, 0xD9];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&frame1);
+        raw.extend_from_slice(&frame2);
+
+        let p1 = dir.join("v1_a.mjpeg");
+        super::super::save_cached_thumbs(&dir, &p1, &raw);
+        let hit = super::super::load_cached_thumbs(&p1, 2).expect("cache should hit");
+        assert_eq!(hit.len(), 2);
+        assert!(hit.iter().all(|u| u.starts_with("data:image/jpeg;base64,")));
+        // 張數不符時不沿用損毀／過期快取
+        assert!(super::super::load_cached_thumbs(&p1, 3).is_none());
+
+        // 超過上限時只保留最新的 max_files 筆
+        for name in ["v1_b.mjpeg", "v1_c.mjpeg", "v1_d.mjpeg"] {
+            std::fs::write(dir.join(name), &raw).unwrap();
+        }
+        super::super::prune_thumb_cache(&dir, 2);
+        let remaining = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("mjpeg"))
+            .count();
+        assert_eq!(remaining, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 mod ai_tools_tests {
@@ -294,4 +329,50 @@ fn resolve_promo_picks_optimal_variant_in_real_folder() {
     );
     assert_eq!(r20_29.path, p20_orig);
     assert!(r20_29.switched);
+}
+
+/// 實測真實 ffmpeg 批次縮圖抽取＋磁碟快取命中耗時（設定 KTT_BENCH_VIDEO 與系統 PATH 上的 ffmpeg）。
+#[test]
+#[ignore]
+fn thumbnails_batch_and_disk_cache_on_real_ffmpeg() {
+    use std::time::Instant;
+    let video = std::env::var("KTT_BENCH_VIDEO").expect("set KTT_BENCH_VIDEO");
+    let ffmpeg = PathBuf::from("ffmpeg");
+    let times = video::thumbnail_times(180.0, 12);
+    let cache_dir = std::env::temp_dir().join(format!("ktt_bench_thumbs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let t0 = Instant::now();
+    let (urls, raw) =
+        super::extract_thumbnails_sync(&ffmpeg, &video, &times, video::TIMELINE_THUMB_HEIGHT);
+    let cold_ms = t0.elapsed().as_millis();
+    assert_eq!(urls.len(), 12);
+    assert!(urls
+        .iter()
+        .all(|u| u.starts_with("data:image/jpeg;base64,")));
+    let raw = raw.expect("all 12 frames should succeed and be cacheable");
+
+    let cache_path = cache_dir.join(video::thumbnail_cache_key(
+        &video,
+        1,
+        1,
+        0.0,
+        180.0,
+        12,
+        video::TIMELINE_THUMB_HEIGHT,
+    ));
+    super::save_cached_thumbs(&cache_dir, &cache_path, &raw);
+
+    let t1 = Instant::now();
+    let hit = super::load_cached_thumbs(&cache_path, 12).expect("disk cache should hit");
+    let warm_us = t1.elapsed().as_micros();
+    assert_eq!(hit, urls);
+    println!(
+        "batch cold={}ms ({} bytes, {} frames), disk cache warm={}us",
+        cold_ms,
+        raw.len(),
+        urls.len(),
+        warm_us
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }
