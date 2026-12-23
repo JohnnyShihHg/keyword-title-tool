@@ -885,8 +885,21 @@ input.switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .ac-details[open] > summary h3::after { transform: rotate(90deg); }
 .ac-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 12px; }
 .ac-files, .ac-stages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; max-height: 280px; overflow-y: auto; }
-.ac-files li { display: flex; gap: 8px; }
+.ac-files li { display: flex; align-items: center; gap: 8px; }
 .ac-files .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ac-files .ac-file-err { color: var(--danger); font-weight: 600; }
+.ac-files .ac-file-skip { color: var(--warn); }
+.ac-file-alert {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 16px; border-radius: 12px;
+  border: 1px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--panel));
+}
+.ac-file-alert-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.ac-file-alert-main { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ac-file-alert-title { color: var(--danger); font-weight: 700; font-size: 13px; }
+.ac-file-alert-detail { color: var(--muted); font-size: 12px; word-break: break-word; }
+.ac-file-alert-btns { display: flex; gap: 8px; flex-shrink: 0; }
 .ac-log { margin: 0; max-height: 280px; overflow-y: auto; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
 
 @media (max-width: 1100px) {

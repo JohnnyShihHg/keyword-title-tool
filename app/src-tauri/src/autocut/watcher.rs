@@ -34,7 +34,8 @@ pub(super) struct Watcher {
     pub(super) scanned: Vec<Scanned>,
     sizes: HashMap<String, (u64, Instant)>,
     pub(super) refined: HashMap<usize, Option<usize>>,
-    failed: HashMap<String, u64>,
+    failed: HashMap<String, (u64, String)>,
+    last_skipped: HashSet<String>,
     pub(super) dirty: bool,
     last_titles: String,
     pub(super) last_bars: HashMap<usize, Vec<Bar>>,
@@ -117,6 +118,7 @@ impl Watcher {
             sizes: HashMap::new(),
             refined: HashMap::new(),
             failed: HashMap::new(),
+            last_skipped: HashSet::new(),
             dirty: true,
             last_titles: String::new(),
             last_bars: HashMap::new(),
@@ -257,12 +259,38 @@ impl Watcher {
                 self.dirty = true;
             }
         }
+        let retry_files = self.shared.take_retry_files();
+        for name in &retry_files {
+            self.failed.remove(name);
+            self.mxf_cache.evict(name);
+            let _ = std::fs::remove_file(self.work.join(format!("{name}.cache")));
+            let _ = std::fs::remove_file(self.work.join(format!("{name}.ocr.tsv")));
+            if let Some(pos) = self.scanned.iter().position(|s| &s.name == name) {
+                self.truncate_scanned_from(pos);
+            }
+            self.log(format!("手動重新掃描：{name}"));
+            self.dirty = true;
+        }
+        let skipped = self.shared.skipped_files_snapshot();
+        if skipped != self.last_skipped {
+            let newly_skipped: Vec<String> =
+                skipped.difference(&self.last_skipped).cloned().collect();
+            for name in &newly_skipped {
+                self.failed.remove(name);
+                if let Some(pos) = self.scanned.iter().position(|s| &s.name == name) {
+                    self.truncate_scanned_from(pos);
+                }
+            }
+            self.last_skipped = skipped.clone();
+            self.dirty = true;
+        }
         let files = self.list_files()?;
         let ready_masters: Vec<(String, PathBuf, u64)> = files
             .iter()
             .enumerate()
             .filter(|(k, (name, path, size))| {
-                is_master(path)
+                !skipped.contains(name)
+                    && is_master(path)
                     && (self.cfg.batch
                         || !wait_stable(k + 1 == files.len(), path)
                         || self.stable(name, path, *size))
@@ -272,9 +300,19 @@ impl Watcher {
         self.mxf_cache.prefetch(&ready_masters);
         let mut statuses: Vec<FileStatus> = Vec::new();
         let mut ready = true;
+        let mut scan_idx = 0usize;
         for (k, (name, path, size)) in files.iter().enumerate() {
             if self.shared.stopped() {
                 return Ok(false);
+            }
+            if skipped.contains(name) {
+                statuses.push(FileStatus {
+                    name: name.clone(),
+                    state: "skipped",
+                    frames: 0,
+                    error: None,
+                });
+                continue;
             }
             // 側錄照時間順序錄，母帶不照順序匯出（12/11 的 -1 比 -2/-3 晚寫完），每個都要等大小穩定
             let finished = self.cfg.batch
@@ -286,32 +324,31 @@ impl Watcher {
                     name: name.clone(),
                     state: if finished { "waiting" } else { "recording" },
                     frames: 0,
+                    error: None,
                 });
                 continue;
             }
-            if self.failed.get(name) == Some(size) {
-                ready = false;
-                statuses.push(FileStatus {
-                    name: name.clone(),
-                    state: "error",
-                    frames: 0,
-                });
-                continue;
+            if let Some((failed_size, err)) = self.failed.get(name) {
+                if failed_size == size {
+                    ready = false;
+                    statuses.push(FileStatus {
+                        name: name.clone(),
+                        state: "error",
+                        frames: 0,
+                        error: Some(err.clone()),
+                    });
+                    continue;
+                }
             }
             let have = self
                 .scanned
-                .get(k)
+                .get(scan_idx)
                 .is_some_and(|s| &s.name == name && s.size == *size);
             if !have {
                 // 前面的檔被換成新版（例如 -01.MXF → -01N.MXF）：清掉該位置之後的 Logo 對齊與 AI 格號快取，避免套到舊檔格號
-                if k < self.scanned.len() {
-                    let off: usize = self.scanned[..k].iter().map(|s| s.frames.len()).sum();
-                    self.refined.clear();
-                    self.bar_edges.clear();
-                    self.studio_anchors.retain(|&f, _| f < off);
-                    self.drop_ai_cache_from(off);
+                if scan_idx < self.scanned.len() {
+                    self.truncate_scanned_from(scan_idx);
                 }
-                self.scanned.truncate(k);
                 *self.shared.files.lock().unwrap() = statuses
                     .iter()
                     .cloned()
@@ -319,12 +356,26 @@ impl Watcher {
                         name: name.clone(),
                         state: "scanning",
                         frames: 0,
+                        error: None,
+                    }))
+                    .chain(files[k + 1..].iter().map(|(n, _, _)| FileStatus {
+                        name: n.clone(),
+                        state: if skipped.contains(n) {
+                            "skipped"
+                        } else {
+                            "waiting"
+                        },
+                        frames: 0,
+                        error: None,
                     }))
                     .collect();
                 self.shared.publish(&self.app);
                 let local_path = self.mxf_cache.get_or_fetch(&self.app, name, path, *size);
                 match self.scan(name, &local_path, *size) {
-                    Ok(s) => self.scanned.push(s),
+                    Ok(s) => {
+                        self.failed.remove(name);
+                        self.scanned.push(s);
+                    }
                     // 最後一個檔（或任一母帶）其實還在錄／還在匯出：重等大小穩定再掃
                     Err(e)
                         if wait_stable(k + 1 == files.len(), path)
@@ -333,19 +384,21 @@ impl Watcher {
                             && still_recording_error(&e) =>
                     {
                         self.sizes.remove(name);
-                        self.mxf_cache.clear_failed(name);
+                        self.mxf_cache.evict(name);
                         statuses.push(FileStatus {
                             name: name.clone(),
                             state: "recording",
                             frames: 0,
+                            error: None,
                         });
                         *self.shared.files.lock().unwrap() = statuses;
                         self.shared.publish(&self.app);
                         return Ok(false);
                     }
                     Err(e) => {
+                        self.mxf_cache.evict(name);
                         if !self.shared.stopped() {
-                            self.failed.insert(name.clone(), *size);
+                            self.failed.insert(name.clone(), (*size, e.clone()));
                         }
                         *self.shared.files.lock().unwrap() = statuses
                             .iter()
@@ -354,6 +407,17 @@ impl Watcher {
                                 name: name.clone(),
                                 state: "error",
                                 frames: 0,
+                                error: Some(e.clone()),
+                            }))
+                            .chain(files[k + 1..].iter().map(|(n, _, _)| FileStatus {
+                                name: n.clone(),
+                                state: if skipped.contains(n) {
+                                    "skipped"
+                                } else {
+                                    "waiting"
+                                },
+                                frames: 0,
+                                error: None,
                             }))
                             .collect();
                         return Err(format!("{name}：{e}"));
@@ -364,21 +428,22 @@ impl Watcher {
             statuses.push(FileStatus {
                 name: name.clone(),
                 state: "done",
-                frames: self.scanned[k].frames.len(),
+                frames: self.scanned[scan_idx].frames.len(),
+                error: None,
             });
+            scan_idx += 1;
             *self.shared.files.lock().unwrap() = statuses.clone();
             if self.dirty {
                 self.replan();
             }
         }
-        let done = statuses.iter().filter(|s| s.state == "done").count();
-        if self.scanned.len() > done {
-            self.scanned.truncate(done);
+        if self.scanned.len() > scan_idx {
+            self.truncate_scanned_from(scan_idx);
             self.dirty = true;
         }
         let all_done = statuses
             .iter()
-            .all(|s| s.state == "done" || s.state == "error");
+            .all(|s| matches!(s.state, "done" | "error" | "skipped"));
         *self.shared.files.lock().unwrap() = statuses;
         if self.dirty {
             self.replan();
@@ -527,6 +592,19 @@ impl Watcher {
             self.dirty = true;
         }
         Ok(())
+    }
+
+    /// 從 `pos` 起截斷已掃描清單，順便清掉該位置之後的 Logo 對齊、BAR 邊界與 AI 格號快取
+    fn truncate_scanned_from(&mut self, pos: usize) {
+        if pos >= self.scanned.len() {
+            return;
+        }
+        let off: usize = self.scanned[..pos].iter().map(|s| s.frames.len()).sum();
+        self.refined.clear();
+        self.bar_edges.clear();
+        self.studio_anchors.retain(|&f, _| f < off);
+        self.drop_ai_cache_from(off);
+        self.scanned.truncate(pos);
     }
 
     /// 檔序前面有檔被換成新版（如 -01.MXF → -01N.MXF）時，丟掉格號 ≥ `from_frame` 的 AI 快取並重寫 ai.tsv

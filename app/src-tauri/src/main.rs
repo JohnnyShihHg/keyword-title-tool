@@ -225,6 +225,8 @@ fn main() {
             autocut::autocut_stop,
             autocut::autocut_status,
             autocut::autocut_render,
+            autocut::autocut_retry_file,
+            autocut::autocut_skip_file,
             autocut::autocut_report,
             autocut::autocut_set_titles,
             autocut::autocut_set_chain,

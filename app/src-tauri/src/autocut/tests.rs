@@ -999,4 +999,46 @@ mod local_ai_integration_tests {
         assert!(drained.contains(&1) && drained.contains(&3) && drained.len() == 2);
         assert!(!shared.has_pending_renders());
     }
+
+    #[test]
+    fn shared_retry_skip_and_mxf_cache_evict() {
+        use super::super::mxf_cache::{is_cached_on_disk, MxfCache};
+
+        let shared = std::sync::Arc::new(Shared::default());
+        shared
+            .retry_files
+            .lock()
+            .unwrap()
+            .insert("CM23OK-1223-4980-1.MXF".into());
+        let retried = shared.take_retry_files();
+        assert!(retried.contains("CM23OK-1223-4980-1.MXF"));
+        assert!(shared.take_retry_files().is_empty());
+
+        shared
+            .skipped_files
+            .lock()
+            .unwrap()
+            .insert("CM23OK-1223-4980-1.MXF".into());
+        assert!(shared
+            .skipped_files_snapshot()
+            .contains("CM23OK-1223-4980-1.MXF"));
+
+        // MxfCache::evict 會把已落盤的本地快取檔與 .meta 一併清掉，避免重掃讀回壞檔
+        let dir = std::env::temp_dir().join(format!("kwt-mxf-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = MxfCache::new(&dir, "1223", shared);
+        let cache_dir = dir.join("mxf_cache");
+        let name = "CM23OK-1223-4980-1.MXF";
+        std::fs::write(cache_dir.join(name), b"123456").unwrap();
+        std::fs::write(cache_dir.join(format!("{name}.meta")), "6").unwrap();
+        assert!(is_cached_on_disk(&cache_dir, name, 6));
+
+        cache.evict(name);
+        assert!(!is_cached_on_disk(&cache_dir, name, 6));
+        assert!(!cache_dir.join(name).exists());
+        assert!(!cache_dir.join(format!("{name}.meta")).exists());
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

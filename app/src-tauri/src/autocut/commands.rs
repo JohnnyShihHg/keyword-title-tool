@@ -316,6 +316,57 @@ pub fn autocut_report(state: State<'_, AutocutState>) -> String {
         .unwrap_or_default()
 }
 
+/// 免停監看重新掃描單一側錄／母帶（清掉失敗紀錄、略過狀態、本地快取與掃描快取，不影響正在出片的段落）
+#[tauri::command]
+pub fn autocut_retry_file(
+    app: AppHandle,
+    state: State<'_, AutocutState>,
+    name: String,
+) -> Result<(), String> {
+    let shared = running_shared(&state).ok_or("監看已停止，請先按「開始監看」")?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("檔名不能空白".into());
+    }
+    shared.skipped_files.lock().unwrap().remove(&name);
+    shared.retry_files.lock().unwrap().insert(name.clone());
+    {
+        let mut msg = shared.message.lock().unwrap();
+        if msg.contains(&name) {
+            msg.clear();
+        }
+    }
+    shared.notify_wake();
+    shared.publish(&app);
+    Ok(())
+}
+
+/// 略過單一損毀／無法讀取的側錄或母帶，讓後續檔案能繼續掃描與出片（之後仍可按「重新掃描」恢復）
+#[tauri::command]
+pub fn autocut_skip_file(
+    app: AppHandle,
+    state: State<'_, AutocutState>,
+    name: String,
+) -> Result<(), String> {
+    let shared = running_shared(&state).ok_or("監看已停止，請先按「開始監看」")?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("檔名不能空白".into());
+    }
+    shared.retry_files.lock().unwrap().remove(&name);
+    shared.skipped_files.lock().unwrap().insert(name.clone());
+    {
+        let mut msg = shared.message.lock().unwrap();
+        if msg.contains(&name) {
+            msg.clear();
+        }
+    }
+    shared.log(&app, format!("已略過檔案（不掃描）：{name}"));
+    shared.notify_wake();
+    shared.publish(&app);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn autocut_set_titles(state: State<'_, AutocutState>, text: String) {
     if let Some(s) = state.shared.lock().unwrap().as_ref() {

@@ -259,6 +259,8 @@ pub struct FileStatus {
     name: String,
     state: &'static str,
     frames: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -389,6 +391,10 @@ struct Shared {
     manual_masks: Mutex<HashMap<usize, Vec<ManualMask>>>,
     /// 手動按「重新出片」等待重規劃後才送出的段號，確保一定吃到最新的靜圖／手動遮罩／壓 BAR
     pending_renders: Mutex<HashSet<usize>>,
+    /// 手動按「重新掃描」等待監看清掉失敗／快取並重掃的檔名
+    retry_files: Mutex<HashSet<String>>,
+    /// 手動按「略過此檔」跳過不掃的檔名（避免一支壞檔卡住後面所有母帶）
+    skipped_files: Mutex<HashSet<String>>,
     /// 畫面修改設定或按重出時拉起，讓監看執行緒不等完整 POLL 就立刻重規劃
     wake: AtomicBool,
     chain_renders: Mutex<HashMap<usize, Render>>,
@@ -456,6 +462,14 @@ impl Shared {
 
     pub(super) fn take_pending_renders(&self) -> HashSet<usize> {
         std::mem::take(&mut *self.pending_renders.lock().unwrap())
+    }
+
+    pub(super) fn take_retry_files(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.retry_files.lock().unwrap())
+    }
+
+    pub(super) fn skipped_files_snapshot(&self) -> HashSet<String> {
+        self.skipped_files.lock().unwrap().clone()
     }
 
     fn status(&self) -> AutocutStatus {

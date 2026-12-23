@@ -15,12 +15,13 @@ const AC_STATES = {
   incomplete: ["不完整", "bad"],
   failed: ["失敗", "bad"],
 };
-const AC_FILE_STATES = { recording: "錄製中", waiting: "等待", scanning: "掃描中…", ocr: "OCR…", done: "已掃描", error: "★ 失敗" };
+const AC_FILE_STATES = { recording: "錄製中", waiting: "等待", scanning: "掃描中…", ocr: "OCR…", done: "已掃描", error: "★ 失敗", skipped: "已略過" };
 
 let acStatus = null;
 let acTitlesTimer = null;
 let acRunDate = "";
 let acLiveTimer = null;
+const acAlertedFiles = new Set();
 
 function acOutputDir() {
   return settings.autocut_output_dir || settings.output_dir || "";
@@ -295,6 +296,7 @@ $("acStartBtn").addEventListener("click", async () => {
       },
     });
     acRunDate = date;
+    acAlertedFiles.clear();
     $("acLog").textContent = "";
     acMessage("");
     // 文稿頁的內容每 15 秒送一次（只有不用共用資料夾時才需要）
@@ -343,8 +345,82 @@ function acPill(el, label, cls, progress = null) {
   else el.style.removeProperty("--p");
 }
 
+function acRetryFile(name) {
+  for (const k of [...acAlertedFiles]) {
+    if (k.startsWith(`${name}|`)) acAlertedFiles.delete(k);
+  }
+  invoke("autocut_retry_file", { name })
+    .then(() => acMessage(`正在重新掃描 ${name}…`))
+    .catch((e) => acMessage(`⚠ 無法重新掃描：${e}`));
+}
+
+async function acSkipFile(name) {
+  const ok = await dialog.ask(
+    `確定要略過「${name}」嗎？\n略過後會跳過這支檔，讓後面的檔案繼續掃描與出片；之後仍可在「詳細資訊 → 側錄檔」按「重新掃描」恢復。`,
+    { title: "略過檔案", kind: "warning", okLabel: "略過此檔", cancelLabel: "取消" },
+  );
+  if (!ok) return;
+  for (const k of [...acAlertedFiles]) {
+    if (k.startsWith(`${name}|`)) acAlertedFiles.delete(k);
+  }
+  invoke("autocut_skip_file", { name }).catch((e) => acMessage(`⚠ 無法略過：${e}`));
+}
+
+function acRenderFileAlert(st) {
+  const box = $("acFileAlert");
+  if (!box) return;
+  const files = st.files || [];
+  const failed = files.filter((f) => f.state === "error");
+  const activeErrKeys = new Set(failed.map((f) => `${f.name}|${f.error || ""}`));
+  for (const k of [...acAlertedFiles]) {
+    if (!activeErrKeys.has(k)) acAlertedFiles.delete(k);
+  }
+  box.classList.toggle("hidden", !failed.length);
+  if (!failed.length) {
+    box.replaceChildren();
+    return;
+  }
+  const firstFailIdx = files.findIndex((f) => f.state === "error");
+  const blocked = firstFailIdx >= 0 ? files.slice(firstFailIdx + 1).filter((f) => f.state === "waiting" || f.state === "recording").length : 0;
+  const blockedNote = blocked ? `（後面有 ${blocked} 支檔正被卡住）` : "";
+
+  box.replaceChildren(
+    ...failed.map((f) =>
+      mkEl(
+        "div",
+        { className: "ac-file-alert-row" },
+        mkEl(
+          "div",
+          { className: "ac-file-alert-main" },
+          mkEl("div", { className: "ac-file-alert-title", textContent: `⚠ 側錄／母帶掃描失敗：${f.name}${blockedNote}` }),
+          mkEl("div", { className: "ac-file-alert-detail", textContent: f.error || "讀取失敗，請檢查檔案是否仍在匯出或損毀" }),
+        ),
+        st.running &&
+          mkEl(
+            "div",
+            { className: "ac-file-alert-btns" },
+            mkEl("button", { type: "button", className: "small", textContent: "重新掃描", on: { click: () => acRetryFile(f.name) } }),
+            mkEl("button", { type: "button", className: "ghost small danger", textContent: "略過此檔", on: { click: () => acSkipFile(f.name) } }),
+          ),
+      ),
+    ),
+  );
+
+  // 新失敗的檔觸發一次提示音／通知框，避免每 15 秒重複跳窗
+  const newlyFailed = failed.filter((f) => !acAlertedFiles.has(`${f.name}|${f.error || ""}`));
+  for (const f of newlyFailed) acAlertedFiles.add(`${f.name}|${f.error || ""}`);
+  if (st.running && newlyFailed.length) {
+    const first = newlyFailed[0];
+    showNotice({
+      title: "側錄／母帶掃描失敗",
+      message: `${first.name}${blockedNote}\n${first.error || "讀取失敗"}`,
+    });
+  }
+}
+
 function acShow(st) {
   acStatus = st;
+  acRenderFileAlert(st);
   $("acStartBtn").classList.toggle("hidden", st.running);
   $("acStopBtn").classList.toggle("hidden", !st.running);
   $("acRunState").classList.toggle("on", st.running);
@@ -434,12 +510,22 @@ function acShow(st) {
   $("acAllResume").hidden = !(st.running && st.all_held && st.all_progress == null);
 
   $("acFiles").replaceChildren(
-    ...st.files.map((f) => mkEl(
-      "li",
-      null,
-      mkEl("span", { className: "name", textContent: f.name, title: f.name }),
-      mkEl("span", { className: "muted", textContent: f.state === "done" ? fmtTime(f.frames / (30000 / 1001)) : AC_FILE_STATES[f.state] || f.state }),
-    )),
+    ...st.files.map((f) => {
+      const stateCls = f.state === "error" ? "ac-file-err" : f.state === "skipped" ? "ac-file-skip" : "muted";
+      const stateText = f.state === "done" ? fmtTime(f.frames / (30000 / 1001)) : AC_FILE_STATES[f.state] || f.state;
+      return mkEl(
+        "li",
+        { title: f.error || f.name },
+        mkEl("span", { className: "name", textContent: f.name, title: f.error ? `${f.name}：${f.error}` : f.name }),
+        mkEl("span", { className: stateCls, textContent: stateText }),
+        st.running &&
+          (f.state === "error" || f.state === "skipped") &&
+          mkEl("button", { type: "button", className: "ghost small", textContent: "重新掃描", on: { click: () => acRetryFile(f.name) } }),
+        st.running &&
+          f.state === "error" &&
+          mkEl("button", { type: "button", className: "ghost small danger", textContent: "略過", on: { click: () => acSkipFile(f.name) } }),
+      );
+    }),
   );
 
   const stages = st.stages.slice(-40);

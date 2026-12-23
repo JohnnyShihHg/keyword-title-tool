@@ -147,9 +147,19 @@ impl MxfCache {
         self.enabled && is_master(path) && on_network(path)
     }
 
-    pub(super) fn clear_failed(&self, name: &str) {
+    /// 清除單一母帶的本地快取（重掃或掃描失敗時呼叫，避免反覆讀到不完整／損毀快取）
+    pub(super) fn evict(&self, name: &str) {
+        if !self.enabled {
+            return;
+        }
         if let Ok(mut st) = self.state.0.lock() {
+            st.ready.remove(name);
             st.failed.remove(name);
+            st.queue.retain(|(n, _, _)| n != name);
+            if st.in_progress.as_deref() != Some(name) {
+                let _ = std::fs::remove_file(self.dir.join(name));
+                let _ = std::fs::remove_file(cache_meta_path(&self.dir, name));
+            }
         }
     }
 
