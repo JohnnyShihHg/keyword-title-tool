@@ -12,12 +12,12 @@ use super::{
 use keyword_title_core::autocut::seam::Seam;
 use keyword_title_core::autocut::stills::StillSet;
 use keyword_title_core::autocut::titles::{parse_titles, Titles};
-use keyword_title_core::autocut::{frame, image};
+use keyword_title_core::autocut::{frame, image, Layout};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::AppHandle;
 
 pub(super) struct Watcher {
@@ -39,6 +39,8 @@ pub(super) struct Watcher {
     last_titles: String,
     pub(super) last_bars: HashMap<usize, Vec<Bar>>,
     pub(super) last_manual: HashMap<usize, Vec<ManualMask>>,
+    /// 外部手動遮罩圖片的版型快取：`路徑 → (mtime_secs, len, Layout)`，避免每次重規劃都重解網路圖片
+    pub(super) manual_still_layouts: HashMap<String, (u64, u64, Layout)>,
     last_auto_render: bool,
     pub(super) lookback: usize,
     pub(super) lookback_avail: usize,
@@ -119,6 +121,7 @@ impl Watcher {
             last_titles: String::new(),
             last_bars: HashMap::new(),
             last_manual: HashMap::new(),
+            manual_still_layouts: HashMap::new(),
             last_auto_render: true,
             lookback: 0,
             lookback_avail: 0,
@@ -168,8 +171,8 @@ impl Watcher {
                 }
             }
             let t = Instant::now();
-            while t.elapsed() < POLL && !self.shared.stopped() {
-                std::thread::sleep(Duration::from_millis(500));
+            while t.elapsed() < POLL && !self.shared.stopped() && !self.shared.take_wake() {
+                std::thread::sleep(super::WAKE_POLL_STEP);
             }
         }
         for p in self.shared.plan.lock().unwrap().iter_mut() {
@@ -230,6 +233,9 @@ impl Watcher {
         let manual = self.shared.manual_masks.lock().unwrap().clone();
         if manual != self.last_manual {
             self.last_manual = manual;
+            self.dirty = true;
+        }
+        if self.shared.has_pending_renders() {
             self.dirty = true;
         }
         if !self.dirty && self.ai_retry_at.is_some_and(|t| Instant::now() >= t) {

@@ -36,8 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
-/// 輪詢間隔（側錄可能在網路磁碟，檔案監聽事件不可靠）
+/// 輪詢間隔（側錄可能在網路磁碟，檔案監聽事件不可靠；畫面改設定會透過 `wake` 提前喚醒）
 const POLL: Duration = Duration::from_secs(15);
+/// 輪詢休眠切片（毫秒）：改手動遮罩／BAR／按重出時最慢這麼久內就會醒來重規劃
+const WAKE_POLL_STEP: Duration = Duration::from_millis(200);
 /// 當晚最後一個側錄檔：大小連續這麼久不變才算錄完
 const STABLE: Duration = Duration::from_secs(60);
 /// 播出母帶（.mxf）：EDIUS 匯出完即停止寫入，大小連續 20 秒不變即可開始處理（省去每檔多等 40 秒）
@@ -385,6 +387,10 @@ struct Shared {
     chains: Mutex<HashMap<usize, Chain>>,
     bars: Mutex<HashMap<usize, Vec<Bar>>>,
     manual_masks: Mutex<HashMap<usize, Vec<ManualMask>>>,
+    /// 手動按「重新出片」等待重規劃後才送出的段號，確保一定吃到最新的靜圖／手動遮罩／壓 BAR
+    pending_renders: Mutex<HashSet<usize>>,
+    /// 畫面修改設定或按重出時拉起，讓監看執行緒不等完整 POLL 就立刻重規劃
+    wake: AtomicBool,
     chain_renders: Mutex<HashMap<usize, Render>>,
     all_progress: Mutex<Option<f64>>,
     log_file: Mutex<Option<PathBuf>>,
@@ -436,6 +442,22 @@ fn read_titles_file(p: &Path) -> Result<String, String> {
 }
 
 impl Shared {
+    pub(super) fn notify_wake(&self) {
+        self.wake.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn take_wake(&self) -> bool {
+        self.wake.swap(false, Ordering::SeqCst)
+    }
+
+    pub(super) fn has_pending_renders(&self) -> bool {
+        !self.pending_renders.lock().unwrap().is_empty()
+    }
+
+    pub(super) fn take_pending_renders(&self) -> HashSet<usize> {
+        std::mem::take(&mut *self.pending_renders.lock().unwrap())
+    }
+
     fn status(&self) -> AutocutStatus {
         let renders = self.renders.lock().unwrap().clone();
         let segments = self

@@ -124,7 +124,7 @@ function acBuildMaskItems(n) {
           {
             type: "button",
             className: "ac-bar-thumb ac-mask-thumb",
-            title: "選靜圖（要是靜圖資料夾裡的圖，可以一次選好幾張）",
+            title: "選靜圖（可選任何資料夾的圖片，也可以一次選好幾張）",
             on: {
               click: async () => {
                 const dir = list.length ? list[list.length - 1].replace(/[\\/][^\\/]*$/, "") : $("acStillsDir")?.value?.trim() || undefined;

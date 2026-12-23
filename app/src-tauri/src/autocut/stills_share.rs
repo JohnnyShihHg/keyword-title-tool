@@ -117,8 +117,11 @@ fn unique_dest(dir: &Path, src: &Path) -> PathBuf {
     dst
 }
 
-#[tauri::command]
-pub fn stills_add(dir: String, n: usize, paths: Vec<String>) -> Result<Vec<String>, String> {
+pub(super) fn stills_add_files(
+    dir: String,
+    n: usize,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
     let root = Path::new(&dir);
     let to = segment_dir(root, n);
     std::fs::create_dir_all(&to).map_err(|e| format!("建不了資料夾 {}：{e}", to.display()))?;
@@ -146,7 +149,25 @@ pub fn stills_add(dir: String, n: usize, paths: Vec<String>) -> Result<Vec<Strin
 }
 
 #[tauri::command]
-pub fn stills_remove(dir: String, path: String) -> Result<(), String> {
+pub fn stills_add(
+    state: State<'_, AutocutState>,
+    dir: String,
+    n: usize,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let out = stills_add_files(dir, n, paths)?;
+    if let Some(s) = state.shared.lock().unwrap().as_ref() {
+        s.notify_wake();
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn stills_remove(
+    state: State<'_, AutocutState>,
+    dir: String,
+    path: String,
+) -> Result<(), String> {
     let src = PathBuf::from(&path);
     let trash = Path::new(&dir).join(STILLS_REMOVED);
     std::fs::create_dir_all(&trash).map_err(|e| format!("建不了資料夾：{e}"))?;
@@ -154,7 +175,11 @@ pub fn stills_remove(dir: String, path: String) -> Result<(), String> {
         return Err("不是檔案".into());
     }
     let dst = unique_dest(&trash, &src);
-    std::fs::rename(&src, &dst).map_err(|e| format!("移不走 {}：{e}", src.display()))
+    std::fs::rename(&src, &dst).map_err(|e| format!("移不走 {}：{e}", src.display()))?;
+    if let Some(s) = state.shared.lock().unwrap().as_ref() {
+        s.notify_wake();
+    }
+    Ok(())
 }
 
 #[tauri::command]

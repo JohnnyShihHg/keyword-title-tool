@@ -106,6 +106,28 @@ pub fn segment_of_path(path: &str) -> Option<usize> {
     segment_of_dir(parts.next()?)
 }
 
+/// 判斷一張靜圖本身是滿版還是雙框（跟 `StillSet::build` 用同一條中縫偵測規則）
+pub fn detect_layout(img: &RgbImage) -> Layout {
+    let resized;
+    let img = if img.dimensions() != (W, H) {
+        resized = imageops::resize(img, W, H, imageops::FilterType::Triangle);
+        &resized
+    } else {
+        img
+    };
+    let lum = |x: u32, y: u32| luma(&img.get_pixel(x, y).0);
+    let mut strip: Strip = [[0f32; 48]; 72];
+    for (r, row) in strip.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..10)
+                .map(|k| lum(938 + c as u32, 90 + r as u32 * 10 + k))
+                .sum::<f32>()
+                / 10.0;
+        }
+    }
+    layout_from_strip(&strip)
+}
+
 impl StillSet {
     /// `(顯示名稱, 路徑, 圖)`，依檔名排序後處理（樣板編號、每格相似度的順序跟著走，順序要固定）。
     /// 用檔名不用完整路徑排：靜圖從一段的子資料夾搬到另一段，順序不變、不用重新掃描
@@ -125,22 +147,13 @@ impl StillSet {
             } else {
                 img
             };
-            let lum = |x: u32, y: u32| luma(&img.get_pixel(x, y).0);
-            let mut strip: Strip = [[0f32; 48]; 72];
-            for (r, row) in strip.iter_mut().enumerate() {
-                for (c, v) in row.iter_mut().enumerate() {
-                    *v = (0..10)
-                        .map(|k| lum(938 + c as u32, 90 + r as u32 * 10 + k))
-                        .sum::<f32>()
-                        / 10.0;
-                }
-            }
-            let layout = layout_from_strip(&strip);
+            let layout = detect_layout(&img);
             let (rx, ry, rw, rh) = if layout == Layout::Full {
                 ROI_FULL
             } else {
                 ROI_DUAL
             };
+            let lum = |x: u32, y: u32| luma(&img.get_pixel(x, y).0);
             let m = Mask::from_fn(rw as usize, rh as usize, |x, y| {
                 lum(rx + x as u32, ry + y as u32)
             });
@@ -301,6 +314,45 @@ impl StillSet {
         self.off.get(k).copied().unwrap_or(false)
     }
 
+    /// 掛進一張手動遮罩指定的外部圖片（不在靜圖資料夾裡）：不改自動比對與簽名，
+    /// 同時補上滿版／小框兩個版型項目，讓滿版與雙框片段都能直接套用並支援輪播。
+    pub fn push_manual_still_with_layout(
+        &mut self,
+        name: String,
+        path: String,
+        file_layout: Layout,
+    ) -> [usize; 2] {
+        let primary = self.stills.len();
+        self.stills.push(Still {
+            name: name.clone(),
+            path: path.clone(),
+            segment: None,
+            layout: file_layout,
+            template: None,
+            source: SourceText::empty(),
+            small: GrayImage::new(1, 1),
+            from_full: false,
+            from_box: false,
+        });
+        let derived = self.stills.len();
+        let (other_layout, suffix, from_full, from_box) = match file_layout {
+            Layout::Full => (Layout::Dual, "小框", true, false),
+            Layout::Dual => (Layout::Full, "滿版", false, true),
+        };
+        self.stills.push(Still {
+            name: format!("{name}（{suffix}）"),
+            path,
+            segment: None,
+            layout: other_layout,
+            template: None,
+            source: SourceText::empty(),
+            small: GrayImage::new(1, 1),
+            from_full,
+            from_box,
+        });
+        [primary, derived]
+    }
+
     /// 遮罩輪播可以用的靜圖：第一張是 `k`，後面接來源字一字不差的（同版型、這段能用）。
     /// 樣板分不出來：同一個來源字背景不同時會分到不同樣板（10/30 第 6 段 8 張都是「翻攝 X／亞美尼亞國會變格鬥場」，分在 4 個樣板）。
     /// 只有一行（「翻攝 X」）的不同素材常常一模一樣，沒有來源字的看不出來源，都不輪播
@@ -414,6 +466,15 @@ pub struct SourceText {
 }
 
 impl SourceText {
+    fn empty() -> SourceText {
+        SourceText {
+            w: 0,
+            h: 0,
+            bits: Vec::new(),
+            block: (1, 1),
+        }
+    }
+
     fn from_image(img: &RgbImage, layout: Layout) -> SourceText {
         // 滿版的字約 26×30；雙框的字小一號
         let ((x0, y0, w, h), block) = if layout == Layout::Full {

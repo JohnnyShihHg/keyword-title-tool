@@ -124,7 +124,7 @@ pub fn autocut_status(state: State<'_, AutocutState>) -> AutocutStatus {
         .unwrap_or_default()
 }
 
-/// 手動重出某段（靜圖更新後）
+/// 手動重出某段（靜圖、壓 BAR 或手動遮罩更新後）：先喚醒監看重新載入與規劃，再送出最新 job
 #[tauri::command]
 pub fn autocut_render(
     app: AppHandle,
@@ -138,33 +138,32 @@ pub fn autocut_render(
         .clone()
         .filter(|s| s.running.load(Ordering::SeqCst))
         .ok_or("監看已停止，請先按「開始監看」")?;
-    let job = shared
+    let complete = shared
         .plan
         .lock()
         .unwrap()
         .iter()
         .find(|p| p.n == n)
-        .and_then(|p| p.job.clone())
-        .ok_or(format!("第 {n} 段還不完整，不能出片"))?;
+        .is_some_and(|p| p.job.is_some());
+    if !complete {
+        return Err(format!("第 {n} 段還不完整，不能出片"));
+    }
     if matches!(
         shared.renders.lock().unwrap().get(&n),
         Some(Render::Queued | Render::Rendering(_))
     ) {
         return Err(format!("第 {n} 段已經在出片佇列裡"));
     }
+    if shared.jobs.lock().unwrap().is_none() {
+        return Err("出片已停止".into());
+    }
     // 手動重出：串接也一定跟著重串（不然設定沒變時會沿用舊的串接成品）
     if let Some(cfg) = shared.config.lock().unwrap().as_ref() {
         let _ = std::fs::remove_file(chain_marker(cfg, n));
     }
     shared.renders.lock().unwrap().insert(n, Render::Queued);
-    shared
-        .jobs
-        .lock()
-        .unwrap()
-        .as_ref()
-        .ok_or("出片已停止")?
-        .send(Job::Segment(Box::new(job)))
-        .map_err(|e| e.to_string())?;
+    shared.pending_renders.lock().unwrap().insert(n);
+    shared.notify_wake();
     shared.publish(&app);
     Ok(())
 }
@@ -213,6 +212,7 @@ pub fn autocut_set_bars(app: AppHandle, state: State<'_, AutocutState>, n: usize
     } else {
         shared.bars.lock().unwrap().insert(n, bars);
     }
+    shared.notify_wake();
     shared.publish(&app);
 }
 
@@ -232,6 +232,7 @@ pub fn autocut_set_manual_masks(
     } else {
         shared.manual_masks.lock().unwrap().insert(n, masks);
     }
+    shared.notify_wake();
     shared.publish(&app);
 }
 
@@ -244,6 +245,7 @@ pub fn autocut_set_live(app: AppHandle, state: State<'_, AutocutState>, options:
         options.apply(cfg);
     }
     *shared.live.lock().unwrap() = Some(options);
+    shared.notify_wake();
     shared.publish(&app);
 }
 
@@ -259,6 +261,7 @@ pub fn autocut_set_options(
     };
     if let Some(v) = auto_render {
         shared.auto_render.store(v, Ordering::SeqCst);
+        shared.notify_wake();
     }
     if let Some(v) = make_all {
         shared.make_all.store(v, Ordering::SeqCst);
@@ -317,6 +320,7 @@ pub fn autocut_report(state: State<'_, AutocutState>) -> String {
 pub fn autocut_set_titles(state: State<'_, AutocutState>, text: String) {
     if let Some(s) = state.shared.lock().unwrap().as_ref() {
         *s.titles_text.lock().unwrap() = text;
+        s.notify_wake();
     }
 }
 

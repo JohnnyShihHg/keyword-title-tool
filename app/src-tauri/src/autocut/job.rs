@@ -4,6 +4,7 @@ use super::watcher::Watcher;
 use super::{file_mtime_secs, RenderJob};
 use crate::video::command;
 use keyword_title_core::autocut::plan::{self, MaskSeg, Segment};
+use keyword_title_core::autocut::stills::StillSet;
 use keyword_title_core::autocut::{bars, image, secs, Layout, FPS, LOGO_H, LOGO_W};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,21 +15,18 @@ impl Watcher {
         &mut self,
         seg: &Segment,
         masks: &[MaskSeg],
+        stills: &StillSet,
         files: &[(PathBuf, f64, f64)],
         ocr: &BTreeMap<usize, String>,
     ) -> RenderJob {
-        let masks: Vec<(MaskSeg, String, Layout)> = plan::rotate_masks(
-            &self.stills,
-            seg.n,
-            masks,
-            self.cfg.rotate_secs.unwrap_or(0.0),
-        )
-        .iter()
-        .map(|m| {
-            let s = &self.stills.stills[m.still];
-            (m.clone(), s.path.clone(), s.file_layout())
-        })
-        .collect();
+        let masks: Vec<(MaskSeg, String, Layout)> =
+            plan::rotate_masks(stills, seg.n, masks, self.cfg.rotate_secs.unwrap_or(0.0))
+                .iter()
+                .map(|m| {
+                    let s = &stills.stills[m.still];
+                    (m.clone(), s.path.clone(), s.file_layout())
+                })
+                .collect();
         // 指紋裡的位置寫成「檔名@檔內第幾格」：往前多讀一個檔時，同一判斷的指紋不變
         let at = |f: usize| anchor(files, f);
         let mut fingerprint = format!(

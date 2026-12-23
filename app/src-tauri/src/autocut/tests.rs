@@ -11,7 +11,7 @@ use super::mxf_cache::{cleanup_mxf_cache, is_cached_on_disk, master_files};
 use super::render::{has_dual_nvenc, overlay_crop_rgba, OverlayCrop};
 use super::replan::{master_final_settled, master_tail_nonprogram, should_check_all};
 use super::smart::{probe_stream, smart_render};
-use super::stills_share::{on_network, stills_add};
+use super::stills_share::{on_network, stills_add_files};
 use super::watcher::{
     clock_of, filter_ai_cache_from, is_output_name, since_clock, still_recording_error, wait_stable,
 };
@@ -124,7 +124,7 @@ mod unit_tests {
         std::fs::create_dir_all(&dl).unwrap();
         std::fs::create_dir_all(&stills).unwrap();
         std::fs::write(dl.join("靜幀導出01.jpg"), b"x").unwrap();
-        let out = stills_add(
+        let out = stills_add_files(
             stills.display().to_string(),
             3,
             vec![dl.join("靜幀導出01.jpg").display().to_string()],
@@ -942,5 +942,61 @@ mod local_ai_integration_tests {
         assert!(degraded.ocr_source_roi(&black, Layout::Full).is_err());
         assert!(degraded.extract_xfeat(&textured, Layout::Full).is_err());
         let _ = std::fs::remove_dir_all(&ort_only);
+    }
+
+    #[test]
+    fn manual_external_still_resolves_without_stills_dir_and_caches_layout() {
+        use super::super::replan::{resolve_manual_still_indices, same_path};
+        use keyword_title_core::autocut::stills::StillSet;
+
+        let dir = std::env::temp_dir().join(format!("kwt-ext-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img_path = dir.join("ext_gpt01.png");
+        let img = image::RgbImage::from_pixel(320, 180, image::Rgb([40, 80, 120]));
+        img.save(&img_path).unwrap();
+        let path_str = img_path.display().to_string();
+
+        let mut stills = StillSet::default();
+        let mut cache = HashMap::new();
+        let ids = resolve_manual_still_indices(&mut stills, &mut cache, &path_str)
+            .expect("外部圖片應能直接掛進手動遮罩清單");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(stills.stills[ids[0]].name, "ext_gpt01.png");
+        assert_eq!(stills.stills[ids[0]].layout, Layout::Full);
+        assert_eq!(stills.stills[ids[1]].layout, Layout::Dual);
+        assert_eq!(cache.len(), 1);
+
+        // 同一路徑（含斜線不同）再次查詢會直接命中已掛入的項目，不重複新增
+        let alt_slash = path_str.replace('\\', "/");
+        assert!(same_path(&path_str, &alt_slash));
+        let ids2 = resolve_manual_still_indices(&mut stills, &mut cache, &alt_slash).unwrap();
+        assert_eq!(ids2, ids);
+        assert_eq!(stills.stills.len(), 2);
+
+        // 不存在的檔案要回傳 Err（呼叫端不可退回亂挑別的靜圖）
+        let missing = dir.join("not_found.jpg").display().to_string();
+        assert!(resolve_manual_still_indices(&mut stills, &mut cache, &missing).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_wake_and_pending_renders_roundtrip() {
+        let shared = Shared::default();
+        assert!(!shared.take_wake());
+        assert!(!shared.has_pending_renders());
+
+        shared.notify_wake();
+        assert!(shared.take_wake());
+        assert!(!shared.take_wake(), "take_wake 應一次消費完畢");
+
+        shared.pending_renders.lock().unwrap().insert(1);
+        shared.pending_renders.lock().unwrap().insert(3);
+        assert!(shared.has_pending_renders());
+        let drained = shared.take_pending_renders();
+        assert!(drained.contains(&1) && drained.contains(&3) && drained.len() == 2);
+        assert!(!shared.has_pending_renders());
     }
 }

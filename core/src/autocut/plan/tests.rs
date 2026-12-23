@@ -1833,3 +1833,94 @@ fn manual_mask_rotates_chosen_same_layout_stills_without_source_labels() {
     assert!(report.contains("輪播：a.jpg"), "{report}");
     assert!(report.contains("輪播：d.jpg"), "{report}");
 }
+
+/// 手動遮罩選取靜圖資料夾外的圖片：掛進滿版＋小框雙版本後，滿版／雙框都直接用選的圖且蓋過原自動遮罩、不干擾原自動比對。
+#[test]
+fn external_manual_stills_override_auto_masks_in_both_layouts_and_rotate() {
+    let fps = FPS as usize;
+    let mut set = one_still_set();
+    let orig_count = set.stills.len();
+    let ext1 = set.push_manual_still_with_layout(
+        "ext01.jpg".into(),
+        r"\\server\share\ext01.jpg".into(),
+        Layout::Full,
+    );
+    let ext2 = set.push_manual_still_with_layout(
+        "ext02.jpg".into(),
+        r"\\server\share\ext02.jpg".into(),
+        Layout::Full,
+    );
+    assert_eq!(set.stills.len(), orig_count + 4);
+    assert_eq!(set.stills[ext1[0]].file_layout(), Layout::Full);
+    assert_eq!(set.stills[ext1[1]].file_layout(), Layout::Full);
+    assert_eq!(set.stills[ext1[1]].layout, Layout::Dual);
+
+    let chosen = vec![ext1[0], ext1[1], ext2[0], ext2[1]];
+    // 畫面 0..10s 滿版、10..20s 雙框，且自動遮罩（index 0）在整段都有高相似度 0.9
+    let mut frames: Vec<FrameInfo> = (0..20 * fps)
+        .map(|i| {
+            let mut f = frame(true);
+            f.layout = if i < 10 * fps {
+                Layout::Full
+            } else {
+                Layout::Dual
+            };
+            f.sims = vec![0.9]; // 不含外部圖索引，應安全回 0.0
+            f
+        })
+        .collect();
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let mut masks = vec![MaskSeg {
+        start: 0,
+        end: 20 * fps,
+        layout: Layout::Full,
+        still: 0,
+        by_label: false,
+        iou: 0.0,
+        ai: false,
+        note: None,
+        rotate_pool: Vec::new(),
+    }];
+
+    // 手動指定 4..16s 用外部圖 ext01 + ext02：滿版與雙框兩截都必須用外部圖，不可退回 index 0
+    let parts = manual_plan(&frames, &set, &seg, 4 * fps, 16 * fps, &chosen, &masks);
+    assert_eq!(parts.len(), 2);
+    for (s, e, k, guess) in parts {
+        let k = k.expect("應選到外部手動圖");
+        assert!(!guess);
+        assert!(chosen.contains(&k), "不可退回自動靜圖，got {k}");
+        let st = &set.stills[k];
+        let pool = manual_rotate_pool(&set, &chosen, st.layout);
+        assert_eq!(pool.len(), 2);
+        apply_manual_pool(&mut masks, s, e, k, st.layout, pool);
+    }
+
+    // 原 0..20s 自動遮罩被切剩頭 0..4s 與尾 16..20s，中間 4..10s 與 10..16s 改由外部兩張圖輪播
+    let summary: Vec<(usize, usize, usize, usize)> = masks
+        .iter()
+        .map(|m| (m.start / fps, m.end / fps, m.still, m.rotate_pool.len()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (0, 4, 0, 0),
+            (4, 10, ext1[0], 2),
+            (10, 16, ext1[1], 2),
+            (16, 20, 0, 0),
+        ]
+    );
+    // 旋轉展開後不會 panic，且 4..10s 會在 ext01 / ext02 間輪播
+    let rotated = rotate_masks(&set, 1, &masks, 3.0);
+    let ext_turns: Vec<&str> = rotated
+        .iter()
+        .filter(|m| m.start >= 4 * fps && m.end <= 10 * fps)
+        .map(|m| set.stills[m.still].name.as_str())
+        .collect();
+    assert_eq!(ext_turns, vec!["ext01.jpg", "ext02.jpg"]);
+    let _ = frames.pop();
+}

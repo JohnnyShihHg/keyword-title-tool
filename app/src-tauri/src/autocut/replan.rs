@@ -7,12 +7,13 @@ use super::mxf_cache::{is_master, master_files};
 use super::render::done_marker;
 use super::watcher::{clock_of, since_clock, Watcher};
 use super::{
-    now_ms, Job, PlanSeg, Render, StageInfo, AI_HOLD_MAX, AI_HOLD_RETRY_GAP, MANUAL_SKIPPED_STUDIO,
-    MASTER_SETTLE, MAX_LOOKBACK,
+    file_mtime_secs, now_ms, Job, PlanSeg, Render, StageInfo, AI_HOLD_MAX, AI_HOLD_RETRY_GAP,
+    MANUAL_SKIPPED_STUDIO, MASTER_SETTLE, MAX_LOOKBACK,
 };
 use keyword_title_core::autocut::plan::{self, MaskSeg, Segment};
 use keyword_title_core::autocut::seam::Seam;
-use keyword_title_core::autocut::{cache, secs, tc, FrameInfo, Layout, FPS, START_DELAY};
+use keyword_title_core::autocut::stills::{detect_layout, StillSet};
+use keyword_title_core::autocut::{cache, image, secs, tc, FrameInfo, Layout, FPS, START_DELAY};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -55,6 +56,57 @@ pub(super) fn should_check_all(
                     if fingerprint == &job.fingerprint
             )
         })
+}
+
+/// 路徑相等比對（Windows 不分大小寫且統一斜線，避免同檔因大小寫不同沒配到）
+pub(super) fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.replace('/', "\\")
+            .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    } else {
+        Path::new(a) == Path::new(b)
+    }
+}
+
+/// 載入並快取外部手動遮罩圖片的版型（不放進靜圖資料夾也能直接拿來遮，且不用重掃側錄）
+pub(super) fn resolve_manual_still_indices(
+    stills: &mut StillSet,
+    layout_cache: &mut HashMap<String, (u64, u64, Layout)>,
+    path: &str,
+) -> Result<Vec<usize>, String> {
+    let found: Vec<usize> = stills
+        .stills
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| same_path(&s.path, path))
+        .map(|(k, _)| k)
+        .collect();
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let p = Path::new(path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("找不到或讀不到 {path}：{e}"))?;
+    if !meta.is_file() {
+        return Err(format!("不是檔案：{path}"));
+    }
+    let stamp = (file_mtime_secs(p), meta.len());
+    let layout = match layout_cache.get(path) {
+        Some(&(m, l, lay)) if (m, l) == stamp => lay,
+        _ => {
+            let img = image::open(p)
+                .map_err(|e| format!("讀不到圖片 {path}：{e}"))?
+                .to_rgb8();
+            let lay = detect_layout(&img);
+            layout_cache.insert(path.to_string(), (stamp.0, stamp.1, lay));
+            lay
+        }
+    };
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string());
+    let pair = stills.push_manual_still_with_layout(name, path.to_string(), layout);
+    Ok(pair.to_vec())
 }
 
 impl Watcher {
@@ -463,27 +515,24 @@ impl Watcher {
             self.ai_hold_released.clear();
             self.ai_retry_at = None;
         }
+        let mut effective_stills = self.stills.clone();
         let mut manual_out: HashMap<usize, Vec<Vec<(f64, f64, String)>>> = HashMap::new();
         for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
             let specs = self.last_manual.get(&seg.n).cloned().unwrap_or_default();
             let mut per = Vec::new();
             for spec in &specs {
+                let wanted_paths = spec.paths();
                 let mut chosen = Vec::new();
-                for p in spec.paths() {
-                    let found: Vec<usize> = self
-                        .stills
-                        .stills
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| Path::new(&s.path) == Path::new(&p))
-                        .map(|(k, _)| k)
-                        .collect();
-                    match found.is_empty() {
-                        false => chosen.extend(found),
-                        true => log.push_str(&format!(
-                            "  ★ 第 {} 段手動遮罩：靜圖資料夾裡找不到 {p}，不用這張\n",
-                            seg.n
-                        )),
+                for p in &wanted_paths {
+                    match resolve_manual_still_indices(
+                        &mut effective_stills,
+                        &mut self.manual_still_layouts,
+                        p,
+                    ) {
+                        Ok(found) => chosen.extend(found),
+                        Err(e) => {
+                            log.push_str(&format!("  ★ 第 {} 段手動遮罩：{e}，不用這張\n", seg.n))
+                        }
                     }
                 }
                 let seg_end = seg.pieces.last().map(|p| p.1);
@@ -500,6 +549,24 @@ impl Watcher {
                     .collect();
                 let mut shown = Vec::new();
                 let mut ranges = clip_to_pieces(&seg.pieces, &ranges);
+                // 使用者明確指定了圖，但全部都讀不到時，不可默默退回自動亂挑靜圖資料夾的別張圖
+                if !wanted_paths.is_empty() && chosen.is_empty() {
+                    for (a, b) in ranges {
+                        log.push_str(&format!(
+                            "  ★ 第 {} 段手動遮罩：成品 {} – {} 指定的圖都讀不到，先不遮（請重新選圖）\n",
+                            seg.n,
+                            tc(out_time(&seg.pieces, a)),
+                            tc(out_time(&seg.pieces, b))
+                        ));
+                        shown.push((
+                            out_time(&seg.pieces, a),
+                            out_time(&seg.pieces, b),
+                            String::new(),
+                        ));
+                    }
+                    per.push(shown);
+                    continue;
+                }
                 if spec.skip_studio {
                     let studio = seg
                         .pieces
@@ -513,7 +580,13 @@ impl Watcher {
                     let mut keep: Vec<(usize, usize)> = Vec::new();
                     for (a, b) in ranges {
                         let shots = plan::manual_shots(&frames, a, b);
-                        let verdicts = self.ai_classify_shots(&files, &shots, studio, &chosen);
+                        let verdicts = self.ai_classify_shots(
+                            &files,
+                            &shots,
+                            studio,
+                            &effective_stills,
+                            &chosen,
+                        );
                         for ((s, e, l), (ext, why)) in shots.iter().zip(verdicts) {
                             let what = match ext {
                                 Some(true) => "遮（外部素材）",
@@ -550,7 +623,8 @@ impl Watcher {
                     ranges = keep;
                 }
                 for (a, b) in ranges {
-                    let parts = plan::manual_plan(&frames, &self.stills, seg, a, b, &chosen, masks);
+                    let parts =
+                        plan::manual_plan(&frames, &effective_stills, seg, a, b, &chosen, masks);
                     for &(s, e, k, _) in &parts {
                         if k.is_none() {
                             log.push_str(&format!(
@@ -570,13 +644,13 @@ impl Watcher {
                         .into_iter()
                         .filter_map(|(s, e, k, g)| Some((s, e, k?, g)))
                     {
-                        let st = &self.stills.stills[k];
-                        let pool = plan::manual_rotate_pool(&self.stills, &chosen, st.layout);
+                        let st = &effective_stills.stills[k];
+                        let pool = plan::manual_rotate_pool(&effective_stills, &chosen, st.layout);
                         let rotate_secs = self.cfg.rotate_secs.unwrap_or(0.0);
                         let rotating = pool.len() >= 2 && rotate_secs > 0.0;
                         let first_name = pool
                             .first()
-                            .map(|&i| self.stills.stills[i].name.as_str())
+                            .map(|&i| effective_stills.stills[i].name.as_str())
                             .unwrap_or(st.name.as_str());
                         plan::apply_manual_pool(masks, s, e, k, st.layout, pool.clone());
                         let warn = if guess {
@@ -644,7 +718,8 @@ impl Watcher {
             } else {
                 "recording"
             };
-            let job = (seg.complete() && wanted(n)).then(|| self.job(seg, masks, &files, &ocr));
+            let job = (seg.complete() && wanted(n))
+                .then(|| self.job(seg, masks, &effective_stills, &files, &ocr));
             let bars = job.as_ref().map_or_else(Vec::new, |j| {
                 j.bars
                     .iter()
@@ -671,13 +746,27 @@ impl Watcher {
                 manual: manual_out.remove(&n).unwrap_or_default(),
             });
         }
-        // 完整、還沒出過或判斷結果變了的段送出片（同一個指紋只自動重出一次）
+        // 完整、還沒出過或判斷結果變了的段送出片（同一個指紋只自動重出一次）；手動重出（pending_renders）一定用本次最新 job 送出
+        let forced_renders = self.shared.take_pending_renders();
         let mut to_send = Vec::new();
         let check_all;
         {
             let mut renders = self.shared.renders.lock().unwrap();
+            let mut dispatched_forced = HashSet::new();
             for p in &plan_segs {
-                let Some(job) = &p.job else { continue };
+                let forced = forced_renders.contains(&p.n);
+                let Some(job) = &p.job else {
+                    if forced && matches!(renders.get(&p.n), Some(Render::Queued)) {
+                        renders.remove(&p.n);
+                    }
+                    continue;
+                };
+                if forced {
+                    dispatched_forced.insert(p.n);
+                    renders.insert(p.n, Render::Queued);
+                    to_send.push(job.clone());
+                    continue;
+                }
                 if held_segs.contains(&p.n) {
                     continue;
                 }
@@ -710,6 +799,13 @@ impl Watcher {
                 renders.insert(p.n, Render::Queued);
                 to_send.push(job.clone());
             }
+            for n in forced_renders {
+                if !dispatched_forced.contains(&n)
+                    && matches!(renders.get(&n), Some(Render::Queued))
+                {
+                    renders.remove(&n);
+                }
+            }
             check_all = should_check_all(&plan_segs, &renders, to_send.is_empty());
         }
         let ns: Vec<usize> = plan_segs.iter().map(|p| p.n).collect();
@@ -738,8 +834,11 @@ impl Watcher {
             r.push_str(&format!("  第 {n} 段：{} 行標題\n", l.len()));
         }
         r.push_str(&log);
-        let mut segs_report =
-            plan::report_segments(&planned, &self.stills, self.cfg.rotate_secs.unwrap_or(0.0));
+        let mut segs_report = plan::report_segments(
+            &planned,
+            &effective_stills,
+            self.cfg.rotate_secs.unwrap_or(0.0),
+        );
         if let Some(n) = seeking {
             segs_report = segs_report.replace(
                 &format!("第 {n} 段（不完整，不輸出）"),

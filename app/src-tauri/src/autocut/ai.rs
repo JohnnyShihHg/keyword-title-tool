@@ -652,24 +652,25 @@ impl Watcher {
         files: &[(PathBuf, f64, f64)],
         shots: &[(usize, usize, Layout)],
         studio: Option<usize>,
+        stills: &StillSet,
         refs: &[usize],
     ) -> Vec<(Option<bool>, String)> {
-        let prior = parse_scene_priors(&self.ai_cache, &self.signature, &self.stills);
+        let prior = parse_scene_priors(&self.ai_cache, &self.signature, stills);
 
         let mut ref_names: Vec<&str> = refs
             .iter()
             .take(3)
-            .filter_map(|&k| self.stills.stills.get(k).map(|st| st.name.as_str()))
+            .filter_map(|&k| stills.stills.get(k).map(|st| st.name.as_str()))
             .collect();
         ref_names.sort_unstable();
         let ref_tag = ref_names.join(",");
         let mut all_ref_pairs: Vec<(&str, usize)> = refs
             .iter()
-            .filter_map(|&k| self.stills.stills.get(k).map(|st| (st.name.as_str(), k)))
+            .filter_map(|&k| stills.stills.get(k).map(|st| (st.name.as_str(), k)))
             .collect();
         all_ref_pairs.sort_unstable_by_key(|&(name, _)| name);
         let all_ref_indices: Vec<usize> = all_ref_pairs.iter().map(|&(_, k)| k).collect();
-        let shot_sig8 = local_sig8(&self.signature, &self.stills, &all_ref_indices);
+        let shot_sig8 = local_sig8(&self.signature, stills, &all_ref_indices);
 
         let key = |&(s, e, l): &(usize, usize, Layout)| format!("{s}|{e}|Shot|{l:?}|v2|{ref_tag}");
         let local_key = |&(s, e, l): &(usize, usize, Layout)| {
@@ -766,7 +767,7 @@ impl Watcher {
                             };
                             if local_match_refs(
                                 local,
-                                &self.stills,
+                                stills,
                                 &mut self.still_ai_cache,
                                 img,
                                 layout,
@@ -813,7 +814,7 @@ impl Watcher {
                         .iter()
                         .take(3)
                         .filter_map(|&k| {
-                            let st = &self.stills.stills[k];
+                            let st = &stills.stills[k];
                             gemini::still_for_layout(st, st.layout == Layout::Dual).ok()
                         })
                         .collect();
@@ -919,7 +920,7 @@ impl Watcher {
                         };
                         if let Some((_, text)) = local_match_refs(
                             local,
-                            &self.stills,
+                            stills,
                             &mut self.still_ai_cache,
                             img,
                             layout,
@@ -957,7 +958,7 @@ impl Watcher {
                     let mut ks: Vec<usize> = refs
                         .iter()
                         .copied()
-                        .filter(|&k| self.stills.stills[k].layout == layout)
+                        .filter(|&k| stills.stills[k].layout == layout)
                         .collect();
                     if ks.is_empty() {
                         ks = refs.to_vec();
@@ -965,9 +966,7 @@ impl Watcher {
                     let rimgs: Vec<Vec<u8>> = ks
                         .iter()
                         .take(2)
-                        .filter_map(|&k| {
-                            gemini::still_for_layout(&self.stills.stills[k], dual).ok()
-                        })
+                        .filter_map(|&k| gemini::still_for_layout(&stills.stills[k], dual).ok())
                         .collect();
                     if rimgs.is_empty() {
                         continue;
