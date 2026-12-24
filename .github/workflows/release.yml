@@ -39,6 +39,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: app/src-tauri
+          # 打包工具鎖在 2.11.5：2.12.0 起安裝檔改用 Restart Manager 查「舊版還在不在」，只查一次不等待，
+          # 自動更新時會誤報「權限不足，無法關閉」（tauri-apps/tauri#16277）。等官方修好再換新版。
+          tauriScript: npx --yes @tauri-apps/cli@2.11.5
           tagName: ${{ github.ref_name }}
           releaseName: 關鍵標題整理工具 ${{ github.ref_name }}
           # 標籤指向的 commit 訊息當更新說明，App 的更新提示會顯示第一行。發布後也可以直接在 GitHub 上改。
