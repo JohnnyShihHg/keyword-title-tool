@@ -11,7 +11,7 @@ pub fn parse_progress_line(line: &str) -> Option<f64> {
         .strip_prefix("out_time_us=")
         .or_else(|| line.strip_prefix("out_time_ms="))?;
     let us: i64 = value.trim().parse().ok()?;
-    (us >= 0).then(|| us as f64 / 1_000_000.0)
+    (us >= 0).then_some(us as f64 / 1_000_000.0)
 }
 
 /// ffprobe 讀到的影片資訊。
@@ -133,7 +133,7 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
 pub(crate) fn parse_rational(s: &str) -> Option<f64> {
     let (n, d) = s.split_once('/').unwrap_or((s, "1"));
     let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
-    (d > 0.0 && n > 0.0).then(|| n / d)
+    (d > 0.0 && n > 0.0).then_some(n / d)
 }
 
 /// 時間軸總覽縮圖預設高度（像素）：軌道高度約 70px，90px 兼顧高 DPI 清晰度與解碼速度
