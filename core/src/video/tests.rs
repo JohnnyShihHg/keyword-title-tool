@@ -653,3 +653,70 @@ fn pick_best_promo_optimizes_for_30fps_and_2997fps_inputs() {
     assert_eq!(pick_best_promo(&p_30.path, &two, None, ""), Some(&p_30));
     assert_eq!(pick_best_promo(&p_orig.path, &two, None, ""), Some(&p_orig));
 }
+
+#[test]
+fn copy_mode_rejects_non_h264_non_yuv420p_and_non_smart_fps() {
+    let mut hevc = clip("a.mp4", 60.0);
+    hevc.signature = Some("hevc|Main|1920x1080|yuv420p|30000/1001|aac|48000|2".into());
+    let mut hevc_b = hevc.clone();
+    hevc_b.join = Join::Cut;
+    assert!(!can_copy_video(&spec(vec![hevc, hevc_b])));
+
+    let mut yuv444 = clip("a.mp4", 60.0);
+    yuv444.signature = Some("h264|High|1920x1080|yuv444p|30000/1001|aac|48000|2".into());
+    let mut yuv444_b = yuv444.clone();
+    yuv444_b.join = Join::Cut;
+    assert!(!can_copy_video(&spec(vec![yuv444, yuv444_b])));
+
+    let mut fps60 = clip("a.mp4", 60.0);
+    fps60.signature = Some("h264|Main|1920x1080|yuv420p|60000/1001|aac|48000|2".into());
+    let mut fps60_b = fps60.clone();
+    fps60_b.join = Join::Cut;
+    assert!(!can_copy_video(&spec(vec![fps60, fps60_b])));
+}
+
+#[test]
+fn build_render_args_enforces_1080p_bt709_main_bf0_and_fps() {
+    let mut s = spec(vec![clip("a.mp4", 60.0)]);
+    s.encoder = Encoder::Nvenc;
+    let args = build_render_args(&s).unwrap();
+    let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+    assert!(graph.contains("scale=1920:1080:force_original_aspect_ratio=decrease"));
+    assert!(graph.contains("setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"));
+    for pair in [
+        ["-c:v", "h264_nvenc"],
+        ["-b:v", "12M"],
+        ["-profile:v", "main"],
+        ["-bf", "0"],
+        ["-r", "30000/1001"],
+        ["-colorspace", "bt709"],
+        ["-color_primaries", "bt709"],
+        ["-color_trc", "bt709"],
+        ["-color_range", "tv"],
+    ] {
+        assert!(args.windows(2).any(|w| w == pair), "missing {pair:?} in {args:?}");
+    }
+
+    s.encoder = Encoder::X264;
+    let xargs = build_render_args(&s).unwrap();
+    for pair in [
+        ["-c:v", "libx264"],
+        ["-profile:v", "main"],
+        ["-bf", "0"],
+        ["-r", "30000/1001"],
+        ["-colorspace", "bt709"],
+        ["-color_primaries", "bt709"],
+        ["-color_trc", "bt709"],
+        ["-color_range", "tv"],
+    ] {
+        assert!(xargs.windows(2).any(|w| w == pair), "missing {pair:?} in {xargs:?}");
+    }
+}
+
+#[test]
+fn copy_args_uses_copyts_when_no_gain() {
+    let mut promo = clip("promo45.mp4", 45.0);
+    promo.join = Join::Cut;
+    let args = build_copy_args(&spec(vec![clip("main.mp4", 60.0), promo]), "list.txt");
+    assert!(args.contains(&"-copyts".to_string()), "{args:?}");
+}

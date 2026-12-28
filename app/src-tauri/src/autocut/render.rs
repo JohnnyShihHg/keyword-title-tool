@@ -33,31 +33,55 @@ pub(super) fn preferred_audio_codec() -> &'static str {
 
 /// 各段成品的顯示卡編碼參數（p2 實測在 Pascal P2000/P5000 上比 p5 快約 1.8 倍且 12M 畫質一致）。
 /// 聰明輸出重編的小段也用這組，檔頭（SPS／PPS）才會一模一樣、接得起來
-pub(super) const SEG_NVENC: [&str; 10] = [
+pub(super) const SEG_NVENC: [&str; 22] = [
     "-c:v",
     "h264_nvenc",
     "-preset",
     "p2",
     "-b:v",
     "12M",
+    "-profile:v",
+    "main",
+    "-bf",
+    "0",
     "-pix_fmt",
     "yuv420p",
     "-r",
     "30000/1001",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-color_range",
+    "tv",
 ];
 
-/// NVENC 不可用時退回的 CPU 編碼參數（與 SEG_NVENC 維持相同幀率與像素格式）
-pub(super) const X264_SEG_ARGS: [&str; 10] = [
+/// NVENC 不可用時退回的 CPU 編碼參數（與 SEG_NVENC 維持相同幀率、色彩標註與像素格式）
+pub(super) const X264_SEG_ARGS: [&str; 22] = [
     "-c:v",
     "libx264",
     "-preset",
     "veryfast",
     "-crf",
     "20",
+    "-profile:v",
+    "main",
+    "-bf",
+    "0",
     "-pix_fmt",
     "yuv420p",
     "-r",
     "30000/1001",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-color_range",
+    "tv",
 ];
 
 fn marker_path(job: &RenderJob) -> PathBuf {
@@ -469,8 +493,8 @@ fn render_segment(
     let mut g = pre;
     g.extend([
         format!("{cat}concat=n={n_in}:v=1:a=1[vc][ac]"),
-        // 去交錯後統一成 TV 範圍 bt709 yuv420p：避免 JPEG 靜圖讓 FFmpeg 走 RGB→yuvj420p（拖慢 3 倍並破壞全集直拷）
-        "[vc]bwdif=mode=send_frame:parity=tff,setsar=1,format=yuv420p,setparams=colorspace=bt709:range=tv[v0]".to_string(),
+        // 去交錯後統一成 1920x1080 TV 範圍 bt709 yuv420p：避免非 1080p 來源或 JPEG 靜圖破壞全集直拷
+        format!("[vc]bwdif=mode=send_frame:parity=tff,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[v0]"),
     ]);
     let mut cur = "v0".to_string();
     let mut still_groups: Vec<(&String, Layout, Layout, Vec<&MaskSeg>)> = Vec::new();
@@ -639,6 +663,8 @@ fn render_segment(
                     "192k",
                     "-ar",
                     "48000",
+                    "-ac",
+                    "2",
                     "-movflags",
                     "+faststart",
                     "-progress",
@@ -767,7 +793,7 @@ fn render_segment_window(
     };
     let mut g = vec![
         format!("{cat}concat=n={n_in}:v=1:a=0[vc]"),
-        "[vc]bwdif=mode=send_frame:parity=tff,setsar=1,format=yuv420p,setparams=colorspace=bt709:range=tv[v0]".to_string(),
+        format!("[vc]bwdif=mode=send_frame:parity=tff,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[v0]"),
     ];
     let mut cur = "v0".to_string();
     let mut still_groups: Vec<(&String, Layout, Layout, Vec<(f64, f64)>)> = Vec::new();
@@ -1054,10 +1080,10 @@ fn try_smart_mask_render(
 
     let mut nvenc_args = smart_nvenc_args(&info, smart_render::SMART_FPS_NTSC);
     let x264_args = smart_x264_args(&info, smart_render::SMART_FPS_NTSC);
-    let mut vlist = String::new();
+    let mut entries: Vec<smart_render::ListEntry> = Vec::with_capacity(parts.len());
     let (mut copy_frames, mut reenc_frames) = (0u64, 0u64);
     for (idx, part) in parts.iter().enumerate() {
-        let slice_path = match *part {
+        let (slice_path, slice_frames, slice_start) = match *part {
             PatchPart::Copy { from, to } => {
                 let p = patch_dir.join(format!("s_{idx}.mp4"));
                 let got = probe_stream(ffprobe, &p.display().to_string())?;
@@ -1069,7 +1095,7 @@ fn try_smart_mask_render(
                     ));
                 }
                 copy_frames += to - from;
-                p
+                (p, to - from, got.start)
             }
             PatchPart::Reencode { from, to } => {
                 let p = patch_dir.join(format!("r_{idx}.mp4"));
@@ -1100,15 +1126,14 @@ fn try_smart_mask_render(
                     ));
                 }
                 reenc_frames += to - from;
-                p
+                (p, to - from, got.start)
             }
         };
-        let escaped = slice_path
-            .display()
-            .to_string()
-            .replace('\\', "/")
-            .replace('\'', "'\\''");
-        vlist.push_str(&format!("file '{escaped}'\n"));
+        entries.push(smart_render::ListEntry {
+            path: slice_path.display().to_string(),
+            frames: slice_frames,
+            start: slice_start,
+        });
         shared.renders.lock().unwrap().insert(
             job.n,
             Render::Rendering(0.4 + 0.45 * ((idx + 1) as f64 / parts.len() as f64)),
@@ -1117,11 +1142,16 @@ fn try_smart_mask_render(
     }
 
     let list_path = patch_dir.join("vlist.txt");
-    std::fs::write(&list_path, vlist).map_err(|e| e.to_string())?;
+    std::fs::write(
+        &list_path,
+        smart_render::concat_list(&entries, smart_render::SMART_FPS_NTSC),
+    )
+    .map_err(|e| e.to_string())?;
     let tmp = job.out.with_extension("part.mp4");
     let mux_args = vec![
         "-hide_banner".into(),
         "-y".into(),
+        "-copyts".into(),
         "-loglevel".into(),
         "error".into(),
         "-f".into(),

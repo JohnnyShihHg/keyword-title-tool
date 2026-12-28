@@ -149,6 +149,18 @@ impl SmartCancel {
     }
 }
 
+/// 探測各段串流並檢查是否能安全走無損直拷串接（回傳含精確 `inpoint`／`duration` 的清單項目與標準幀率）。
+pub(crate) fn fast_copy_plan(
+    ffprobe: &Path,
+    spec: &RenderSpec,
+) -> Option<(Vec<smart_render::ListEntry>, String)> {
+    let mut infos = Vec::with_capacity(spec.clips.len());
+    for clip in &spec.clips {
+        infos.push(probe_stream(ffprobe, &clip.path).ok()?);
+    }
+    smart_render::fast_copy_entries(spec, &infos)
+}
+
 /// 給影片頁（video）共用的聰明輸出：有閃白或結尾裁切時只重編接點附近，其餘畫面直接複製。
 /// Ok(Some(fps)) 表示成功（回傳實際採用的幀率分數，如 `30/1` 或 `30000/1001`）；Ok(None) 表示不適用，由呼叫端退回整支重編。
 pub(crate) fn smart_render_video(

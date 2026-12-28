@@ -771,3 +771,90 @@ fn run_compatibility_checks_b_frames_profile_and_fps() {
         SMART_FPS_30
     ));
 }
+
+#[test]
+fn fast_copy_entries_requires_matching_extradata_bframes_color_and_size() {
+    let mut c2 = clip("b.mp4", 600, Join::Cut);
+    c2.signature = None;
+    let s = spec(vec![clip("a.mp4", 1000, Join::Cut), c2]);
+    let base = StreamInfo {
+        codec: "h264".into(),
+        profile: "Main".into(),
+        level: 40,
+        width: 1920,
+        height: 1080,
+        pix_fmt: "yuv420p".into(),
+        frame_rate: "30000/1001".into(),
+        time_base: "1/30000".into(),
+        frames: 1000,
+        start: 0.0,
+        has_b_frames: 0,
+        extradata_hash: "MD5:abc".into(),
+        color_space: "bt709".into(),
+        color_range: "tv".into(),
+        encoder: "h264_nvenc".into(),
+    };
+    let ok2 = StreamInfo {
+        frames: 600,
+        start: 0.0,
+        ..base.clone()
+    };
+    let (entries, fps) = fast_copy_entries(&s, &[base.clone(), ok2.clone()]).unwrap();
+    assert_eq!(fps, "30000/1001");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].frames, 1000);
+    assert_eq!(entries[1].frames, 600);
+
+    // extradata_hash 不一致 → 拒絕無損直拷
+    assert!(fast_copy_entries(
+        &s,
+        &[
+            base.clone(),
+            StreamInfo {
+                extradata_hash: "MD5:def".into(),
+                ..ok2.clone()
+            }
+        ]
+    )
+    .is_none());
+
+    // B-frame 深度不一致 → 拒絕
+    assert!(fast_copy_entries(
+        &s,
+        &[
+            base.clone(),
+            StreamInfo {
+                has_b_frames: 2,
+                ..ok2.clone()
+            }
+        ]
+    )
+    .is_none());
+
+    // 色彩空間不一致 → 拒絕
+    assert!(fast_copy_entries(
+        &s,
+        &[
+            base.clone(),
+            StreamInfo {
+                color_space: "unknown".into(),
+                ..ok2.clone()
+            }
+        ]
+    )
+    .is_none());
+
+    // 非 1920x1080 → 拒絕
+    assert!(fast_copy_entries(
+        &s,
+        &[
+            base.clone(),
+            StreamInfo {
+                width: 1280,
+                height: 720,
+                ..ok2
+            }
+        ]
+    )
+    .is_none());
+}

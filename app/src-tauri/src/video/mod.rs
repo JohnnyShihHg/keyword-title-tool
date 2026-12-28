@@ -856,10 +856,16 @@ pub async fn render_video(
     state: State<'_, VideoState>,
     mut spec: RenderSpec,
 ) -> Result<RenderResult, String> {
+    if spec.width == 0 {
+        spec.width = 1920;
+    }
+    if spec.height == 0 {
+        spec.height = 1080;
+    }
     let ffmpeg = require_tool(&app, FFMPEG)?;
     let ffprobe = find_tool(&app, FFPROBE);
-    let fast = video::can_copy_video(&spec);
-    if !fast {
+    let can_fast_sig = video::can_copy_video(&spec);
+    if !can_fast_sig {
         spec.fps = video::resolve_output_fps(&spec);
     }
     let total = video::output_duration(&spec);
@@ -886,7 +892,20 @@ pub async fn render_video(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = RunningGuard(running);
 
-        // 有閃白或結尾裁切時優先走聰明直拷（只重編閃白／尾巴附近，其餘畫面直接複製；不適用或失敗則退回整支重編）
+        let fast_plan = if can_fast_sig {
+            match ffprobe.as_deref() {
+                Some(fp) => crate::autocut::fast_copy_plan(fp, &spec),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let fast = can_fast_sig && (ffprobe.is_none() || fast_plan.is_some());
+        if !fast && can_fast_sig {
+            spec.fps = video::resolve_output_fps(&spec);
+        }
+
+        // 有閃白、結尾裁切或快速模式檔頭不完全一致時優先走聰明直拷（只重編接點附近，其餘畫面直接複製；不適用或失敗則退回整支重編）
         if !fast {
             if let Some(ffprobe) = ffprobe.as_deref() {
                 let handle = Arc::new(crate::autocut::SmartCancel::new());
@@ -964,16 +983,24 @@ pub async fn render_video(
 
         if fast {
             let list = cache_dir.join("concat.txt");
-            std::fs::write(&list, video::concat_list(&spec)).map_err(|e| e.to_string())?;
+            let (list_body, fast_fps) = if let Some((entries, copy_fps)) = fast_plan {
+                (
+                    keyword_title_core::smart_render::concat_list(&entries, &copy_fps),
+                    video::pretty_fps(&copy_fps),
+                )
+            } else {
+                let fps = spec
+                    .clips
+                    .first()
+                    .and_then(|c| c.signature.as_deref())
+                    .and_then(|sig| sig.split('|').nth(4))
+                    .map(video::pretty_fps)
+                    .unwrap_or_else(|| video::pretty_fps(&spec.fps));
+                (video::concat_list(&spec), fps)
+            };
+            std::fs::write(&list, list_body).map_err(|e| e.to_string())?;
             let args = video::build_copy_args(&spec, &list.display().to_string());
             run_once(&args)?;
-            let fast_fps = spec
-                .clips
-                .first()
-                .and_then(|c| c.signature.as_deref())
-                .and_then(|sig| sig.split('|').nth(4))
-                .map(video::pretty_fps)
-                .unwrap_or_else(|| video::pretty_fps(&spec.fps));
             return Ok(RenderResult {
                 output,
                 fast: true,

@@ -1,15 +1,15 @@
 //! 單段串接（YT／promo）與全集合成（promo＋閃白或無損直拷）。
 
-use super::render::{run_ffmpeg, run_with_fallback, SEG_NVENC, X264_SEG_ARGS};
-use super::smart::smart_render;
+use super::render::{preferred_audio_codec, run_ffmpeg, run_with_fallback};
+use super::smart::{fast_copy_plan, probe_stream, smart_nvenc_args, smart_render, smart_x264_args};
 use super::{
     file_mtime_secs, finish_temp_render, marker_matches, AutocutConfig, Chain, Done, Render, Shared,
 };
 use crate::video::{command, probe_sync};
 use keyword_title_core::autocut::{tc, H, W};
+use keyword_title_core::smart_render;
 use keyword_title_core::video::{self, Clip, Encoder, Join, RenderSpec};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
@@ -206,7 +206,22 @@ fn promo_like(
     let Some(want) = seg.signature.as_deref() else {
         return Ok(src.to_string());
     };
-    if want == info.copy_signature {
+    let seg_stream = probe_stream(ffprobe, &seg.path).ok();
+    let stream_matches_seg =
+        |promo_path: &str, seg_st: Option<&smart_render::StreamInfo>| -> bool {
+            let Some(s) = seg_st else {
+                return true;
+            };
+            let Ok(p) = probe_stream(ffprobe, promo_path) else {
+                return false;
+            };
+            !s.extradata_hash.is_empty()
+                && p.extradata_hash == s.extradata_hash
+                && p.has_b_frames == s.has_b_frames
+                && p.color_space == s.color_space
+                && p.color_range == s.color_range
+        };
+    if want == info.copy_signature && stream_matches_seg(src, seg_stream.as_ref()) {
         return Ok(src.to_string());
     }
     let spec_of = |p: &Path| {
@@ -214,37 +229,60 @@ fn promo_like(
             .map(|i| i.copy_signature)
             .unwrap_or_default()
     };
+    let target_stream = seg_stream.clone().unwrap_or_else(|| {
+        let profile = want.split('|').nth(1).unwrap_or("Main").to_string();
+        smart_render::StreamInfo {
+            codec: "h264".into(),
+            profile,
+            width: W,
+            height: H,
+            pix_fmt: "yuv420p".into(),
+            frame_rate: smart_render::SMART_FPS_NTSC.into(),
+            color_space: "bt709".into(),
+            color_range: "tv".into(),
+            has_b_frames: 0,
+            ..Default::default()
+        }
+    });
+    let cs_tag = if target_stream.color_space.is_empty() {
+        "none"
+    } else {
+        target_stream.color_space.as_str()
+    };
     let dst = Path::new(&cfg.output_dir).join(".autocut").join(format!(
-        "promo{secs}-{}.mp4",
-        want.bytes().map(u64::from).sum::<u64>()
+        "promo{secs}-v2-{}-bf{}-{cs_tag}.mp4",
+        want.bytes().map(u64::from).sum::<u64>(),
+        target_stream.has_b_frames
     ));
     let tag = dst.with_extension("src.txt");
     let mtime = file_mtime_secs(Path::new(src));
     let stamp = format!("{src}\n{mtime}");
+    let dst_str = dst.display().to_string();
     if marker_matches(&dst, &tag, &stamp) {
         let got = spec_of(&dst);
-        if got == want {
-            return Ok(dst.display().to_string());
+        if got == want && stream_matches_seg(&dst_str, seg_stream.as_ref()) {
+            return Ok(dst_str);
         }
         shared.log(
             app,
-            format!("之前轉好的 promo {secs} 秒規格跟正片不同（{got} ≠ {want}），重轉"),
+            format!("之前轉好的 promo {secs} 秒規格跟正片不同（{got} ≠ {want} 或檔頭不符），重轉"),
         );
     }
-    let profile = match want.split('|').nth(1) {
-        Some("Main") => Some("main"),
-        Some("High") => Some("high"),
-        Some("Baseline" | "Constrained Baseline") => Some("baseline"),
-        _ => None,
-    };
-    let profile_args: Vec<&str> = profile.map_or(Vec::new(), |p| vec!["-profile:v", p]);
     let tmp = dst.with_extension("part.mp4");
+    let vf = if target_stream.color_space == "bt709" {
+        "scale=1920:1080:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30000/1001,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+    } else {
+        "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30000/1001,format=yuv420p"
+    };
     let base: Vec<String> = [
-        "-hide_banner", "-y", "-loglevel", "error", "-i", src,
-        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30000/1001,format=yuv420p,setparams=colorspace=bt709:range=tv",
+        "-hide_banner", "-y", "-loglevel", "error", "-i", src, "-vf", vf,
     ]
     .map(String::from)
     .to_vec();
+    let nvenc_vec = smart_nvenc_args(&target_stream, smart_render::SMART_FPS_NTSC);
+    let x264_vec = smart_x264_args(&target_stream, smart_render::SMART_FPS_NTSC);
+    let nvenc_refs: Vec<&str> = nvenc_vec.iter().map(String::as_str).collect();
+    let x264_refs: Vec<&str> = x264_vec.iter().map(String::as_str).collect();
     let tail_for = |audio_codec: &str| -> Vec<String> {
         [
             "-c:a",
@@ -270,12 +308,11 @@ fn promo_like(
         || {
             run_with_fallback(
                 shared,
-                &SEG_NVENC[..8],
-                &X264_SEG_ARGS[..8],
+                &nvenc_refs,
+                &x264_refs,
                 |enc, audio_codec| {
                     let mut a = base.clone();
                     a.extend(enc.iter().map(|s| s.to_string()));
-                    a.extend(profile_args.iter().map(|s| s.to_string()));
                     a.extend(tail_for(audio_codec));
                     a.push(tmp.display().to_string());
                     run_ffmpeg(shared, ffmpeg, &a, info.duration, false, &mut |_| {})
@@ -301,12 +338,13 @@ fn promo_like(
         return Ok(src.to_string());
     }
     let got = spec_of(&tmp);
-    if got != want {
+    let tmp_str = tmp.display().to_string();
+    if got != want || !stream_matches_seg(&tmp_str, seg_stream.as_ref()) {
         let _ = std::fs::remove_file(&tmp);
         shared.log(
             app,
             format!(
-                "★ promo {secs} 秒轉完規格還是跟正片不同（{got} ≠ {want}），這段串接改成整段重新編碼（比較慢）"
+                "★ promo {secs} 秒轉完規格還是跟正片不同（{got} ≠ {want} 或檔頭不符），這段串接改成整段重新編碼（比較慢）"
             ),
         );
         return Ok(src.to_string());
@@ -318,7 +356,7 @@ fn promo_like(
             format!("★ promo {secs} 秒的轉檔紀錄寫不進去（下次會再轉一次）：{e}"),
         );
     }
-    Ok(dst.display().to_string())
+    Ok(dst_str)
 }
 
 fn render_chain(
@@ -413,17 +451,20 @@ fn render_spec(
         shared.publish(app);
     };
     if video::can_copy_video(&spec) {
-        std::fs::write(list, video::concat_list(&spec)).map_err(|e| e.to_string())?;
-        let r = run_ffmpeg(
-            shared,
-            ffmpeg,
-            &video::build_copy_args(&spec, &list.display().to_string()),
-            total,
-            is_all,
-            &mut progress,
-        );
-        let _ = std::fs::remove_file(list);
-        return r;
+        if let Some((entries, copy_fps)) = fast_copy_plan(ffprobe, &spec) {
+            std::fs::write(list, smart_render::concat_list(&entries, &copy_fps))
+                .map_err(|e| e.to_string())?;
+            let r = run_ffmpeg(
+                shared,
+                ffmpeg,
+                &video::build_copy_args(&spec, &list.display().to_string()),
+                total,
+                is_all,
+                &mut progress,
+            );
+            let _ = std::fs::remove_file(list);
+            return r;
+        }
     }
     let work = list.with_extension("smart");
     let smart = smart_render(
@@ -452,14 +493,22 @@ fn render_spec(
             progress(0.0);
         }
     }
-    match run_ffmpeg(
-        shared,
-        ffmpeg,
-        &video::build_render_args(&spec)?,
-        total,
-        is_all,
-        &mut progress,
-    ) {
+    let run_full = |s: &RenderSpec, progress: &mut dyn FnMut(f64)| -> Result<(), String> {
+        let ac = preferred_audio_codec();
+        let args = video::build_render_args_with_audio(s, ac)?;
+        match run_ffmpeg(shared, ffmpeg, &args, total, is_all, progress) {
+            Err(e)
+                if ac != "aac"
+                    && !shared.stopped()
+                    && !shared.all_cancel.load(Ordering::SeqCst) =>
+            {
+                let fallback = video::build_render_args(s)?;
+                run_ffmpeg(shared, ffmpeg, &fallback, total, is_all, progress).map_err(|_| e)
+            }
+            r => r,
+        }
+    };
+    match run_full(&spec, &mut progress) {
         // 使用者按停止砍掉的不是編碼失敗，不改用 CPU 重跑
         Err(e)
             if spec.encoder != Encoder::X264
@@ -475,14 +524,7 @@ fn render_spec(
                 ),
             );
             spec.encoder = Encoder::X264;
-            run_ffmpeg(
-                shared,
-                ffmpeg,
-                &video::build_render_args(&spec)?,
-                total,
-                is_all,
-                &mut progress,
-            )
+            run_full(&spec, &mut progress)
         }
         r => r,
     }
@@ -543,7 +585,7 @@ pub(super) fn maybe_concat_all(
         )
     } else {
         shared.stage(app, "合成全集（直接接，不重新編碼）", || {
-            concat_all(ffmpeg, ffprobe, &clips, &out)
+            concat_all(app, shared, ffmpeg, ffprobe, cfg, &clips, &out)
         })
     };
     *shared.all_progress.lock().unwrap() = None;
@@ -697,50 +739,57 @@ pub(super) fn verify_length(ffprobe: &Path, out: &Path, expected: f64) -> Result
 }
 
 fn concat_all(
+    app: &AppHandle,
+    shared: &Arc<Shared>,
     ffmpeg: &Path,
     ffprobe: &Path,
+    cfg: &AutocutConfig,
     segs: &[(usize, PathBuf)],
     out: &Path,
 ) -> Result<Vec<(usize, f64)>, String> {
-    let mut chapters = Vec::new();
-    let mut at = 0.0;
+    let mut clips = Vec::with_capacity(segs.len());
+    let mut seg_at = Vec::with_capacity(segs.len());
     for (n, p) in segs {
-        chapters.push((*n, at));
-        at += probe_sync(ffprobe, &p.display().to_string())?.duration;
+        seg_at.push((*n, clips.len()));
+        clips.push(clip_of(
+            ffprobe,
+            &p.display().to_string(),
+            &format!("第 {n} 段"),
+            Join::Cut,
+            None,
+            None,
+        )?);
     }
-    let clips: Vec<&PathBuf> = segs.iter().map(|(_, p)| p).collect();
-    let list = out.with_extension("list.txt");
-    let body: String = std::iter::once("ffconcat version 1.0".to_string())
-        .chain(
-            clips
-                .iter()
-                .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''"))),
-        )
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&list, body).map_err(|e| e.to_string())?;
-    let o = command(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-        ])
-        .arg(&list)
-        .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(out)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&list);
-    if o.status.success() {
-        Ok(chapters)
-    } else {
-        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
-    }
+    let tmp = out.with_extension("part.mp4");
+    *shared.all_progress.lock().unwrap() = Some(0.0);
+    let spec = RenderSpec {
+        clips,
+        transition: cfg.transition,
+        width: W,
+        height: H,
+        fps: "30000/1001".into(),
+        encoder: cfg.encoder.unwrap_or(Encoder::X264),
+        output: tmp.display().to_string(),
+    };
+    let (places, _) = video::plan(&spec);
+    let chapters = seg_at
+        .iter()
+        .map(|&(n, k)| (n, places[k].visible_at))
+        .collect();
+    let list = Path::new(&cfg.output_dir)
+        .join(".autocut")
+        .join("全集.list.txt");
+    let r = render_spec(
+        app,
+        shared,
+        (ffmpeg, ffprobe),
+        spec,
+        &list,
+        true,
+        &mut |p| {
+            *shared.all_progress.lock().unwrap() = Some(p);
+        },
+    );
+    finish_temp_render(&tmp, out, r)?;
+    Ok(chapters)
 }

@@ -686,6 +686,47 @@ pub fn pick_reference(spec: &RenderSpec, infos: &[StreamInfo]) -> Option<(Stream
     Some((infos[best.first_idx].clone(), best.fps.to_string()))
 }
 
+/// 檢查所有素材是否可安全走無損直拷串接（全部未裁切、H.264 1080p/指定解析度、yuv420p、標準幀率，
+/// 且 `extradata_hash`、`has_b_frames`、`color_space`、`color_range` 完全一致）。
+/// 回傳寫入 `ffconcat` 清單所需的逐格精確項目與標準幀率。
+pub fn fast_copy_entries(
+    spec: &RenderSpec,
+    infos: &[StreamInfo],
+) -> Option<(Vec<ListEntry>, String)> {
+    if spec.clips.is_empty() || infos.len() != spec.clips.len() {
+        return None;
+    }
+    let reference = &infos[0];
+    let fps = canonical_smart_fps(&reference.frame_rate)?;
+    if reference.extradata_hash.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(spec.clips.len());
+    for (clip, info) in spec.clips.iter().zip(infos) {
+        if clip.is_trimmed()
+            || info.codec != "h264"
+            || info.width != spec.width
+            || info.height != spec.height
+            || info.pix_fmt != "yuv420p"
+            || !same_fps(&info.frame_rate, fps)
+            || info.frames == 0
+            || info.extradata_hash.is_empty()
+            || info.extradata_hash != reference.extradata_hash
+            || info.has_b_frames != reference.has_b_frames
+            || info.color_space != reference.color_space
+            || info.color_range != reference.color_range
+        {
+            return None;
+        }
+        entries.push(ListEntry {
+            path: clip.path.clone(),
+            frames: info.frames,
+            start: info.start,
+        });
+    }
+    Some((entries, fps.to_string()))
+}
+
 /// 畫面規格跟 `reference` 一模一樣、而且是成品解析度、幀率，才能直接複製
 pub fn is_copyable(
     clip: &Clip,

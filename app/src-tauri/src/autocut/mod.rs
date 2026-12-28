@@ -20,7 +20,7 @@ mod watcher;
 mod tests;
 
 pub use commands::*;
-pub(crate) use smart::{default_audio_codec, smart_render_video, SmartCancel};
+pub(crate) use smart::{default_audio_codec, fast_copy_plan, smart_render_video, SmartCancel};
 pub use stills_share::*;
 
 use keyword_title_core::autocut::plan::MaskSeg;

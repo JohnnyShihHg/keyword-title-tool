@@ -135,8 +135,26 @@ impl Encoder {
 
     fn quality_args(self) -> &'static [&'static str] {
         match self {
-            Encoder::X264 => &["-preset", "veryfast", "-crf", "20"],
-            Encoder::Nvenc => &["-preset", "p2", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+            Encoder::X264 => &[
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-profile:v",
+                "main",
+                "-bf",
+                "0",
+            ],
+            Encoder::Nvenc => &[
+                "-preset",
+                "p2",
+                "-b:v",
+                "12M",
+                "-profile:v",
+                "main",
+                "-bf",
+                "0",
+            ],
             Encoder::Qsv => &["-preset", "medium", "-global_quality", "21"],
             Encoder::Amf => &[
                 "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22",
@@ -236,6 +254,18 @@ pub fn build_render_args_with_audio(
     let mut enc = vec!["-c:v".to_string(), spec.encoder.codec().to_string()];
     enc.extend(strings(spec.encoder.quality_args()));
     enc.extend(["-pix_fmt".to_string(), spec.encoder.pix_fmt().to_string()]);
+    enc.extend([
+        "-r".to_string(),
+        spec.fps.clone(),
+        "-colorspace".to_string(),
+        "bt709".to_string(),
+        "-color_primaries".to_string(),
+        "bt709".to_string(),
+        "-color_trc".to_string(),
+        "bt709".to_string(),
+        "-color_range".to_string(),
+        "tv".to_string(),
+    ]);
     render_args_with_audio(spec, &ats, Some(audio_codec), &enc)
 }
 
@@ -313,12 +343,18 @@ fn render_args_with_audio(
     }
 
     let (w, h, fps) = (spec.width, spec.height, &spec.fps);
+    let force_bt709 = enc.iter().any(|a| a == "-colorspace");
+    let color_params = if force_bt709 {
+        ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+    } else {
+        ""
+    };
     let mut graph = Vec::new();
     // settb=AVTB：concat 輸出時間基準是 1/1000000，xfade 要求輸入相同時間基準，先統一
     for (i, clip) in spec.clips.iter().enumerate() {
         graph.push(format!(
             "[{i}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,settb=AVTB[v{i}]"
+             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p{color_params},settb=AVTB[v{i}]"
         ));
         if with_audio {
             graph.push(audio_chain(clip, i, &format!("a{i}")));
@@ -408,6 +444,31 @@ pub fn copy_blockers(spec: &RenderSpec) -> Vec<String> {
             first_fields.get(2).cloned().unwrap_or_default(),
             spec.width,
             spec.height
+        ));
+    }
+    if first_fields.first().map(String::as_str) != Some("h264") {
+        reasons.push(format!(
+            "「{}」編碼是 {}，不是 h264",
+            name(0, first),
+            first_fields.first().cloned().unwrap_or_default()
+        ));
+    }
+    if first_fields.get(3).map(String::as_str) != Some("yuv420p") {
+        reasons.push(format!(
+            "「{}」像素格式是 {}，不是 yuv420p",
+            name(0, first),
+            first_fields.get(3).cloned().unwrap_or_default()
+        ));
+    }
+    if first_fields
+        .get(4)
+        .and_then(|f| crate::smart_render::canonical_smart_fps(f))
+        .is_none()
+    {
+        reasons.push(format!(
+            "「{}」幀率是 {}，不是 29.97 或 30fps",
+            name(0, first),
+            pretty_fps(first_fields.get(4).map(String::as_str).unwrap_or(""))
         ));
     }
     for (i, c) in spec.clips.iter().enumerate().skip(1) {
@@ -732,16 +793,28 @@ pub(crate) fn push_output_flags(args: &mut Vec<String>, faststart: bool, output:
 
 /// 快速模式的 ffmpeg 參數，`list_path` 是 [`concat_list`] 寫成的檔案。
 pub fn build_copy_args(spec: &RenderSpec, list_path: &str) -> Vec<String> {
-    let mut args = strings(&["-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i"]);
-    args.push(list_path.to_string());
-    if spec.clips.iter().all(|c| c.gain_db == 0.0) {
-        args.extend(strings(&[
+    let mut args = if spec.clips.iter().all(|c| c.gain_db == 0.0) {
+        let mut a = strings(&[
+            "-hide_banner",
+            "-y",
+            "-copyts",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ]);
+        a.push(list_path.to_string());
+        a.extend(strings(&[
             "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "copy",
         ]));
+        a
     } else {
+        let mut a = strings(&["-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i"]);
+        a.push(list_path.to_string());
         let mut graph = Vec::new();
         for (i, clip) in spec.clips.iter().enumerate() {
-            args.extend(["-i".into(), clip.path.clone()]);
+            a.extend(["-i".into(), clip.path.clone()]);
             let gain = gain_filter(clip.gain_db)
                 .map(|g| format!("{g},"))
                 .unwrap_or_default();
@@ -752,12 +825,13 @@ pub fn build_copy_args(spec: &RenderSpec, list_path: &str) -> Vec<String> {
             ));
         }
         graph.push(concat_audio_chain(spec.clips.len()));
-        args.push("-filter_complex".into());
-        args.push(graph.join(";"));
-        args.extend(strings(&[
+        a.push("-filter_complex".into());
+        a.push(graph.join(";"));
+        a.extend(strings(&[
             "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         ]));
-    }
+        a
+    };
     push_output_flags(&mut args, true, &spec.output);
     args
 }
