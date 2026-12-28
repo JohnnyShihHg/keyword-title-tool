@@ -51,7 +51,7 @@ fn push_bt709_tags(out: &mut Vec<String>, reference: &smart_render::StreamInfo) 
 }
 
 /// 依參考串流的色彩、profile、B-frame 深度與目標幀率組出 NVENC 重編參數
-fn smart_nvenc_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<String> {
+pub(super) fn smart_nvenc_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<String> {
     // 舊版（v0.6.48 以前）NVENC 段落未標 bt709 且用 p5，維持 p5 以對齊檔頭
     let preset = if reference.encoder.ends_with("h264_nvenc") && reference.color_space != "bt709" {
         "p5"
@@ -88,7 +88,7 @@ fn smart_nvenc_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<Stri
 }
 
 /// 依參考串流的 profile、level、B-frame 深度與目標幀率組出 x264 重編參數（無 NVIDIA 顯卡或顯卡不支援該 B-frame 模式時使用）
-fn smart_x264_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<String> {
+pub(super) fn smart_x264_args(reference: &smart_render::StreamInfo, fps: &str) -> Vec<String> {
     let mut out: Vec<String> = [
         "-c:v",
         "libx264",

@@ -38,6 +38,7 @@ fn one_still_set() -> StillSet {
                 .source
                 .clone(),
             small: GrayImage::new(80, 45),
+            content_x: None,
             from_full: false,
             from_box: false,
         }],

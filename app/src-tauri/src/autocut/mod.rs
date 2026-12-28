@@ -69,7 +69,7 @@ const MASTER_SETTLE: Duration = Duration::from_secs(10 * 60);
 /// 往下找母帶的層數：關鍵時刻\關鍵23\1210\*.MXF（監看資料夾可以指到其中任何一層）
 const MASTER_DEPTH: usize = 2;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum TitlesSource {
     /// 共用資料夾當天的 `{日期}關鍵標題1-6.txt`（日期 20261022）
@@ -87,7 +87,7 @@ fn half() -> f64 {
     0.5
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AutocutConfig {
     pub watch_dir: String,
     #[serde(default)]

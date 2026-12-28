@@ -1,6 +1,8 @@
 //! 靜圖 → 版型、來源字樣板、小灰階。吃已解碼的圖（讀檔在 app 端）。
 
-use super::frame::{box_gray, full_top_gray, layout_from_strip, luma, small_gray, Mask, Strip};
+use super::frame::{
+    box_gray, detect_pillarbox_x, full_top_gray, layout_from_strip, luma, small_gray, Mask, Strip,
+};
 use super::{Layout, BAND, BOX, FULL_IN_BOX, H, ROI_DUAL, ROI_FULL, W};
 use image::{imageops, GrayImage, RgbImage};
 
@@ -19,6 +21,8 @@ pub struct Still {
     pub source: SourceText,
     /// 80×45 灰階（比相似度用）
     pub small: GrayImage,
+    /// 直式純黑黑邊扣除後的內容欄範圍 `(x0, x1)`（`None`＝無明顯黑邊，走原本整張 NCC）
+    pub content_x: Option<(u32, u32)>,
     /// 滿版靜圖自動做的「小框版本」（layout＝Dual、path 是原本的滿版圖）：同一支素材在雙框左框播時也比得到。
     /// 只比畫面（沒有來源字樣板），出片時把滿版圖照 `FULL_IN_BOX` 壓進小框蓋上
     pub from_full: bool,
@@ -195,6 +199,7 @@ impl StillSet {
             } else {
                 duals.push((idx, img.clone()));
             }
+            let content_x = detect_pillarbox_x(&small);
             stills.push(Still {
                 name,
                 path,
@@ -203,6 +208,7 @@ impl StillSet {
                 template,
                 source,
                 small,
+                content_x,
                 from_full: false,
                 from_box: false,
             });
@@ -212,6 +218,8 @@ impl StillSet {
         for (k, img) in fulls {
             let canvas = full_into_box(&img);
             let s320 = imageops::resize(&canvas, 320, 180, imageops::FilterType::Triangle);
+            let small = box_gray(&s320);
+            let content_x = detect_pillarbox_x(&small);
             let base = &stills[k];
             let still = Still {
                 name: format!("{}（小框）", base.name),
@@ -220,7 +228,8 @@ impl StillSet {
                 layout: Layout::Dual,
                 template: None,
                 source: SourceText::from_image(&canvas, Layout::Dual),
-                small: box_gray(&s320),
+                small,
+                content_x,
                 from_full: true,
                 from_box: false,
             };
@@ -231,6 +240,8 @@ impl StillSet {
         for (k, img) in duals {
             let canvas = box_into_full(&img);
             let s320 = imageops::resize(&canvas, 320, 180, imageops::FilterType::Triangle);
+            let small = full_top_gray(&s320);
+            let content_x = detect_pillarbox_x(&small);
             let base = &stills[k];
             let still = Still {
                 name: format!("{}（滿版）", base.name),
@@ -239,7 +250,8 @@ impl StillSet {
                 layout: Layout::Full,
                 template: None,
                 source: SourceText::from_image(&canvas, Layout::Full),
-                small: full_top_gray(&s320),
+                small,
+                content_x,
                 from_full: false,
                 from_box: true,
             };
@@ -331,6 +343,7 @@ impl StillSet {
             template: None,
             source: SourceText::empty(),
             small: GrayImage::new(1, 1),
+            content_x: None,
             from_full: false,
             from_box: false,
         });
@@ -347,6 +360,7 @@ impl StillSet {
             template: None,
             source: SourceText::empty(),
             small: GrayImage::new(1, 1),
+            content_x: None,
             from_full,
             from_box,
         });
@@ -387,8 +401,11 @@ impl StillSet {
             } else {
                 ""
             };
+            let pb = s
+                .content_x
+                .map_or_else(String::new, |(x0, x1)| format!("|pb:{x0}-{x1}"));
             format!(
-                "{}|{}|{}{kind}",
+                "{}|{}|{}{kind}{pb}",
                 file_name(&s.path),
                 s.layout == Layout::Dual,
                 s.template.map(|t| t as i64).unwrap_or(-1)
@@ -616,6 +633,29 @@ mod tests {
         assert!(
             set.for_segment(1).is_none(),
             "沒有放進段落子資料夾的，不用排除"
+        );
+    }
+
+    #[test]
+    fn signature_marks_pillarboxed_stills_only() {
+        let mut pb = RgbImage::from_pixel(W, H, image::Rgb([0, 0, 0]));
+        for y in 0..H {
+            for x in 600..1320 {
+                let v = ((x + y) % 150 + 60) as u8;
+                pb.put_pixel(x, y, image::Rgb([v, v, v]));
+            }
+        }
+        let full = RgbImage::from_pixel(W, H, image::Rgb([90, 90, 90]));
+        let set = StillSet::build(vec![
+            ("normal.jpg".into(), "/s/normal.jpg".into(), full),
+            ("pb.jpg".into(), "/s/pb.jpg".into(), pb),
+        ]);
+        let sig = set.signature();
+        let lines: Vec<&str> = sig.lines().collect();
+        assert_eq!(lines[1], "normal.jpg|false|-1");
+        assert!(
+            lines[2].starts_with("pb.jpg|false|-1|pb:"),
+            "直式黑邊靜圖應更新簽名以重掃：{sig}"
         );
     }
 

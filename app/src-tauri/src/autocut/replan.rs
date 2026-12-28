@@ -7,9 +7,15 @@ use super::mxf_cache::{is_master, master_files};
 use super::render::done_marker;
 use super::watcher::{clock_of, since_clock, Watcher};
 use super::{
-    file_mtime_secs, now_ms, Job, PlanSeg, Render, StageInfo, AI_HOLD_MAX, AI_HOLD_RETRY_GAP,
-    MANUAL_SKIPPED_STUDIO, MASTER_SETTLE, MAX_LOOKBACK,
+    file_mtime_secs, now_ms, AutocutConfig, Bar, Chain, Job, ManualMask, PlanSeg, Render,
+    StageInfo, TitlesSource, AI_HOLD_MAX, AI_HOLD_RETRY_GAP, MANUAL_SKIPPED_STUDIO, MASTER_SETTLE,
+    MAX_LOOKBACK,
 };
+use keyword_title_core::autocut::audit::{
+    AuditAiDecision, AuditManifest, AuditMask, AuditPiece, AuditSegment, AuditStill, AUDIT_FILE,
+    AUDIT_SCHEMA_VERSION,
+};
+use keyword_title_core::autocut::overrides;
 use keyword_title_core::autocut::plan::{self, MaskSeg, Segment};
 use keyword_title_core::autocut::seam::Seam;
 use keyword_title_core::autocut::stills::{detect_layout, StillSet};
@@ -107,6 +113,83 @@ pub(super) fn resolve_manual_still_indices(
         .unwrap_or_else(|| path.to_string());
     let pair = stills.push_manual_still_with_layout(name, path.to_string(), layout);
     Ok(pair.to_vec())
+}
+
+/// 解析 AI 覆寫檔 `add[].still`：可填靜圖資料夾內的檔名（如 `cuba02.jpg`）或任意圖片完整路徑
+pub(super) fn resolve_override_still(
+    stills: &mut StillSet,
+    layout_cache: &mut HashMap<String, (u64, u64, Layout)>,
+    spec: &str,
+    hint: Option<Layout>,
+) -> Result<(usize, Layout), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("未指定圖片".into());
+    }
+    let name_match = |s_path: &str| {
+        Path::new(s_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+    };
+    let matches: Vec<usize> = stills
+        .stills
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| same_path(&s.path, trimmed) || name_match(&s.path))
+        .map(|(k, _)| k)
+        .collect();
+    if !matches.is_empty() {
+        let pick = hint
+            .and_then(|h| {
+                matches
+                    .iter()
+                    .copied()
+                    .find(|&k| stills.stills[k].layout == h)
+            })
+            .or_else(|| {
+                matches
+                    .iter()
+                    .copied()
+                    .find(|&k| !stills.stills[k].derived())
+            })
+            .unwrap_or(matches[0]);
+        return Ok((pick, stills.stills[pick].layout));
+    }
+    let pair = resolve_manual_still_indices(stills, layout_cache, trimmed)?;
+    let pick = hint
+        .and_then(|h| pair.iter().copied().find(|&k| stills.stills[k].layout == h))
+        .unwrap_or(pair[0]);
+    Ok((pick, stills.stills[pick].layout))
+}
+
+/// 產生不含任何 API 金鑰的離線重出設定檔內容（供 `--autocut-batch` 直接吃 `.autocut\rerender_cfg.json`）
+pub(super) fn build_sanitized_rerender_cfg(
+    cfg: &AutocutConfig,
+    titles_file_for_text: Option<&Path>,
+    chains: HashMap<usize, Chain>,
+    bars: HashMap<usize, Vec<Bar>>,
+    manual_masks: HashMap<usize, Vec<ManualMask>>,
+) -> AutocutConfig {
+    let mut out = cfg.clone();
+    out.ai_key = None;
+    out.ai_key_file = None;
+    out.batch = true;
+    out.auto_render = true;
+    out.only = None;
+    out.chains = chains;
+    out.bars = bars;
+    out.manual_masks = manual_masks;
+    if let (TitlesSource::Text(_), Some(p)) = (&out.titles, titles_file_for_text) {
+        out.titles = TitlesSource::File(p.display().to_string());
+    }
+    out
+}
+
+fn write_json_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
 }
 
 impl Watcher {
@@ -347,6 +430,7 @@ impl Watcher {
             }
         }
         let mut held_segs: HashSet<usize> = HashSet::new();
+        let mut ai_records: HashMap<usize, Vec<AuditAiDecision>> = HashMap::new();
         if self.ai.is_some() || self.local_ai.is_some() {
             let mut local_asked = 0usize;
             let mut cloud_asked = 0usize;
@@ -445,6 +529,24 @@ impl Watcher {
                                 "不同，不遮"
                             }
                         ));
+                        let out_s = out_time(&seg.pieces, c.start);
+                        let out_e = out_time(&seg.pieces, c.end);
+                        let still_name = c
+                            .stills
+                            .first()
+                            .and_then(|&k| self.stills.stills.get(k))
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        ai_records.entry(seg.n).or_default().push(AuditAiDecision {
+                            start_sec: out_s,
+                            end_sec: out_e,
+                            start_tc: tc(out_s),
+                            end_tc: tc(out_e),
+                            kind: kind.to_string(),
+                            accepted: same,
+                            still_name,
+                            note: note.clone(),
+                        });
                         if same {
                             plan::apply_ai(&frames, masks, c);
                         } else if c.kind == plan::AiKind::Scene
@@ -682,6 +784,26 @@ impl Watcher {
             manual_out.insert(seg.n, per);
         }
 
+        // AI 遮罩覆寫檔（.autocut\mask_overrides.json）：在自動＋手動遮罩之後套用，保證最高優先權
+        let mut override_applied: HashSet<usize> = HashSet::new();
+        for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
+            let Some(ov) = self.last_overrides.segment(seg.n) else {
+                continue;
+            };
+            override_applied.insert(seg.n);
+            let lines = overrides::apply_segment_override(masks, &seg.pieces, ov, |spec, hint| {
+                resolve_override_still(
+                    &mut effective_stills,
+                    &mut self.manual_still_layouts,
+                    spec,
+                    hint,
+                )
+            });
+            for line in lines {
+                log.push_str(&format!("  第 {} 段 {line}\n", seg.n));
+            }
+        }
+
         let only = self.cfg.only.clone();
         let wanted = |n: usize| only.as_ref().is_none_or(|o| o.contains(&n));
         let mut ns: Vec<usize> = self.titles.keys().copied().collect();
@@ -867,7 +989,159 @@ impl Watcher {
         ));
         *self.shared.report.lock().unwrap() = r;
         self.write_report();
+        self.write_audit_and_rerender_cfg(
+            &planned,
+            &effective_stills,
+            &files,
+            &ai_records,
+            &override_applied,
+        );
         self.shared.publish(&self.app);
+    }
+
+    fn write_audit_and_rerender_cfg(
+        &self,
+        planned: &[(Segment, Vec<MaskSeg>)],
+        stills: &StillSet,
+        files: &[(PathBuf, f64, f64)],
+        ai_records: &HashMap<usize, Vec<AuditAiDecision>>,
+        override_applied: &HashSet<usize>,
+    ) {
+        let overrides_path = self.overrides_path();
+        let rerender_cfg_path = self.work.join("rerender_cfg.json");
+        let titles_txt_path = self.work.join("rerender_titles.txt");
+        let titles_for_cfg = if matches!(self.cfg.titles, TitlesSource::Text(_)) {
+            let text = self.shared.titles_text.lock().unwrap().clone();
+            if std::fs::write(&titles_txt_path, text).is_ok() {
+                Some(titles_txt_path.as_path())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sanitized = build_sanitized_rerender_cfg(
+            &self.cfg,
+            titles_for_cfg,
+            self.shared.chains.lock().unwrap().clone(),
+            self.last_bars.clone(),
+            self.last_manual.clone(),
+        );
+        if let Ok(json) = serde_json::to_string_pretty(&sanitized) {
+            if let Err(e) = write_json_atomic(&rerender_cfg_path, &json) {
+                self.log(format!("★ 寫入 rerender_cfg.json 失敗：{e}"));
+            }
+        }
+        let audit_stills: Vec<AuditStill> = stills
+            .stills
+            .iter()
+            .enumerate()
+            .map(|(index, s)| AuditStill {
+                index,
+                name: s.name.clone(),
+                path: s.path.clone(),
+                layout: s.layout.into(),
+                has_template: s.template.is_some(),
+                derived: s.derived(),
+            })
+            .collect();
+        let audit_segments: Vec<AuditSegment> = planned
+            .iter()
+            .map(|(seg, masks)| {
+                let mut acc = 0.0;
+                let mut pieces = Vec::new();
+                for &(s, e) in &seg.pieces {
+                    let dur = secs(e.saturating_sub(s));
+                    let file = files
+                        .iter()
+                        .rev()
+                        .find(|(_, fs, _)| *fs <= secs(s) + 1e-6)
+                        .and_then(|(p, _, _)| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    pieces.push(AuditPiece {
+                        file,
+                        rec_start_sec: secs(s),
+                        rec_end_sec: secs(e),
+                        out_start_sec: acc,
+                        out_end_sec: acc + dur,
+                    });
+                    acc += dur;
+                }
+                let audit_masks: Vec<AuditMask> = masks
+                    .iter()
+                    .map(|m| {
+                        let out_s = out_time(&seg.pieces, m.start);
+                        let out_e = out_time(&seg.pieces, m.end);
+                        let (still_name, still_path) = stills
+                            .stills
+                            .get(m.still)
+                            .map(|s| (s.name.clone(), s.path.clone()))
+                            .unwrap_or_default();
+                        let source = if let Some(note) = m.note {
+                            note.to_string()
+                        } else if m.ai {
+                            "AI 補判".to_string()
+                        } else if m.by_label {
+                            "來源字".to_string()
+                        } else {
+                            "畫面相似".to_string()
+                        };
+                        AuditMask {
+                            start_sec: out_s,
+                            end_sec: out_e,
+                            start_tc: tc(out_s),
+                            end_tc: tc(out_e),
+                            rec_start_sec: secs(m.start),
+                            rec_end_sec: secs(m.end),
+                            layout: m.layout.into(),
+                            still_name,
+                            still_path,
+                            source,
+                        }
+                    })
+                    .collect();
+                let state = if !seg.start_ok {
+                    "incomplete"
+                } else if seg.complete() {
+                    "complete"
+                } else {
+                    "recording"
+                };
+                AuditSegment {
+                    n: seg.n,
+                    state: state.to_string(),
+                    output_mp4: Path::new(&self.cfg.output_dir)
+                        .join(format!("第{}段.mp4", seg.n))
+                        .display()
+                        .to_string(),
+                    duration_sec: seg.duration(),
+                    rec_start_sec: Some(secs(seg.start())),
+                    rec_end_sec: seg.end_ok.then_some(secs(seg.end())),
+                    pieces,
+                    masks: audit_masks,
+                    ai_decisions: ai_records.get(&seg.n).cloned().unwrap_or_default(),
+                    override_applied: override_applied.contains(&seg.n),
+                }
+            })
+            .collect();
+        let manifest = AuditManifest {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            output_dir: self.cfg.output_dir.clone(),
+            stills_dir: self.cfg.stills_dir.clone(),
+            watch_dir: self.cfg.watch_dir.clone(),
+            overrides_path: overrides_path.display().to_string(),
+            rerender_cfg_path: rerender_cfg_path.display().to_string(),
+            fps: FPS,
+            stills: audit_stills,
+            segments: audit_segments,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+            if let Err(e) = write_json_atomic(&self.work.join(AUDIT_FILE), &json) {
+                self.log(format!("★ 寫入 audit.json 失敗：{e}"));
+            }
+        }
     }
 
     pub(super) fn write_report(&self) {

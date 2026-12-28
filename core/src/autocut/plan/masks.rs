@@ -484,6 +484,7 @@ mod tests {
             template: None,
             source: set.stills[0].source.clone(),
             small: GrayImage::new(80, 45),
+            content_x: None,
             from_full: false,
             from_box: false,
         };

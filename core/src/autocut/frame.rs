@@ -346,6 +346,99 @@ fn gray_of(img320: &RgbImage, (x, y, w, h): (u32, u32, u32, u32)) -> GrayImage {
     )
 }
 
+/// 純黑直式黑邊判定：整欄平均亮度低於此值且最亮像素也低於 PILLARBOX_COL_MAX，視為黑邊
+const PILLARBOX_COL_MEAN: f32 = 10.0;
+const PILLARBOX_COL_MAX: u8 = 28;
+/// 左右兩側至少各有這麼多欄（80 寬中 ≥ 10 欄＝單側 ≥ 12.5%）才是明顯直式黑邊
+const PILLARBOX_MIN_SIDE_COLS: u32 = 10;
+/// 扣掉黑邊後中間內容至少要保留這麼寬，避免全黑圖誤判
+const PILLARBOX_MIN_CONTENT_W: u32 = 16;
+
+/// 偵測 80×45 小灰階兩側是否有明顯純黑直式黑邊，有則回傳中間內容欄範圍 `(x0, x1)`
+pub fn detect_pillarbox_x(small: &GrayImage) -> Option<(u32, u32)> {
+    let (w, h) = small.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let is_black_col = |x: u32| {
+        let mut sum = 0f32;
+        let mut max_v = 0u8;
+        for y in 0..h {
+            let v = small.get_pixel(x, y)[0];
+            sum += v as f32;
+            max_v = max_v.max(v);
+        }
+        sum / h as f32 <= PILLARBOX_COL_MEAN && max_v <= PILLARBOX_COL_MAX
+    };
+    let mut left = 0u32;
+    while left < w && is_black_col(left) {
+        left += 1;
+    }
+    let mut right = w;
+    while right > left && is_black_col(right - 1) {
+        right -= 1;
+    }
+    if left >= PILLARBOX_MIN_SIDE_COLS
+        && w - right >= PILLARBOX_MIN_SIDE_COLS
+        && right.saturating_sub(left) >= PILLARBOX_MIN_CONTENT_W
+    {
+        Some((left, right))
+    } else {
+        None
+    }
+}
+
+/// 只針對指定欄範圍 `x0..x1` 計算 NCC（避開直式黑邊把兩個毫無關聯的畫面拉到高分）
+pub fn ncc_rect(a: &GrayImage, b: &GrayImage, x0: u32, x1: u32) -> f32 {
+    let (aw, ah) = a.dimensions();
+    let (bw, bh) = b.dimensions();
+    let w = aw.min(bw);
+    let h = ah.min(bh);
+    let sx = x0.min(w);
+    let ex = x1.min(w);
+    if ex <= sx || h == 0 {
+        return 0.0;
+    }
+    let n = ((ex - sx) * h) as f32;
+    let (mut sa_sum, mut sb_sum) = (0f32, 0f32);
+    for y in 0..h {
+        for x in sx..ex {
+            sa_sum += a.get_pixel(x, y)[0] as f32;
+            sb_sum += b.get_pixel(x, y)[0] as f32;
+        }
+    }
+    let ma = sa_sum / n;
+    let mb = sb_sum / n;
+    let (mut s, mut sa, mut sb) = (0f32, 0f32, 0f32);
+    for y in 0..h {
+        for x in sx..ex {
+            let dx = a.get_pixel(x, y)[0] as f32 - ma;
+            let dy = b.get_pixel(x, y)[0] as f32 - mb;
+            s += dx * dy;
+            sa += dx * dx;
+            sb += dy * dy;
+        }
+    }
+    if sa < 1.0 || sb < 1.0 {
+        0.0
+    } else {
+        s / (sa.sqrt() * sb.sqrt())
+    }
+}
+
+/// 靜圖與畫格相似度：若有偵測到直式黑邊，取「整張 NCC」與「去除黑邊後 NCC」的較小值
+pub fn still_sim(
+    still_small: &GrayImage,
+    frame_small: &GrayImage,
+    content_x: Option<(u32, u32)>,
+) -> f32 {
+    let full = ncc(still_small, frame_small);
+    match content_x {
+        Some((x0, x1)) => full.min(ncc_rect(still_small, frame_small, x0, x1)),
+        None => full,
+    }
+}
+
 pub fn ncc(a: &GrayImage, b: &GrayImage) -> f32 {
     let n = a.len() as f32;
     let ma = a.iter().map(|&v| v as f32).sum::<f32>() / n;
@@ -454,8 +547,8 @@ pub fn judge(buf: &[u8], set: &StillSet) -> (FrameInfo, GrayImage) {
         .iter()
         .map(|s| match (s.layout == layout, &g_part) {
             (false, _) => 0.0,
-            (true, Some(p)) if s.derived() => ncc(&s.small, p),
-            _ => ncc(&s.small, &g),
+            (true, Some(p)) if s.derived() => still_sim(&s.small, p, s.content_x),
+            _ => still_sim(&s.small, &g, s.content_x),
         })
         .collect();
     let whole = imageops::resize(
@@ -867,5 +960,53 @@ mod tests {
             scalar_dt.as_secs_f64() * 1000.0,
             bitset_dt.as_secs_f64() * 1000.0
         );
+    }
+
+    fn make_pillarbox(width: u32, height: u32, fill: impl Fn(u32, u32) -> u8) -> GrayImage {
+        let mut img = GrayImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let v = if !(24..56).contains(&x) {
+                    2
+                } else {
+                    fill(x, y)
+                };
+                img.put_pixel(x, y, image::Luma([v]));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn pillarbox_detects_black_sides_and_ignores_full_bleed() {
+        let pb = make_pillarbox(80, 45, |x, y| ((x * 5 + y * 3) % 180 + 50) as u8);
+        assert_eq!(detect_pillarbox_x(&pb), Some((24, 56)));
+
+        let full = GrayImage::from_fn(80, 45, |x, y| {
+            image::Luma([((x * 3 + y * 5) % 180 + 40) as u8])
+        });
+        assert_eq!(detect_pillarbox_x(&full), None);
+
+        let all_black = GrayImage::from_pixel(80, 45, image::Luma([0]));
+        assert_eq!(detect_pillarbox_x(&all_black), None);
+    }
+
+    #[test]
+    fn pillarbox_still_sim_rejects_unrelated_center_and_keeps_true_match() {
+        // 模擬「俄國咖啡革命 03」vs「川普聲明文件」：兩邊同樣有純黑直式黑邊，但中間內容完全不同
+        let a = make_pillarbox(80, 45, |x, y| if (x + y) % 2 == 0 { 220 } else { 150 });
+        let b = make_pillarbox(80, 45, |x, y| if (x + y) % 2 == 0 { 145 } else { 215 });
+        let raw_ncc = ncc(&a, &b);
+        assert!(
+            raw_ncc > 0.78,
+            "重現原始 bug：兩邊黑邊讓整體 NCC 偏高 ({raw_ncc:.3})"
+        );
+        let cx = detect_pillarbox_x(&a);
+        assert_eq!(cx, Some((24, 56)));
+        let fixed = still_sim(&a, &b, cx);
+        assert!(fixed < 0.2, "去掉黑邊後不同內容分數應大幅下降 ({fixed:.3})");
+        // 同內容（加輕微雜訊）仍須高分命中
+        let a_same = make_pillarbox(80, 45, |x, y| if (x + y) % 2 == 0 { 215 } else { 152 });
+        assert!(still_sim(&a, &a_same, cx) > 0.98);
     }
 }

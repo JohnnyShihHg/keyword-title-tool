@@ -16,6 +16,32 @@ keyword-title-tool.exe --autocut-batch cfg.json   # 離線重跑一次監看，�
 
 文稿｜一次貼上｜匯入｜共用同步｜影片合成｜自動切段｜遮蓋｜串接｜上傳｜自動更新
 
+## AI 稽查與遮罩快速調整通道
+
+遇到「幫我檢查遮罩」或「幫我調整某段某幾秒的遮罩」時，**直接走內建通道，不要自己改 `第N段.filter.txt` 或刪 `.done`**：
+
+1. **先讀 `<輸出資料夾>\.autocut\audit.json`**：裡面一次列好每段 `output_mp4`、`pieces`、所有遮罩（成品相對秒數與側錄秒數）、AI 補判／排除紀錄與靜圖清單。
+2. **需要增刪或延伸遮罩時，只改 `<輸出資料夾>\.autocut\mask_overrides.json`**（秒數一律填**成品 `第N段.mp4` 內的相對秒數**）：
+   ```json
+   {
+     "version": 1,
+     "segments": {
+       "1": {
+         "mode": "patch",
+         "exclude": [[318.28, 320.95]],
+         "add": [{ "start": 67.57, "end": 70.95, "still": "cuba02.jpg", "layout": "full" }]
+       }
+     }
+   }
+   ```
+   - `mode`：`"patch"`（預設，在自動＋手動遮罩上增刪）或 `"replace"`（清空自動遮罩只保留 `add`）。
+   - `still`：可填靜圖資料夾內的檔名或任意圖片完整路徑；`layout` 可省略（自動依圖片版型），或填 `"full"`／`"dual"`。
+3. **套用重出**：
+   - 工具正在監看中：存檔 `mask_overrides.json` 後工具會自動在 0.2 秒內喚醒重規劃。
+   - 工具未在監看：執行 `keyword-title-tool.exe --autocut-batch "<輸出資料夾>\.autocut\rerender_cfg.json"`（此檔不含 API 金鑰）。
+   - 若該段既有成品存在且只有遮罩異動，工具會自動走**局部 GOP 聰明重出**（只重編異動區間並沿用原音軌，約 10～25 秒），再自動重串 promo、更新 `.done`、`report.txt` 與 `audit.json`。
+4. **不要**手動覆蓋 `第N段.mp4`、**不要**刪除 `.done`、**不要**把 API 金鑰寫進 `rerender_cfg.json`。
+
 ## 一定要做
 
 - **完成任何修改前，執行 `./scripts/check.ps1` 並全部通過。** 動到自動切段或遮蓋，另外跑 `./scripts/golden.ps1`。

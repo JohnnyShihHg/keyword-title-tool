@@ -1041,4 +1041,85 @@ mod local_ai_integration_tests {
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ai_channel_override_still_anchor_and_sanitized_cfg() {
+        use super::super::render::anchor_to_seg_frame;
+        use super::super::replan::{build_sanitized_rerender_cfg, resolve_override_still};
+        use super::super::watcher::overrides_stamp;
+
+        let mut stills = StillSet::build(vec![(
+            "cuba02.jpg".into(),
+            r"C:\stills\cuba02.jpg".into(),
+            image::RgbImage::from_pixel(W, H, image::Rgb([80, 80, 80])),
+        )]);
+        let mut cache = HashMap::new();
+        let (idx_full, lay_full) =
+            resolve_override_still(&mut stills, &mut cache, "cuba02.jpg", Some(Layout::Full))
+                .unwrap();
+        assert_eq!(lay_full, Layout::Full);
+        assert_eq!(idx_full, 0);
+        let (_, lay_dual) =
+            resolve_override_still(&mut stills, &mut cache, "CUBA02.JPG", Some(Layout::Dual))
+                .unwrap();
+        assert_eq!(lay_dual, Layout::Dual);
+        assert!(resolve_override_still(&mut stills, &mut cache, "missing.jpg", None).is_err());
+
+        let files = vec![
+            (PathBuf::from(r"C:\rec\A.MXF"), 0.0, secs(1000)),
+            (PathBuf::from(r"C:\rec\B.MXF"), secs(1000), secs(1000)),
+        ];
+        let pieces = vec![(100, 500), (1100, 1400)];
+        assert_eq!(anchor_to_seg_frame("A.MXF@100", &files, &pieces), Some(0));
+        assert_eq!(anchor_to_seg_frame("A.MXF@500", &files, &pieces), Some(400));
+        assert_eq!(anchor_to_seg_frame("B.MXF@150", &files, &pieces), Some(450));
+        assert_eq!(anchor_to_seg_frame("A.MXF@700", &files, &pieces), None);
+
+        let cfg = AutocutConfig {
+            watch_dir: r"C:\watch".into(),
+            stills_dir: r"C:\stills".into(),
+            output_dir: r"C:\out".into(),
+            titles: TitlesSource::Text("第一段\n標題".into()),
+            auto_render: false,
+            make_all: true,
+            since: None,
+            end_cutoff: None,
+            rotate_secs: Some(5.0),
+            only: Some(vec![1]),
+            gt: None,
+            batch: false,
+            ai_key: Some("SECRET-KEY".into()),
+            ai_key_file: Some(r"C:\secret\key.txt".into()),
+            ai_model: Some("gemini".into()),
+            gain_db: 6.0,
+            watermarks: vec![],
+            promo_20: String::new(),
+            promo_45: String::new(),
+            transition: 0.5,
+            encoder: None,
+            date_tag: "1228".into(),
+            chains: HashMap::new(),
+            bars: HashMap::new(),
+            manual_masks: HashMap::new(),
+        };
+        let sanitized = build_sanitized_rerender_cfg(
+            &cfg,
+            Some(Path::new(r"C:\out\.autocut\rerender_titles.txt")),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert!(sanitized.ai_key.is_none());
+        assert!(sanitized.ai_key_file.is_none());
+        assert!(sanitized.batch);
+        assert!(sanitized.auto_render);
+        assert!(sanitized.only.is_none());
+        assert!(matches!(sanitized.titles, TitlesSource::File(_)));
+
+        let tmp = std::env::temp_dir().join(format!("kwt-ov-stamp-{}", std::process::id()));
+        assert!(overrides_stamp(&tmp).is_none());
+        std::fs::write(&tmp, "{}").unwrap();
+        assert!(overrides_stamp(&tmp).is_some());
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

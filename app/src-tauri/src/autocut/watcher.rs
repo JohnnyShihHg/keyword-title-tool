@@ -9,6 +9,7 @@ use super::{
     file_mtime_millis, read_titles_file, AutocutConfig, Bar, FileStatus, ManualMask, Render,
     Shared, TitlesSource, MASTER_STABLE, POLL, STABLE,
 };
+use keyword_title_core::autocut::overrides::{self, MaskOverridesFile};
 use keyword_title_core::autocut::seam::Seam;
 use keyword_title_core::autocut::stills::StillSet;
 use keyword_title_core::autocut::titles::{parse_titles, Titles};
@@ -42,6 +43,8 @@ pub(super) struct Watcher {
     pub(super) last_manual: HashMap<usize, Vec<ManualMask>>,
     /// 外部手動遮罩圖片的版型快取：`路徑 → (mtime_secs, len, Layout)`，避免每次重規劃都重解網路圖片
     pub(super) manual_still_layouts: HashMap<String, (u64, u64, Layout)>,
+    pub(super) last_overrides_stamp: Option<(u128, u64)>,
+    pub(super) last_overrides: MaskOverridesFile,
     last_auto_render: bool,
     pub(super) lookback: usize,
     pub(super) lookback_avail: usize,
@@ -124,6 +127,8 @@ impl Watcher {
             last_bars: HashMap::new(),
             last_manual: HashMap::new(),
             manual_still_layouts: HashMap::new(),
+            last_overrides_stamp: None,
+            last_overrides: MaskOverridesFile::default(),
             last_auto_render: true,
             lookback: 0,
             lookback_avail: 0,
@@ -174,6 +179,9 @@ impl Watcher {
             }
             let t = Instant::now();
             while t.elapsed() < POLL && !self.shared.stopped() && !self.shared.take_wake() {
+                if overrides_stamp(&self.overrides_path()) != self.last_overrides_stamp {
+                    break;
+                }
                 std::thread::sleep(super::WAKE_POLL_STEP);
             }
         }
@@ -237,6 +245,7 @@ impl Watcher {
             self.last_manual = manual;
             self.dirty = true;
         }
+        self.load_overrides();
         if self.shared.has_pending_renders() {
             self.dirty = true;
         }
@@ -703,6 +712,55 @@ pub(super) fn still_recording_error(err: &str) -> bool {
     ]
     .iter()
     .any(|pat| err.contains(pat))
+}
+
+pub(super) fn overrides_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((file_mtime_millis(path), meta.len()))
+}
+
+impl Watcher {
+    pub(super) fn overrides_path(&self) -> PathBuf {
+        self.work.join(overrides::OVERRIDES_FILE)
+    }
+
+    pub(super) fn load_overrides(&mut self) {
+        let p = self.overrides_path();
+        let stamp = overrides_stamp(&p);
+        if stamp == self.last_overrides_stamp {
+            return;
+        }
+        self.last_overrides_stamp = stamp;
+        let Some(_) = stamp else {
+            if !self.last_overrides.is_empty() {
+                self.last_overrides = MaskOverridesFile::default();
+                self.log("AI 遮罩覆寫檔已移除，恢復自動規劃結果");
+                self.dirty = true;
+            }
+            return;
+        };
+        match std::fs::read_to_string(&p)
+            .map_err(|e| format!("讀不到 mask_overrides.json：{e}"))
+            .and_then(|s| overrides::parse_overrides(&s))
+        {
+            Ok(parsed) => {
+                if parsed != self.last_overrides {
+                    self.log(format!(
+                        "偵測到 AI 遮罩覆寫檔更新（{} 段），準備重新規劃",
+                        parsed.segments.len()
+                    ));
+                    self.last_overrides = parsed;
+                    self.dirty = true;
+                }
+            }
+            Err(e) => {
+                self.log(format!("★ {e}（維持前一次有效覆寫）"));
+            }
+        }
+    }
 }
 
 pub(super) fn is_output_name(name: &str) -> bool {
