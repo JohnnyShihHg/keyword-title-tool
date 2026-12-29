@@ -25,6 +25,10 @@ pub struct ProbeInfo {
     pub has_audio: bool,
     /// 影音規格指紋（編碼、profile、解析度、像素格式、幀率、聲音格式）。
     pub copy_signature: String,
+    /// B-frame 深度（用於判斷是否能與基準段直接無損串接）
+    pub has_b_frames: u32,
+    /// 視訊編碼檔頭雜湊（ffprobe `-show_data_hash md5` 的 extradata_hash，例如 `MD5:...`）
+    pub extradata_hash: String,
 }
 
 pub fn probe_args(path: &str) -> Vec<String> {
@@ -35,12 +39,14 @@ pub fn probe_args(path: &str) -> Vec<String> {
         "json",
         "-show_format",
         "-show_streams",
+        "-show_data_hash",
+        "md5",
     ]);
     args.push(path.to_string());
     args
 }
 
-/// 解析 `ffprobe -print_format json -show_format -show_streams` 的輸出。
+/// 解析 `ffprobe -print_format json -show_format -show_streams -show_data_hash md5` 的輸出。
 pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
     #[derive(Deserialize)]
     struct Root {
@@ -60,6 +66,8 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
         height: Option<u32>,
         avg_frame_rate: Option<String>,
         r_frame_rate: Option<String>,
+        has_b_frames: Option<u32>,
+        extradata_hash: Option<String>,
         duration: Option<String>,
         disposition: Option<Disposition>,
     }
@@ -127,6 +135,8 @@ pub fn parse_probe_json(json: &str) -> Result<ProbeInfo, String> {
         fps,
         has_audio: audio.is_some(),
         copy_signature,
+        has_b_frames: video.has_b_frames.unwrap_or(0),
+        extradata_hash: video.extradata_hash.clone().unwrap_or_default(),
     })
 }
 

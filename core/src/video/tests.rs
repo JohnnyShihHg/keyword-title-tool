@@ -320,6 +320,23 @@ fn probe_json() {
         p.copy_signature,
         "h264|High|1920x1080|yuv420p|30000/1001|aac|48000|2"
     );
+    assert_eq!(p.has_b_frames, 0);
+    assert_eq!(p.extradata_hash, "");
+}
+
+#[test]
+fn probe_args_and_deep_stream_fields() {
+    let args = probe_args("clip.mp4");
+    assert!(args.windows(2).any(|w| w == ["-show_data_hash", "md5"]));
+    assert_eq!(args.last().map(String::as_str), Some("clip.mp4"));
+
+    let json = r#"{"streams":[
+        {"codec_type":"video","codec_name":"h264","profile":"Main","pix_fmt":"yuv420p","width":1920,"height":1080,"avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001","has_b_frames":2,"extradata_hash":"MD5:4b036fc8000000000000000000000000"},
+        {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2}
+    ],"format":{"duration":"1611.0"}}"#;
+    let p = parse_probe_json(json).unwrap();
+    assert_eq!(p.has_b_frames, 2);
+    assert_eq!(p.extradata_hash, "MD5:4b036fc8000000000000000000000000");
 }
 
 #[test]

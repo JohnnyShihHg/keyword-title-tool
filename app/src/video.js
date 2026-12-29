@@ -62,30 +62,30 @@ const full = createPanel(
     renderFastInfo: (fastInfo, seq) => {
       const mains = seq.filter((item) => item.kind === "main");
       if (!mains.length) return fastInfo.replaceChildren();
-      const target = dominantPromoTarget(mains.map((item) => store[item.key]));
-      const baseFields = (target.targetSignature || "").split("|");
-      const baseFps = baseFields[4] || "";
-      const baseSr = baseFields[6] || "";
-      const diff = [];
-      for (const item of mains) {
-        const sig = store[item.key]?.info?.copy_signature || "";
-        const f = sig.split("|");
-        const fps = f[4] || "";
-        const sr = f[6] || "";
-        if (fps !== baseFps || sr !== baseSr) {
-          const fpsTxt = fps === "30000/1001" ? "29.97" : fps === "30/1" ? "30" : fps;
-          const note = sr && sr !== baseSr ? `${fpsTxt}fps/${sr}Hz` : `${fpsTxt}fps`;
-          diff.push(`第${segName(item.segment)}段（${note}）`);
-        }
-      }
-      if (!diff.length) {
+      const items = mains.map((item) => {
+        const clip = store[item.key];
+        return {
+          label: `第${segName(item.segment)}段`,
+          info: clip?.info,
+          duration: clip ? usedDuration(clip) : 0,
+        };
+      });
+      const { baseFpsText, copyCount, convertList } = analyzeFullSpecParity(items);
+      if (!convertList.length) {
         fastInfo.replaceChildren(
-          mkEl("span", { className: "fast-yes", textContent: "⚡ 各段規格一致，全集將走聰明直拷（只重編閃白接點）" }),
+          mkEl("span", {
+            className: "fast-yes",
+            textContent: `⚡ 各段規格一致（${baseFpsText}fps），全集將走聰明直拷（只重編閃白接點，速度最快）`,
+          }),
         );
       } else {
+        const details = convertList.map((x) => `${x.label}（${x.reason}）`).join("、");
         fastInfo.replaceChildren(
-          mkEl("span", { className: "fast-no", textContent: "將自動預轉異質段落再直拷：" }),
-          `${diff.join("、")}與主體規格不同，輸出時會先用顯卡統一這 ${diff.length} 段。`,
+          mkEl("span", {
+            className: "fast-no",
+            textContent: `將先用顯卡統一 ${convertList.length} 段再直拷合成：`,
+          }),
+          `${details}與主要段落規格不同，輸出時會先依序用顯卡統一這 ${convertList.length} 段，其餘 ${copyCount} 段直接複製。`,
         );
       }
     },

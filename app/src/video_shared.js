@@ -310,6 +310,107 @@ function quantizedRangeRequest(start, end, fullDuration, displayCount) {
   return { start: qStart, duration, count };
 }
 
+/** 檢查全集各段影音規格是否能直接聰明直拷（對齊後端 smart_render::pick_reference 條件）。 */
+function analyzeFullSpecParity(items) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return { baseFpsText: "", totalCount: 0, copyCount: 0, convertList: [] };
+
+  const fmtFps = (fps) => (fps === "30000/1001" ? "29.97" : fps === "30/1" || fps === "30000/1000" ? "30" : fps);
+  const canonFps = (fps) => (fps === "30000/1001" ? "30000/1001" : fps === "30/1" || fps === "30000/1000" ? "30/1" : "");
+
+  const parsed = list.map((item) => {
+    const info = item?.info || {};
+    const sig = info.copy_signature || "";
+    const [codec = "", , size = "", pixFmt = "", fps = "", , sr = ""] = sig.split("|");
+    const cFps = canonFps(fps);
+    const hash = info.extradata_hash || "";
+    const bf = Number.isFinite(info.has_b_frames) ? info.has_b_frames : 0;
+    const dur = Number.isFinite(item?.duration) && item.duration > 0 ? item.duration : 0;
+    const eligibleDeep = Boolean(hash && codec === "h264" && size === "1920x1080" && pixFmt === "yuv420p" && cFps);
+    return { label: item?.label || "", sig, codec, size, pixFmt, fps, cFps, sr, hash, bf, dur, eligibleDeep };
+  });
+
+  const deepGroups = new Map();
+  for (const p of parsed) {
+    if (!p.eligibleDeep) continue;
+    const key = `${p.cFps}|${p.hash}|${p.bf}`;
+    const cur = deepGroups.get(key) || {
+      key,
+      codec: p.codec,
+      size: p.size,
+      pixFmt: p.pixFmt,
+      fps: p.cFps,
+      hash: p.hash,
+      bf: p.bf,
+      sr: p.sr,
+      secs: 0,
+      isDeep: true,
+    };
+    cur.secs += p.dur;
+    deepGroups.set(key, cur);
+  }
+
+  let base = null;
+  if (deepGroups.size) {
+    for (const g of deepGroups.values()) {
+      if (!base || g.secs > base.secs) base = g;
+    }
+  } else {
+    const sigGroups = new Map();
+    for (const p of parsed) {
+      if (!p.sig) continue;
+      const cur = sigGroups.get(p.sig) || {
+        key: p.sig,
+        codec: p.codec,
+        size: p.size,
+        pixFmt: p.pixFmt,
+        fps: p.cFps || p.fps,
+        hash: p.hash,
+        bf: p.bf,
+        sr: p.sr,
+        secs: 0,
+        isDeep: false,
+      };
+      cur.secs += p.dur;
+      sigGroups.set(p.sig, cur);
+    }
+    for (const g of sigGroups.values()) {
+      if (!base || g.secs > base.secs) base = g;
+    }
+  }
+
+  if (!base) return { baseFpsText: "", totalCount: parsed.length, copyCount: parsed.length, convertList: [] };
+
+  const convertList = [];
+  for (const p of parsed) {
+    const sameDeep = base.isDeep && p.eligibleDeep && p.cFps === base.fps && p.hash === base.hash && p.bf === base.bf;
+    const sameSig = !base.isDeep && p.sig === base.key;
+    const sameSr = !p.sr || !base.sr || p.sr === base.sr;
+    if ((sameDeep || sameSig) && sameSr) continue;
+
+    let reason;
+    const fpsCmp = p.cFps || p.fps;
+    if (fpsCmp && base.fps && fpsCmp !== base.fps) {
+      const fpsTxt = fmtFps(p.fps);
+      reason = !sameSr ? `${fpsTxt}fps/${p.sr}Hz` : `${fpsTxt}fps`;
+    } else if (base.isDeep && p.eligibleDeep && (p.hash !== base.hash || p.bf !== base.bf)) {
+      reason = "編碼參數不同";
+    } else if (!sameSr && p.codec === base.codec && p.size === base.size && p.pixFmt === base.pixFmt) {
+      reason = `聲音 ${p.sr}Hz`;
+    } else {
+      reason = "規格不同";
+    }
+    convertList.push({ label: p.label, reason });
+  }
+
+  return {
+    baseFpsText: fmtFps(base.fps),
+    totalCount: parsed.length,
+    copyCount: parsed.length - convertList.length,
+    convertList,
+  };
+}
+
 // --- 完成提示：提示框＋提示音 ---
 // 提示音用 Web Audio 即時合成（正弦／三角波＋音量包絡），不用音效檔。每個音：[相對開始秒數, Hz, 長度秒, 波形]
 

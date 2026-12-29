@@ -389,7 +389,7 @@ fn smart_render_with_fps(
     let mut normalized_indices: HashSet<usize> = HashSet::new();
     let mut t_norm = 0.0;
     let mut norm_done_secs = 0.0;
-    for &i in &pre_norm_indices {
+    for (norm_idx, &i) in pre_norm_indices.iter().enumerate() {
         if shared.stopped() || shared.all_cancel.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
@@ -401,7 +401,11 @@ fn smart_render_with_fps(
             .label
             .clone()
             .unwrap_or_else(|| format!("第 {} 段", i + 1));
-        let stage_msg = format!("顯卡統一「{label}」規格");
+        let stage_msg = format!(
+            "顯卡統一「{label}」規格（{}/{}）",
+            norm_idx + 1,
+            pre_norm_indices.len()
+        );
         let t = Instant::now();
         let mut run_norm = |use_nvenc: bool| -> Result<(), String> {
             let enc = if use_nvenc {

@@ -205,3 +205,62 @@ test("全片縮圖池依單檔長度決定張數，並能從池中穩定切片�
   assert.equal(q1.start, 1200);
   assert.equal(q1.duration, 60);
 });
+
+test("全集規格一致性檢查會比對編碼檔頭與 B-frame（重現 12/28 第 1、2、3、6 段預轉提示）", () => {
+  const { analyzeFullSpecParity } = loadTimeFns();
+  const makeInfo = (fps, sr, bf, hash) => ({
+    copy_signature: `h264|Main|1920x1080|yuv420p|${fps}|aac|${sr}|2`,
+    has_b_frames: bf,
+    extradata_hash: hash,
+  });
+
+  // 重現 12/28 舊素材：4、5 段為基準（29.97fps, bf=0, MD5:e288cf1f...）
+  const r = analyzeFullSpecParity([
+    { label: "第一段", info: makeInfo("30000/1001", "48000", 2, "MD5:4b036fc8"), duration: 1611 },
+    { label: "第二段", info: makeInfo("30/1", "44100", 1, "MD5:eb4159d8"), duration: 1068 },
+    { label: "第三段", info: makeInfo("30000/1001", "48000", 0, "MD5:1c7b52de"), duration: 249 },
+    { label: "第四段", info: makeInfo("30000/1001", "48000", 0, "MD5:e288cf1f"), duration: 2216 },
+    { label: "第五段", info: makeInfo("30000/1001", "48000", 0, "MD5:e288cf1f"), duration: 735 },
+    { label: "第六段", info: makeInfo("30/1", "44100", 1, "MD5:eb4159d8"), duration: 215 },
+  ]);
+  assert.equal(r.baseFpsText, "29.97");
+  assert.equal(r.totalCount, 6);
+  assert.equal(r.copyCount, 2);
+  assert.deepEqual(
+    [...r.convertList.map((x) => ({ label: x.label, reason: x.reason }))],
+    [
+      { label: "第一段", reason: "編碼參數不同" },
+      { label: "第二段", reason: "30fps/44100Hz" },
+      { label: "第三段", reason: "編碼參數不同" },
+      { label: "第六段", reason: "30fps/44100Hz" },
+    ],
+  );
+
+  // 全部同規格時不需預轉
+  const allOk = analyzeFullSpecParity([
+    { label: "第一段", info: makeInfo("30000/1001", "48000", 0, "MD5:e288cf1f"), duration: 1000 },
+    { label: "第二段", info: makeInfo("30000/1001", "48000", 0, "MD5:e288cf1f"), duration: 1000 },
+  ]);
+  assert.equal(allOk.copyCount, 2);
+  assert.equal(allOk.convertList.length, 0);
+
+  // 只有音訊取樣率不同時提示聲音取樣率
+  const srDiff = analyzeFullSpecParity([
+    { label: "第一段", info: makeInfo("30000/1001", "48000", 0, "MD5:e288cf1f"), duration: 1000 },
+    { label: "第二段", info: makeInfo("30000/1001", "44100", 0, "MD5:e288cf1f"), duration: 500 },
+  ]);
+  assert.deepEqual(
+    [...srDiff.convertList.map((x) => ({ label: x.label, reason: x.reason }))],
+    [{ label: "第二段", reason: "聲音 44100Hz" }],
+  );
+
+  // 缺 extradata_hash 時退回用 copy_signature 比對（相容舊快取）
+  const fallback = analyzeFullSpecParity([
+    { label: "第一段", info: { copy_signature: "h264|Main|1920x1080|yuv420p|30000/1001|aac|48000|2" }, duration: 1000 },
+    { label: "第二段", info: { copy_signature: "h264|Main|1920x1080|yuv420p|30/1|aac|48000|2" }, duration: 500 },
+  ]);
+  assert.deepEqual(
+    [...fallback.convertList.map((x) => ({ label: x.label, reason: x.reason }))],
+    [{ label: "第二段", reason: "30fps" }],
+  );
+});
