@@ -5,7 +5,7 @@ use super::Shared;
 use crate::video::{collect_tail, command};
 use keyword_title_core::smart_render;
 use keyword_title_core::video::{self, Encoder, RenderSpec};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -17,10 +17,21 @@ use std::time::{Duration, Instant};
 /// 前面主要在等聲音編碼（約 5 分鐘）
 const SMART_MUX_SHARE: f64 = 0.1;
 
+/// 有異質長段需要先用顯卡預轉時，預轉階段佔進度條的比例（其餘 0.70～0.90 給接點重編與等待聲音）
+const SMART_PRE_NORM_SHARE: f64 = 0.7;
+
 /// 聰明直拷重編小段用的顯卡預設碼率（與本工具 SEG_NVENC 一致，確保 NVENC 段落 SPS/PPS 完全一致）
 const SMART_NVENC_BITRATE: &str = "12M";
+/// 聰明直拷統一的 GOP 長度（與 SEG_NVENC / X264_SEG_ARGS 一致，方便跨機台對齊關鍵格）
+const SMART_GOP_FRAMES: &str = "250";
 /// CPU 重編小段（閃白／裁切處僅數秒）用的畫質參數：比整支重編略高（18）以維持接點畫質一致
 const SMART_X264_CRF: &str = "18";
+
+/// 聰明直拷完成後的摘要資訊（供影片頁顯示直拷與預轉段數）
+pub(crate) struct SmartOutcome {
+    pub(crate) fps: String,
+    pub(crate) summary: String,
+}
 
 pub(super) fn probe_stream(ffprobe: &Path, path: &str) -> Result<smart_render::StreamInfo, String> {
     let out = command(ffprobe)
@@ -72,6 +83,9 @@ pub(super) fn smart_nvenc_args(reference: &smart_render::StreamInfo, fps: &str) 
     if let Some(profile) = smart_render::h264_profile_flag(&reference.profile) {
         out.extend(["-profile:v".into(), profile.into()]);
     }
+    if let Some(level) = smart_render::h264_level_flag(reference.level) {
+        out.extend(["-level:v".into(), level]);
+    }
     match reference.has_b_frames {
         0 => out.extend(["-bf".into(), "0".into()]),
         1 => out.extend(["-bf".into(), "1".into()]),
@@ -82,7 +96,14 @@ pub(super) fn smart_nvenc_args(reference: &smart_render::StreamInfo, fps: &str) 
             "middle".into(),
         ]),
     }
-    out.extend(["-pix_fmt".into(), "yuv420p".into(), "-r".into(), fps.into()]);
+    out.extend([
+        "-g".into(),
+        SMART_GOP_FRAMES.into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-r".into(),
+        fps.into(),
+    ]);
     push_bt709_tags(&mut out, reference);
     out
 }
@@ -116,7 +137,14 @@ pub(super) fn smart_x264_args(reference: &smart_render::StreamInfo, fps: &str) -
         ]),
         _ => out.extend(["-bf".into(), "2".into()]),
     }
-    out.extend(["-pix_fmt".into(), "yuv420p".into(), "-r".into(), fps.into()]);
+    out.extend([
+        "-g".into(),
+        SMART_GOP_FRAMES.into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-r".into(),
+        fps.into(),
+    ]);
     push_bt709_tags(&mut out, reference);
     out
 }
@@ -162,17 +190,18 @@ pub(crate) fn fast_copy_plan(
 }
 
 /// 給影片頁（video）共用的聰明輸出：有閃白或結尾裁切時只重編接點附近，其餘畫面直接複製。
-/// Ok(Some(fps)) 表示成功（回傳實際採用的幀率分數，如 `30/1` 或 `30000/1001`）；Ok(None) 表示不適用，由呼叫端退回整支重編。
+/// Ok(Some(outcome)) 表示成功；Ok(None) 表示不適用，由呼叫端退回整支重編。
 pub(crate) fn smart_render_video(
     cancel: &SmartCancel,
     ffmpeg: &Path,
     ffprobe: &Path,
     spec: &RenderSpec,
     work: &Path,
-    progress: &mut dyn FnMut(f64),
-) -> Result<Option<String>, String> {
+    log: &dyn Fn(String),
+    progress: &mut dyn FnMut(f64, Option<&str>),
+) -> Result<Option<SmartOutcome>, String> {
     let r = smart_render_with_fps(
-        &|_| {},
+        log,
         &cancel.0,
         (ffmpeg, ffprobe),
         spec,
@@ -199,7 +228,33 @@ pub(super) fn smart_render(
     is_all: bool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<bool, String> {
-    smart_render_with_fps(log, shared, tools, spec, work, is_all, progress).map(|r| r.is_some())
+    smart_render_with_fps(log, shared, tools, spec, work, is_all, &mut |p, _| {
+        progress(p)
+    })
+    .map(|r| r.is_some())
+}
+
+fn probe_keyframes_for_clip(
+    ffprobe: &Path,
+    path: &str,
+    used_end: f64,
+    duration: f64,
+    time_base: &str,
+    fps: &str,
+    start_secs: f64,
+) -> Result<Option<Vec<u64>>, String> {
+    let out = command(ffprobe)
+        .args(smart_render::keyframe_probe_args_for(
+            path, used_end, duration,
+        ))
+        .output()
+        .map_err(|e| format!("無法執行 ffprobe：{e}"))?;
+    Ok(smart_render::parse_keyframes_with_start(
+        &String::from_utf8_lossy(&out.stdout),
+        time_base,
+        fps,
+        start_secs,
+    ))
 }
 
 fn smart_render_with_fps(
@@ -209,8 +264,8 @@ fn smart_render_with_fps(
     spec: &RenderSpec,
     work: &Path,
     is_all: bool,
-    progress: &mut dyn FnMut(f64),
-) -> Result<Option<String>, String> {
+    progress: &mut dyn FnMut(f64, Option<&str>),
+) -> Result<Option<SmartOutcome>, String> {
     if spec.clips.is_empty() {
         return Ok(None);
     }
@@ -219,60 +274,52 @@ fn smart_render_with_fps(
         infos.push(probe_stream(ffprobe, &clip.path)?);
     }
     let Some((reference, effective_fps)) = smart_render::pick_reference(spec, &infos) else {
+        log("找不到可作為聰明直拷基準的 1080p 29.97/30fps H.264 段落，改走整支重編".into());
         return Ok(None);
     };
-    let effective_spec = RenderSpec {
+    if spec.force_standard
+        && (!smart_render::same_fps(&effective_fps, smart_render::SMART_FPS_NTSC)
+            || reference.has_b_frames != 0
+            || !reference.profile.eq_ignore_ascii_case("Main")
+            || reference.color_space != "bt709"
+            || reference.color_range != "tv")
+    {
+        log("已啟用統一全集直拷規格（29.97fps Main bt709），來源無相容基準，直接統一重編".into());
+        return Ok(None);
+    }
+    let mut work_spec = RenderSpec {
         fps: effective_fps.clone(),
         ..spec.clone()
     };
-    let spec = &effective_spec;
-    let Some(fd) = smart_render::frame_secs(&spec.fps) else {
+    let Some(fd) = smart_render::frame_secs(&work_spec.fps) else {
         return Ok(None);
     };
-    let mut media = Vec::with_capacity(spec.clips.len());
-    for (clip, info) in spec.clips.iter().zip(&infos) {
+    let mut media = Vec::with_capacity(work_spec.clips.len());
+    for (clip, info) in work_spec.clips.iter().zip(&infos) {
         let mut m = smart_render::Media {
             frames: info.frames,
             ..Default::default()
         };
-        if smart_render::is_copyable(clip, info, &reference, spec) {
-            let out = command(ffprobe)
-                .args(smart_render::keyframe_probe_args_for(
-                    &clip.path,
-                    clip.trim_end(),
-                    clip.duration,
-                ))
-                .output()
-                .map_err(|e| format!("無法執行 ffprobe：{e}"))?;
-            if let Some(k) = smart_render::parse_keyframes(
-                &String::from_utf8_lossy(&out.stdout),
+        if smart_render::is_copyable(clip, info, &reference, &work_spec) {
+            if let Some(k) = probe_keyframes_for_clip(
+                ffprobe,
+                &clip.path,
+                clip.trim_end(),
+                clip.duration,
                 &info.time_base,
-                &spec.fps,
-            ) {
+                &work_spec.fps,
+                info.start,
+            )? {
                 m.keyframes = k;
                 m.copyable = true;
             }
         }
         media.push(m);
     }
-    let Some(parts) = smart_render::plan(spec, &media) else {
-        return Ok(None);
-    };
     let _ = std::fs::remove_dir_all(work);
     std::fs::create_dir_all(work).map_err(|e| format!("無法建立 {}：{e}", work.display()))?;
 
-    let run_secs = |run: &[smart_render::RunPart]| -> f64 {
-        run.iter()
-            .map(|p| {
-                let c = &spec.clips[p.clip];
-                let a = p.from.map_or(0.0, |f| f as f64 * fd);
-                let b = p.to.map_or(c.used_duration(), |t| t as f64 * fd);
-                (b - a).max(0.0)
-            })
-            .sum()
-    };
     let total_secs = video::output_duration(spec);
-
     let t_start = Instant::now();
     let audio_path = work.join("audio.m4a");
     let audio_copy = smart_render::can_copy_audio(spec);
@@ -291,6 +338,7 @@ fn smart_render_with_fps(
             &audio_path.display().to_string(),
         )
     };
+    // 音訊先用原始 spec 背景平行處理（不受後續影片預正規化替換影響）
     let mut audio = KillOnDrop(Some(
         command(ffmpeg)
             .args(&audio_cmd_args)
@@ -315,11 +363,154 @@ fn smart_render_with_fps(
         });
         (err, at)
     };
+
+    // 單段 GPU 預正規化：超過門檻的異質段落先逐段轉成基準規格，避免整條併入巨型 Run 跑 CPU framemd5
+    let pre_norm_indices: Vec<usize> = work_spec
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(i, clip)| smart_render::should_pre_normalize(clip, media[*i].copyable))
+        .map(|(i, _)| i)
+        .collect();
+    let pre_norm_total_secs: f64 = pre_norm_indices
+        .iter()
+        .map(|&i| work_spec.clips[i].used_duration())
+        .sum();
+    let work_base_share = if pre_norm_total_secs > 0.0 {
+        SMART_PRE_NORM_SHARE
+    } else {
+        0.0
+    };
     let audio_progress = || {
-        (*audio_at.lock().unwrap() / total_secs.max(1.0)).clamp(0.0, 1.0) * (1.0 - SMART_MUX_SHARE)
+        let a = (*audio_at.lock().unwrap() / total_secs.max(1.0)).clamp(0.0, 1.0);
+        work_base_share + a * (1.0 - SMART_MUX_SHARE - work_base_share)
     };
 
+    let mut normalized_indices: HashSet<usize> = HashSet::new();
+    let mut t_norm = 0.0;
+    let mut norm_done_secs = 0.0;
+    for &i in &pre_norm_indices {
+        if shared.stopped() || shared.all_cancel.load(Ordering::SeqCst) {
+            return Err("已停止".into());
+        }
+        let orig_clip = work_spec.clips[i].clone();
+        let clip_dur = orig_clip.used_duration();
+        let norm_path = work.join(format!("norm_{i}.mp4"));
+        let norm_str = norm_path.display().to_string();
+        let label = orig_clip
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("第 {} 段", i + 1));
+        let stage_msg = format!("顯卡統一「{label}」規格");
+        let t = Instant::now();
+        let mut run_norm = |use_nvenc: bool| -> Result<(), String> {
+            let enc = if use_nvenc {
+                smart_nvenc_args(&reference, &work_spec.fps)
+            } else {
+                smart_x264_args(&reference, &work_spec.fps)
+            };
+            let args = smart_render::normalize_clip_args(&orig_clip, &work_spec, &enc, &norm_str);
+            run_ffmpeg(shared, ffmpeg, &args, clip_dur, is_all, &mut |p| {
+                let frac = ((norm_done_secs + clip_dur * p) / pre_norm_total_secs.max(1.0))
+                    .clamp(0.0, 1.0);
+                progress(frac * SMART_PRE_NORM_SHARE, Some(&stage_msg));
+            })
+        };
+        let norm_res = if work_spec.encoder == Encoder::Nvenc {
+            match run_norm(true) {
+                Ok(()) => Ok(()),
+                Err(e) if !shared.stopped() && !shared.all_cancel.load(Ordering::SeqCst) => {
+                    log(format!(
+                        "顯卡預轉「{label}」失敗，改用 CPU：{}",
+                        e.lines().last().unwrap_or("")
+                    ));
+                    run_norm(false)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            run_norm(false)
+        };
+        t_norm += t.elapsed().as_secs_f64();
+        norm_done_secs += clip_dur;
+        if let Err(e) = norm_res {
+            if shared.stopped() || shared.all_cancel.load(Ordering::SeqCst) {
+                return Err(e);
+            }
+            let _ = std::fs::remove_file(&norm_path);
+            log(format!(
+                "「{label}」預轉失敗，維持原檔處理：{}",
+                e.lines().last().unwrap_or("")
+            ));
+            continue;
+        }
+        let norm_info = probe_stream(ffprobe, &norm_str)?;
+        let norm_dur = (norm_info.frames as f64 * fd).max(0.01);
+        let probe_clip = video::Clip {
+            path: norm_str.clone(),
+            duration: norm_dur,
+            start: None,
+            end: None,
+            ..orig_clip.clone()
+        };
+        if smart_render::is_copyable(&probe_clip, &norm_info, &reference, &work_spec) {
+            if let Some(k) = probe_keyframes_for_clip(
+                ffprobe,
+                &norm_str,
+                norm_dur,
+                norm_dur,
+                &norm_info.time_base,
+                &work_spec.fps,
+                norm_info.start,
+            )? {
+                if k.contains(&0) {
+                    work_spec.clips[i] = probe_clip;
+                    media[i] = smart_render::Media {
+                        frames: norm_info.frames,
+                        keyframes: k,
+                        copyable: true,
+                    };
+                    normalized_indices.insert(i);
+                    log(format!(
+                        "已預轉「{label}」（{:.1} 分鐘，耗時 {:.0} 秒）→ 併入直拷",
+                        norm_dur / 60.0,
+                        t.elapsed().as_secs_f64()
+                    ));
+                    continue;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&norm_path);
+        log(format!(
+            "「{label}」預轉後編碼檔頭與基準不一致（{} ≠ {}），不硬接直拷",
+            norm_info.extradata_hash, reference.extradata_hash
+        ));
+    }
+
+    let spec = &work_spec;
+    let Some(parts) = smart_render::plan(spec, &media) else {
+        log("預轉後仍無可直拷段落，改走整支重編".into());
+        return Ok(None);
+    };
+    // 安全防呆：任何帶 lookahead（需跑 CPU framemd5）的 Run 超過上限就直接退回，杜絕數十分鐘 CPU 雜湊
+    for (k, part) in parts.iter().enumerate() {
+        if matches!(part, smart_render::Part::Run(_)) {
+            let (run, target) = smart_render::with_lookahead(spec, &parts, k);
+            if target.is_some() {
+                let dur = smart_render::run_duration_secs(spec, &run, fd);
+                if dur > smart_render::MAX_LOOKAHEAD_RUN_SECS {
+                    log(format!(
+                        "接點重編區間長達 {dur:.0} 秒（超過 {:.0} 秒安全上限），改走整支重編以避免 CPU 長時間雜湊",
+                        smart_render::MAX_LOOKAHEAD_RUN_SECS
+                    ));
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     let mut files: Vec<smart_render::ListEntry> = Vec::new();
+    let mut copied_clip_indices: HashSet<usize> = HashSet::new();
     let (mut t_split, mut t_enc) = (0.0, 0.0);
     let mut pos: u64 = 0;
     let mut copied: u64 = 0;
@@ -327,6 +518,7 @@ fn smart_render_with_fps(
     for (k, part) in parts.iter().enumerate() {
         match part {
             smart_render::Part::Copy { clip, from, to } => {
+                copied_clip_indices.insert(*clip);
                 let m = &media[*clip];
                 let path = &spec.clips[*clip].path;
                 let piece = if *from == 0 && *to == m.frames {
@@ -344,7 +536,7 @@ fn smart_render_with_fps(
                         &smart_render::split_args(path, &cuts, &pattern.display().to_string()),
                         m.frames as f64 * fd,
                         is_all,
-                        &mut |_| progress(audio_progress()),
+                        &mut |_| progress(audio_progress(), Some("切出直拷畫面")),
                     )?;
                     t_split += t.elapsed().as_secs_f64();
                     let idx = usize::from(*from > 0);
@@ -432,7 +624,7 @@ fn smart_render_with_fps(
                     }
                     None => None,
                 };
-                let run_dur = run_secs(&run);
+                let run_dur = smart_render::run_duration_secs(spec, &run, fd);
                 let out_str = out.display().to_string();
                 let mut encode_run = |use_nvenc: bool| -> Result<smart_render::StreamInfo, String> {
                     let mut enc = if use_nvenc {
@@ -445,7 +637,7 @@ fn smart_render_with_fps(
                     }
                     let args = smart_render::run_args(spec, &run, run_start, &enc, &out_str)?;
                     run_ffmpeg(shared, ffmpeg, &args, run_dur, is_all, &mut |_| {
-                        progress(audio_progress())
+                        progress(audio_progress(), Some("重編閃白接點"))
                     })?;
                     let got = probe_stream(ffprobe, &out_str)?;
                     if !smart_render::is_run_compatible(&got, &reference, &spec.fps) {
@@ -500,7 +692,7 @@ fn smart_render_with_fps(
             shared.take_render_child(audio_id);
             break s;
         }
-        progress(audio_progress());
+        progress(audio_progress(), Some("等待聲音處理完成"));
         std::thread::sleep(Duration::from_millis(200));
     };
     if !status.success() {
@@ -538,7 +730,12 @@ fn smart_render_with_fps(
         ),
         total_secs,
         is_all,
-        &mut |p| progress(1.0 - SMART_MUX_SHARE + SMART_MUX_SHARE * p),
+        &mut |p| {
+            progress(
+                1.0 - SMART_MUX_SHARE + SMART_MUX_SHARE * p,
+                Some("合成成品"),
+            )
+        },
     )?;
     let t_mux = t.elapsed().as_secs_f64();
     let got = probe_stream(ffprobe, &spec.output)?;
@@ -549,16 +746,29 @@ fn smart_render_with_fps(
             got.frames
         ));
     }
+    let orig_copied = copied_clip_indices
+        .iter()
+        .filter(|i| !normalized_indices.contains(i))
+        .count();
+    let norm_count = normalized_indices.len();
+    let summary = if norm_count > 0 {
+        format!("直拷 {orig_copied} 段、顯卡預轉 {norm_count} 段")
+    } else {
+        format!("直拷 {orig_copied} 段")
+    };
     log(format!(
-        "只重編閃白附近（{}fps）：直接複製 {:.1} 分鐘、重新編碼 {:.0} 秒，共 {:.0} 秒\
-         （切開 {t_split:.0} 秒、重編 {t_enc:.0} 秒、再等聲音 {t_audio:.0} 秒、合成 {t_mux:.0} 秒）",
+        "只重編閃白附近（{}fps，{summary}）：直接複製 {:.1} 分鐘、重編接點 {:.0} 秒，共 {:.0} 秒\
+         （預轉 {t_norm:.0} 秒、切開 {t_split:.0} 秒、重編 {t_enc:.0} 秒、再等聲音 {t_audio:.0} 秒、合成 {t_mux:.0} 秒）",
         video::pretty_fps(&effective_fps),
         copied as f64 * fd / 60.0,
         (pos - copied) as f64 * fd,
         t_start.elapsed().as_secs_f64()
     ));
-    progress(1.0);
-    Ok(Some(effective_fps))
+    progress(1.0, Some("完成"));
+    Ok(Some(SmartOutcome {
+        fps: effective_fps,
+        summary,
+    }))
 }
 
 /// 做到一半出錯（或按停止）時，另外跑的聲音也要一起停

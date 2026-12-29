@@ -275,7 +275,14 @@ fn promo_like(
         "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30000/1001,format=yuv420p"
     };
     let base: Vec<String> = [
-        "-hide_banner", "-y", "-loglevel", "error", "-i", src, "-vf", vf,
+        "-hide_banner",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        src,
+        "-vf",
+        vf,
     ]
     .map(String::from)
     .to_vec();
@@ -414,6 +421,7 @@ fn render_chain(
         fps: "30000/1001".into(),
         encoder: cfg.encoder.unwrap_or(Encoder::X264),
         output: tmp.display().to_string(),
+        force_standard: false,
     };
     let list = Path::new(&cfg.output_dir)
         .join(".autocut")
@@ -686,6 +694,7 @@ fn render_all(
         fps: "30000/1001".into(),
         encoder: cfg.encoder.unwrap_or(Encoder::X264),
         output: tmp.display().to_string(),
+        force_standard: false,
     };
     let (places, _) = video::plan(&spec);
     let chapters = seg_at
@@ -770,6 +779,7 @@ fn concat_all(
         fps: "30000/1001".into(),
         encoder: cfg.encoder.unwrap_or(Encoder::X264),
         output: tmp.display().to_string(),
+        force_standard: false,
     };
     let (places, _) = video::plan(&spec);
     let chapters = seg_at

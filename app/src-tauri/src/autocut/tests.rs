@@ -524,6 +524,7 @@ mod smart_render_tests {
             fps: "30000/1001".into(),
             encoder: Encoder::Nvenc,
             output: out.clone(),
+            force_standard: false,
         };
         let work = PathBuf::from(&out).with_extension("smart");
         let shared = Shared::default();
@@ -584,6 +585,7 @@ mod smart_render_tests {
             fps: "30000/1001".into(),
             encoder: Encoder::Nvenc,
             output: out.clone(),
+            force_standard: false,
         };
         let work = PathBuf::from(&out).with_extension("smart");
         let shared = Shared::default();

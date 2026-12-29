@@ -17,6 +17,14 @@ pub const KEYFRAME_WINDOW_SECS: f64 = 30.0;
 pub const SMART_FPS_NTSC: &str = "30000/1001";
 pub const SMART_FPS_30: &str = "30/1";
 
+/// 單段不符基準規格且超過此秒數時，先單獨用顯卡正規化再進聰明直拷：
+/// 避免數十分鐘的異質段落併入巨型 Run，導致 CPU 逐格跑 framemd5 雜湊
+pub const PRE_NORMALIZE_MIN_SECS: f64 = 30.0;
+
+/// 帶 lookahead（需跑 CPU framemd5 對齊接點）的單一 Run 上限（秒）：
+/// 正常閃白接點＋45 秒 promo 約 60 秒內，超過則禁止跑全段 framemd5 以防卡死 CPU
+pub const MAX_LOOKAHEAD_RUN_SECS: f64 = 90.0;
+
 /// H.264 常見 1080p level 範圍（3.0～5.2），超出時不額外強制指定 `-level`
 const MIN_H264_LEVEL: i32 = 30;
 const MAX_H264_LEVEL: i32 = 52;
@@ -606,8 +614,23 @@ pub fn keyframe_probe_args_for(path: &str, used_end: f64, duration: f64) -> Vec<
 
 /// `pts,flags` 每行一個封包 → 關鍵格是第幾格。有關鍵格不在整數格上（不是固定幀率）就回 `None`
 pub fn parse_keyframes(csv: &str, time_base: &str, fps: &str) -> Option<Vec<u64>> {
+    parse_keyframes_with_start(csv, time_base, fps, 0.0)
+}
+
+/// 同 [`parse_keyframes`]，但先扣除串流起始時間 `start_secs`，容忍 AAC priming 等造成的非零 `start_pts` 偏移
+pub fn parse_keyframes_with_start(
+    csv: &str,
+    time_base: &str,
+    fps: &str,
+    start_secs: f64,
+) -> Option<Vec<u64>> {
     let tb = parse_rational(time_base)?;
     let fd = frame_secs(fps)?;
+    let base = if start_secs.is_finite() {
+        start_secs
+    } else {
+        0.0
+    };
     let mut out = Vec::new();
     for line in csv.lines() {
         let mut it = line.trim().split(',');
@@ -618,7 +641,7 @@ pub fn parse_keyframes(csv: &str, time_base: &str, fps: &str) -> Option<Vec<u64>
             continue;
         }
         let pts: i64 = pts.parse().ok()?;
-        let f = pts as f64 * tb / fd;
+        let f = (pts as f64 * tb - base) / fd;
         if f < -0.01 || (f - f.round()).abs() > 0.01 {
             return None;
         }
@@ -627,6 +650,49 @@ pub fn parse_keyframes(csv: &str, time_base: &str, fps: &str) -> Option<Vec<u64>
     out.sort_unstable();
     out.dedup();
     Some(out)
+}
+
+/// 這支素材是否應先單段轉成基準規格再進聰明直拷
+pub fn should_pre_normalize(clip: &Clip, copyable: bool) -> bool {
+    !copyable && clip.used_duration() >= PRE_NORMALIZE_MIN_SECS
+}
+
+/// 單一 `Run`（重編小段）的實際秒數
+pub fn run_duration_secs(spec: &RenderSpec, run: &[RunPart], fd: f64) -> f64 {
+    run.iter()
+        .map(|p| {
+            let c = &spec.clips[p.clip];
+            let a = p.from.map_or(0.0, |f| f as f64 * fd);
+            let b = p.to.map_or(c.used_duration(), |t| t as f64 * fd);
+            (b - a).max(0.0)
+        })
+        .sum()
+}
+
+/// 單段正規化轉碼參數（純影像，聲音由 `audio_args` 平行處理），只轉實際使用的 `[trim_start, trim_end]`
+pub fn normalize_clip_args(
+    clip: &Clip,
+    spec: &RenderSpec,
+    enc: &[String],
+    output: &str,
+) -> Vec<String> {
+    let mut args = strings(&["-hide_banner", "-y", "-loglevel", "error"]);
+    args.extend(input_args(clip));
+    let (w, h, fps) = (spec.width, spec.height, &spec.fps);
+    let force_bt709 = enc.iter().any(|a| a == "-colorspace");
+    let vf = if force_bt709 {
+        format!(
+            "setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+        )
+    } else {
+        format!(
+            "setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p"
+        )
+    };
+    args.extend(["-vf".into(), vf, "-an".into()]);
+    args.extend(enc.iter().cloned());
+    video::push_output_flags(&mut args, false, output);
+    args
 }
 
 /// 從各段素材挑出最適合當聰明直拷基準的規格與目標幀率（支援 29.97fps 與 30fps，不限編碼器來源）：
@@ -699,6 +765,15 @@ pub fn fast_copy_entries(
     let reference = &infos[0];
     let fps = canonical_smart_fps(&reference.frame_rate)?;
     if reference.extradata_hash.is_empty() {
+        return None;
+    }
+    if spec.force_standard
+        && (fps != SMART_FPS_NTSC
+            || reference.has_b_frames != 0
+            || !reference.profile.eq_ignore_ascii_case("Main")
+            || reference.color_space != "bt709"
+            || reference.color_range != "tv")
+    {
         return None;
     }
     let mut entries = Vec::with_capacity(spec.clips.len());

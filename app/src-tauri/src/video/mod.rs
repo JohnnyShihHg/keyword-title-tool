@@ -830,6 +830,8 @@ pub async fn download_youtube(app: AppHandle, url: String) -> Result<String, Str
 struct RenderProgress {
     seconds: f64,
     total: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -841,6 +843,9 @@ pub struct RenderResult {
     smart: bool,
     /// 實際輸出的幀率顯示文字（例如 `"29.97"` 或 `"30"`）
     fps: String,
+    /// 直拷／預轉段數或退回重編的原因摘要
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 struct RunningGuard(Arc<AtomicBool>);
@@ -906,24 +911,30 @@ pub async fn render_video(
         }
 
         // 有閃白、結尾裁切或快速模式檔頭不完全一致時優先走聰明直拷（只重編接點附近，其餘畫面直接複製；不適用或失敗則退回整支重編）
+        let mut fallback_detail: Option<String> = None;
         if !fast {
             if let Some(ffprobe) = ffprobe.as_deref() {
                 let handle = Arc::new(crate::autocut::SmartCancel::new());
                 *smart_slot.lock().unwrap() = Some(handle.clone());
                 let work =
                     Path::new(&output).with_extension(format!("smart_{}", std::process::id()));
+                let last_note: Mutex<Option<String>> = Mutex::new(None);
                 let smart_res = crate::autocut::smart_render_video(
                     &handle,
                     &ffmpeg,
                     ffprobe,
                     &spec,
                     &work,
-                    &mut |p| {
+                    &|msg| {
+                        *last_note.lock().unwrap() = Some(msg);
+                    },
+                    &mut |p, stage| {
                         let _ = app.emit(
                             "render-progress",
                             RenderProgress {
                                 seconds: (p * total).clamp(0.0, total),
                                 total,
+                                stage: stage.map(str::to_string),
                             },
                         );
                     },
@@ -933,13 +944,25 @@ pub async fn render_video(
                     let _ = std::fs::remove_file(&output);
                     return Err("已取消".to_string());
                 }
-                if let Ok(Some(smart_fps)) = smart_res {
-                    return Ok(RenderResult {
-                        output,
-                        fast: false,
-                        smart: true,
-                        fps: video::pretty_fps(&smart_fps),
-                    });
+                match smart_res {
+                    Ok(Some(outcome)) => {
+                        return Ok(RenderResult {
+                            output,
+                            fast: false,
+                            smart: true,
+                            fps: video::pretty_fps(&outcome.fps),
+                            detail: Some(outcome.summary),
+                        });
+                    }
+                    Ok(None) => {
+                        fallback_detail = last_note.into_inner().unwrap_or(None);
+                    }
+                    Err(e) => {
+                        let tail = e.lines().last().unwrap_or(&e).trim().to_string();
+                        if !tail.is_empty() {
+                            fallback_detail = Some(format!("聰明直拷失敗，已改走重編：{tail}"));
+                        }
+                    }
                 }
                 let _ = std::fs::remove_file(&output);
             }
@@ -958,7 +981,14 @@ pub async fn render_video(
 
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(seconds) = video::parse_progress_line(&line) {
-                    let _ = app.emit("render-progress", RenderProgress { seconds, total });
+                    let _ = app.emit(
+                        "render-progress",
+                        RenderProgress {
+                            seconds,
+                            total,
+                            stage: None,
+                        },
+                    );
                 }
             }
 
@@ -1006,6 +1036,7 @@ pub async fn render_video(
                 fast: true,
                 smart: false,
                 fps: fast_fps,
+                detail: None,
             });
         }
 
@@ -1024,6 +1055,7 @@ pub async fn render_video(
             fast: false,
             smart: false,
             fps: video::pretty_fps(&spec.fps),
+            detail: fallback_detail,
         })
     })
     .await

@@ -33,7 +33,7 @@ pub(super) fn preferred_audio_codec() -> &'static str {
 
 /// 各段成品的顯示卡編碼參數（p2 實測在 Pascal P2000/P5000 上比 p5 快約 1.8 倍且 12M 畫質一致）。
 /// 聰明輸出重編的小段也用這組，檔頭（SPS／PPS）才會一模一樣、接得起來
-pub(super) const SEG_NVENC: [&str; 22] = [
+pub(super) const SEG_NVENC: [&str; 26] = [
     "-c:v",
     "h264_nvenc",
     "-preset",
@@ -42,8 +42,12 @@ pub(super) const SEG_NVENC: [&str; 22] = [
     "12M",
     "-profile:v",
     "main",
+    "-level:v",
+    "4.0",
     "-bf",
     "0",
+    "-g",
+    "250",
     "-pix_fmt",
     "yuv420p",
     "-r",
@@ -59,7 +63,7 @@ pub(super) const SEG_NVENC: [&str; 22] = [
 ];
 
 /// NVENC 不可用時退回的 CPU 編碼參數（與 SEG_NVENC 維持相同幀率、色彩標註與像素格式）
-pub(super) const X264_SEG_ARGS: [&str; 22] = [
+pub(super) const X264_SEG_ARGS: [&str; 26] = [
     "-c:v",
     "libx264",
     "-preset",
@@ -68,8 +72,12 @@ pub(super) const X264_SEG_ARGS: [&str; 22] = [
     "20",
     "-profile:v",
     "main",
+    "-level",
+    "4.0",
     "-bf",
     "0",
+    "-g",
+    "250",
     "-pix_fmt",
     "yuv420p",
     "-r",

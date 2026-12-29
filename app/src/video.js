@@ -59,6 +59,36 @@ const full = createPanel(
       const n = item.segment;
       return !n || (segFlash[n]?.state !== "running" && segPromoTail[n]?.state !== "running");
     },
+    renderFastInfo: (fastInfo, seq) => {
+      const mains = seq.filter((item) => item.kind === "main");
+      if (!mains.length) return fastInfo.replaceChildren();
+      const target = dominantPromoTarget(mains.map((item) => store[item.key]));
+      const baseFields = (target.targetSignature || "").split("|");
+      const baseFps = baseFields[4] || "";
+      const baseSr = baseFields[6] || "";
+      const diff = [];
+      for (const item of mains) {
+        const sig = store[item.key]?.info?.copy_signature || "";
+        const f = sig.split("|");
+        const fps = f[4] || "";
+        const sr = f[6] || "";
+        if (fps !== baseFps || sr !== baseSr) {
+          const fpsTxt = fps === "30000/1001" ? "29.97" : fps === "30/1" ? "30" : fps;
+          const note = sr && sr !== baseSr ? `${fpsTxt}fps/${sr}Hz` : `${fpsTxt}fps`;
+          diff.push(`第${segName(item.segment)}段（${note}）`);
+        }
+      }
+      if (!diff.length) {
+        fastInfo.replaceChildren(
+          mkEl("span", { className: "fast-yes", textContent: "⚡ 各段規格一致，全集將走聰明直拷（只重編閃白接點）" }),
+        );
+      } else {
+        fastInfo.replaceChildren(
+          mkEl("span", { className: "fast-no", textContent: "將自動預轉異質段落再直拷：" }),
+          `${diff.join("、")}與主體規格不同，輸出時會先用顯卡統一這 ${diff.length} 段。`,
+        );
+      }
+    },
     autoOpenTrim: true,
   },
 );

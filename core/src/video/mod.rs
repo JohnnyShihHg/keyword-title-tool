@@ -142,8 +142,12 @@ impl Encoder {
                 "20",
                 "-profile:v",
                 "main",
+                "-level",
+                "4.0",
                 "-bf",
                 "0",
+                "-g",
+                "250",
             ],
             Encoder::Nvenc => &[
                 "-preset",
@@ -152,8 +156,12 @@ impl Encoder {
                 "12M",
                 "-profile:v",
                 "main",
+                "-level:v",
+                "4.0",
                 "-bf",
                 "0",
+                "-g",
+                "250",
             ],
             Encoder::Qsv => &["-preset", "medium", "-global_quality", "21"],
             Encoder::Amf => &[
@@ -197,6 +205,9 @@ pub struct RenderSpec {
     pub fps: String,
     pub encoder: Encoder,
     pub output: String,
+    /// 強制統一成全集直拷標準規格（29.97fps、Main、bt709、AAC 48kHz stereo）
+    #[serde(default)]
+    pub force_standard: bool,
 }
 
 /// 每段在成品上的位置。
@@ -471,6 +482,30 @@ pub fn copy_blockers(spec: &RenderSpec) -> Vec<String> {
             pretty_fps(first_fields.get(4).map(String::as_str).unwrap_or(""))
         ));
     }
+    if spec.force_standard {
+        let fps = first_fields.get(4).map(String::as_str).unwrap_or("");
+        if !crate::smart_render::same_fps(fps, crate::smart_render::SMART_FPS_NTSC) {
+            reasons.push(format!(
+                "已啟用統一全集直拷規格：來源幀率 {} ≠ 29.97",
+                pretty_fps(fps)
+            ));
+        }
+        let profile = first_fields.get(1).map(String::as_str).unwrap_or("");
+        if !profile.eq_ignore_ascii_case("Main") {
+            reasons.push(format!("已啟用統一全集直拷規格：profile {profile} ≠ Main"));
+        }
+        let audio = (
+            first_fields.get(5).map(String::as_str).unwrap_or(""),
+            first_fields.get(6).map(String::as_str).unwrap_or(""),
+            first_fields.get(7).map(String::as_str).unwrap_or(""),
+        );
+        if audio != ("aac", "48000", "2") {
+            reasons.push(format!(
+                "已啟用統一全集直拷規格：聲音 {} {}Hz {}ch ≠ aac 48000Hz 2ch",
+                audio.0, audio.1, audio.2
+            ));
+        }
+    }
     for (i, c) in spec.clips.iter().enumerate().skip(1) {
         let Some(sig) = c.signature.as_deref() else {
             reasons.push(format!("讀不到「{}」的規格", name(i, c)));
@@ -730,6 +765,9 @@ pub fn pick_best_promo<'a>(
 /// 依素材規格指紋自動選擇輸出幀率（支援 `30000/1001` 與 `30/1`）：
 /// 統計符合目標解析度的 29.97fps 與 30fps 總時長，30fps 較長時採用 `30/1`，其餘維持預設。
 pub fn resolve_output_fps(spec: &RenderSpec) -> String {
+    if spec.force_standard {
+        return crate::smart_render::SMART_FPS_NTSC.to_string();
+    }
     let want_size = format!("{}x{}", spec.width, spec.height);
     let (mut dur_ntsc, mut dur_30) = (0.0f64, 0.0f64);
     for clip in &spec.clips {

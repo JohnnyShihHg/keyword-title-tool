@@ -662,8 +662,10 @@ function dominantPromoTarget(clips) {
   return best ? { targetSignature: best.sig, targetFps: best.fps } : { targetSignature: null, targetFps: "" };
 }
 
-async function resolvePromo(configuredPath, clips = []) {
-  const { targetSignature, targetFps } = dominantPromoTarget(clips);
+async function resolvePromo(configuredPath, clips = [], { forceFps = "" } = {}) {
+  const { targetSignature, targetFps } = forceFps
+    ? { targetSignature: null, targetFps: forceFps }
+    : dominantPromoTarget(clips);
   const res = await invoke("resolve_promo", {
     path: configuredPath,
     targetSignature,

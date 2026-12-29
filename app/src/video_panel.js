@@ -63,6 +63,7 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
       ...OUTPUT,
       encoder: "x264",
       output: "",
+      force_standard: !!hooks.forceStandard?.(),
       ...extra,
     };
   }
@@ -231,8 +232,11 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
     const ruler = el("Ruler");
     const fastInfo = el("FastInfo");
     if (fastInfo) {
-      if (!seq.length) fastInfo.replaceChildren();
-      else if (fastBlockers.length) {
+      if (hooks.renderFastInfo) {
+        hooks.renderFastInfo(fastInfo, seq, fastBlockers);
+      } else if (!seq.length) {
+        fastInfo.replaceChildren();
+      } else if (fastBlockers.length) {
         fastInfo.replaceChildren(
           mkEl("span", { className: "fast-no", textContent: "素材格式不一致，需要重新編碼（較慢）：" }),
           fastBlockers.join("；"),
@@ -1293,8 +1297,9 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
       progress.value = Math.min(frac, 0.99);
       const elapsed = (Date.now() - startedAt) / 1000;
       const remain = frac > 0.02 ? (elapsed / frac) * (1 - frac) : null;
+      const label = p.stage ? p.stage : `輸出中（${encoderName}）`;
       status.textContent =
-        `輸出中（${encoderName}）${Math.min(99, Math.floor(frac * 100))}%` +
+        `${label} ${Math.min(99, Math.floor(frac * 100))}%` +
         (remain != null ? ` · 編碼剩約 ${fmtTime(remain)}（之後還要收尾）` : "");
     });
     try {
@@ -1303,11 +1308,12 @@ function createPanel(prefix, buildSequence, defaultName, hooks = {}) {
       lastOutputKey = renderKey;
       progress.value = 1;
       const fpsNote = result.fps ? ` ${result.fps}fps` : "";
+      const detailNote = result.detail ? `（${result.detail}）` : "";
       const mode = result.fast
         ? `快速模式${fpsNote}，畫面未重新編碼`
         : result.smart
-          ? `聰明直拷${fpsNote}（僅重編閃白與裁切處）`
-          : `${encoderName}${fpsNote}`;
+          ? `聰明直拷${fpsNote}${detailNote || "（僅重編閃白與裁切處）"}`
+          : `${encoderName}${fpsNote}${detailNote}`;
       status.textContent = `✓ 完成（${mode}，花了 ${fmtTime((Date.now() - startedAt) / 1000)}）：${lastOutput}`;
       el("PreviewBtn").classList.remove("hidden");
       updatePreviewBtn();

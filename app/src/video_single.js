@@ -84,7 +84,8 @@ async function loadPromoBlock(b) {
     await setClip(b.id, null);
   } else {
     try {
-      const res = await resolvePromo(path, singleMainClips());
+      const forceFps = $("singleForceStandard")?.checked ? "30000/1001" : "";
+      const res = await resolvePromo(path, singleMainClips(), { forceFps });
       if (store[b.id]?.path !== res.path) await setClip(b.id, res.path);
       b.status = `${baseName(res.path)} · ${describe(res.info)}${res.switched ? "（自動對齊）" : ""}`;
     } catch (e) {
@@ -350,7 +351,13 @@ const single = createPanel("single", blockSequence, () => $("partSelect").value,
     saveBlocks();
     await applyTrim(b);
   },
+  forceStandard: () => !!$("singleForceStandard")?.checked,
   autoOpenTrim: true,
+});
+
+$("singleForceStandard")?.addEventListener("change", async () => {
+  await syncSinglePromos();
+  single.refresh();
 });
 
 document.querySelectorAll("[data-add]").forEach((btn) =>

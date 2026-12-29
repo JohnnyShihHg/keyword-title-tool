@@ -199,6 +199,12 @@
           <button class="ghost small pick-out-dir">變更資料夾</button>
         </div>
         <div class="vrow">
+          <span class="vlabel">規格</span>
+          <label class="vinfo" title="若來源為剪映 30fps，會先用顯卡轉成 29.97fps 標準規格，之後合全集可直接直拷；原為工具 29.97fps 則維持快速直拷">
+            <input id="singleForceStandard" type="checkbox" checked /> 統一成全集直拷規格（29.97fps）
+          </label>
+        </div>
+        <div class="vrow">
           <span class="vlabel"></span>
           <button id="singleRenderBtn" class="render-btn">開始輸出</button>
           <button id="singleCancelBtn" class="ghost danger hidden">取消</button>
@@ -232,6 +238,7 @@
         </div>
         <div id="fullTimeline" class="timeline"></div>
         <div id="fullRuler" class="ruler"></div>
+        <div id="fullFastInfo" class="fast-info muted"></div>
         <div class="vrow">
           <span class="vlabel">章節</span>
           <button id="fillChaptersBtn" class="ghost">把各段時間填回文稿</button>

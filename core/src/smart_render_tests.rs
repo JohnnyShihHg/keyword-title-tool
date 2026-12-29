@@ -26,6 +26,7 @@ fn spec(clips: Vec<Clip>) -> RenderSpec {
         fps: "30000/1001".into(),
         encoder: Encoder::Nvenc,
         output: "out.mp4".into(),
+        force_standard: false,
     }
 }
 
@@ -852,9 +853,129 @@ fn fast_copy_entries_requires_matching_extradata_bframes_color_and_size() {
             StreamInfo {
                 width: 1280,
                 height: 720,
+                ..ok2.clone()
+            }
+        ]
+    )
+    .is_none());
+
+    // force_standard=true：只接受 29.97fps、Main、bf=0、bt709 tv
+    let mut std_spec = s.clone();
+    std_spec.force_standard = true;
+    assert!(fast_copy_entries(&std_spec, &[base.clone(), ok2.clone()]).is_some());
+    assert!(fast_copy_entries(
+        &std_spec,
+        &[
+            StreamInfo {
+                frame_rate: "30/1".into(),
+                ..base.clone()
+            },
+            StreamInfo {
+                frame_rate: "30/1".into(),
+                ..ok2.clone()
+            }
+        ]
+    )
+    .is_none());
+    assert!(fast_copy_entries(
+        &std_spec,
+        &[
+            StreamInfo {
+                has_b_frames: 1,
+                ..base.clone()
+            },
+            StreamInfo {
+                has_b_frames: 1,
+                ..ok2.clone()
+            }
+        ]
+    )
+    .is_none());
+    assert!(fast_copy_entries(
+        &std_spec,
+        &[
+            StreamInfo {
+                profile: "High".into(),
+                ..base
+            },
+            StreamInfo {
+                profile: "High".into(),
                 ..ok2
             }
         ]
     )
     .is_none());
+}
+
+#[test]
+fn parse_keyframes_with_start_handles_priming_offset() {
+    // 1228-1 實測：1/30000、start=0.021、關鍵格 pts=630,250880,501130
+    let csv1 = "630,K__\n250880,K__\n501130,K__\n";
+    assert_eq!(parse_keyframes(csv1, "1/30000", "30000/1001"), None);
+    assert_eq!(
+        parse_keyframes_with_start(csv1, "1/30000", "30000/1001", 0.021),
+        Some(vec![0, 250, 500])
+    );
+
+    // 1228-2+promo new 實測：1/15360、start=0.033008、關鍵格 pts=507,77307,154107
+    let csv2 = "507,K__\n77307,K__\n154107,K__\n";
+    assert_eq!(
+        parse_keyframes(csv2, "1/15360", "30/1"),
+        Some(vec![1, 151, 301])
+    );
+    assert_eq!(
+        parse_keyframes_with_start(csv2, "1/15360", "30/1", 0.033008),
+        Some(vec![0, 150, 300])
+    );
+}
+
+#[test]
+fn pre_normalize_threshold_and_args() {
+    let mut long_clip = clip("long.mp4", 1000, Join::Cut);
+    long_clip.duration = 35.0;
+    let mut short_clip = clip("short.mp4", 500, Join::Cut);
+    short_clip.duration = 20.0;
+    assert!(should_pre_normalize(&long_clip, false));
+    assert!(!should_pre_normalize(&long_clip, true));
+    assert!(!should_pre_normalize(&short_clip, false));
+
+    let s = spec(vec![long_clip.clone()]);
+    let run = vec![RunPart {
+        clip: 0,
+        from: Some(0),
+        to: Some(300),
+    }];
+    assert!((run_duration_secs(&s, &run, FD) - 300.0 * FD).abs() < 0.01);
+
+    let mut trimmed = long_clip;
+    trimmed.start = Some(1.0);
+    trimmed.end = Some(31.0);
+    let enc = strings(&[
+        "-c:v",
+        "h264_nvenc",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+    ]);
+    let args = normalize_clip_args(&trimmed, &s, &enc, "norm.mp4");
+    assert!(args.windows(2).any(|w| w == ["-ss", "1"]));
+    assert!(args.windows(2).any(|w| w == ["-t", "30"]));
+    assert!(args.contains(&"-an".to_string()));
+    let vf = &args[args.iter().position(|a| a == "-vf").unwrap() + 1];
+    assert!(
+        vf.contains("setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv")
+    );
+    assert!(args.ends_with(&[
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        "norm.mp4".into()
+    ]));
+
+    let enc_plain = strings(&["-c:v", "libx264"]);
+    let args_plain = normalize_clip_args(&short_clip, &s, &enc_plain, "plain.mp4");
+    assert!(!args_plain.contains(&"-ss".to_string()));
+    let vf_plain = &args_plain[args_plain.iter().position(|a| a == "-vf").unwrap() + 1];
+    assert!(!vf_plain.contains("setparams="));
 }

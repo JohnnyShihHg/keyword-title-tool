@@ -23,6 +23,7 @@ fn spec(clips: Vec<Clip>) -> RenderSpec {
         fps: "30000/1001".into(),
         encoder: Encoder::X264,
         output: "out.mp4".into(),
+        force_standard: false,
     }
 }
 
@@ -682,19 +683,26 @@ fn build_render_args_enforces_1080p_bt709_main_bf0_and_fps() {
     let args = build_render_args(&s).unwrap();
     let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
     assert!(graph.contains("scale=1920:1080:force_original_aspect_ratio=decrease"));
-    assert!(graph.contains("setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"));
+    assert!(
+        graph.contains("setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv")
+    );
     for pair in [
         ["-c:v", "h264_nvenc"],
         ["-b:v", "12M"],
         ["-profile:v", "main"],
+        ["-level:v", "4.0"],
         ["-bf", "0"],
+        ["-g", "250"],
         ["-r", "30000/1001"],
         ["-colorspace", "bt709"],
         ["-color_primaries", "bt709"],
         ["-color_trc", "bt709"],
         ["-color_range", "tv"],
     ] {
-        assert!(args.windows(2).any(|w| w == pair), "missing {pair:?} in {args:?}");
+        assert!(
+            args.windows(2).any(|w| w == pair),
+            "missing {pair:?} in {args:?}"
+        );
     }
 
     s.encoder = Encoder::X264;
@@ -702,15 +710,38 @@ fn build_render_args_enforces_1080p_bt709_main_bf0_and_fps() {
     for pair in [
         ["-c:v", "libx264"],
         ["-profile:v", "main"],
+        ["-level", "4.0"],
         ["-bf", "0"],
+        ["-g", "250"],
         ["-r", "30000/1001"],
         ["-colorspace", "bt709"],
         ["-color_primaries", "bt709"],
         ["-color_trc", "bt709"],
         ["-color_range", "tv"],
     ] {
-        assert!(xargs.windows(2).any(|w| w == pair), "missing {pair:?} in {xargs:?}");
+        assert!(
+            xargs.windows(2).any(|w| w == pair),
+            "missing {pair:?} in {xargs:?}"
+        );
     }
+}
+
+#[test]
+fn force_standard_requires_2997_main_48k_stereo() {
+    let mut a = clip("a.mp4", 60.0);
+    a.signature = Some("h264|Main|1920x1080|yuv420p|30/1|aac|44100|2".into());
+    let mut b = a.clone();
+    b.join = Join::Cut;
+    let mut s = spec(vec![a, b]);
+    assert!(can_copy_video(&s));
+    assert_eq!(resolve_output_fps(&s), "30/1");
+
+    s.force_standard = true;
+    assert!(!can_copy_video(&s));
+    let blockers = copy_blockers(&s);
+    assert!(blockers.iter().any(|r| r.contains("29.97")), "{blockers:?}");
+    assert!(blockers.iter().any(|r| r.contains("48000")), "{blockers:?}");
+    assert_eq!(resolve_output_fps(&s), "30000/1001");
 }
 
 #[test]
