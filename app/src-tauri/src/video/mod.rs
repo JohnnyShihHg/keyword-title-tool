@@ -613,6 +613,21 @@ pub struct EncoderReport {
     attempts: Vec<EncoderAttempt>,
 }
 
+pub(crate) fn detect_encoder_sync(ffmpeg: &Path) -> Encoder {
+    for enc in Encoder::HARDWARE {
+        if let Ok(o) = command(ffmpeg)
+            .args(enc.probe_args())
+            .stdout(Stdio::null())
+            .output()
+        {
+            if o.status.success() {
+                return enc;
+            }
+        }
+    }
+    Encoder::X264
+}
+
 /// 依序試 NVIDIA → Intel → AMD → Windows Media Foundation，都不行就用 CPU。
 /// 每一個的成敗和錯誤訊息都回傳，偵測失敗時才看得出原因。結果記住，`force` 才重測。
 #[tauri::command]
@@ -1262,6 +1277,23 @@ fn decode_pcm_envelope(
     Ok(keyword_title_core::promo_tail::log_rms_envelope(
         &out.stdout,
     ))
+}
+
+/// 同步執行片尾 promo 聲音能量包絡對齊（供早期 CLI 子指令與 Tauri 指令共用）。
+pub(crate) fn detect_promo_tail_sync(
+    ffmpeg: &Path,
+    path: &str,
+    clip_duration: f64,
+    promo_path: &str,
+    promo_duration: f64,
+) -> Result<Option<keyword_title_core::promo_tail::PromoTailMatch>, String> {
+    use keyword_title_core::promo_tail::{find_promo_start, search_window, PROMO_TEMPLATE_SECS};
+    let Some((window_start, window_dur)) = search_window(clip_duration, promo_duration) else {
+        return Ok(None);
+    };
+    let promo_env = decode_pcm_envelope(ffmpeg, promo_path, 0.0, PROMO_TEMPLATE_SECS)?;
+    let clip_env = decode_pcm_envelope(ffmpeg, path, window_start, window_dur)?;
+    Ok(find_promo_start(&clip_env, &promo_env, window_start))
 }
 
 /// 比對片尾最後幾秒與 45 秒 promo 開頭的聲音能量包絡，對齊實際 promo 起點（給全集「砍片尾」段防殘音用）。

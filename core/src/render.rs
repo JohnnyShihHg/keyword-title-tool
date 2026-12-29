@@ -156,6 +156,108 @@ pub fn to_crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+/// 章節秒數無條件進位時的浮點誤差容忍（與前端 `Math.ceil(sec - 1e-6)` 一致）
+const CHAPTER_CEIL_EPS: f64 = 1e-6;
+
+/// 把段落實際出現的秒數無條件進位成半形 `HH:MM:SS`（與影片頁「填入章節時間」一致）。
+pub fn format_chapter_timecode(visible_at_secs: f64) -> String {
+    let secs = if visible_at_secs.is_finite() {
+        (visible_at_secs - CHAPTER_CEIL_EPS).ceil().max(0.0) as u32
+    } else {
+        0
+    };
+    Timecode {
+        total_seconds: secs,
+    }
+    .to_halfwidth()
+}
+
+/// 在沒有本機 `settings.json` 時，依既有 txt 檔的版型線索調整格式開關，避免回寫章節時間時改掉原格式。
+pub fn infer_script_settings(raw_txt: &str, base: &Settings) -> Settings {
+    let mut s = base.clone();
+    let clean = raw_txt.trim_start_matches('\u{feff}');
+    if !clean.contains(&format!("關鍵標題1-{SEGMENT_COUNT}")) {
+        s.show_header = false;
+    }
+    let before_full = clean.split("\n全集").next().unwrap_or(clean);
+    if before_full
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("open"))
+    {
+        s.label_segments = false;
+    }
+    if let Some(full_part) = clean.split("\n全集").nth(1) {
+        if full_part.contains("（") && full_part.contains("Part1") {
+            s.halfwidth_timestamps = false;
+        }
+    }
+    let norm = clean.replace("\r\n", "\n");
+    if norm.contains("\n1.\n") || norm.contains("\n\n1.\n") {
+        s.number_line = true;
+    }
+    s
+}
+
+/// 章節時間回寫文稿的結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedChapters {
+    pub rendered_text: String,
+    pub entries: Vec<(usize, String)>,
+    pub changed: bool,
+    pub warnings: Vec<Warning>,
+}
+
+/// 匯入既有文稿、更新指定段落的章節時間後重新排版，完整保留各段內文、連結、製作人與全集連結。
+pub fn apply_chapters_to_script(
+    raw_txt: &str,
+    chapters: &[(usize, f64)],
+    settings: &Settings,
+    fallback_date: &str,
+) -> Result<AppliedChapters, String> {
+    let clean_raw = raw_txt.trim_start_matches('\u{feff}');
+    let mut imported = crate::import::import(clean_raw, settings);
+    if imported.segments.iter().all(|s| s.text.is_empty()) {
+        return Err("文稿內找不到任何段落標題，請確認這是本工具匯出的 txt".into());
+    }
+    let mut entries = Vec::new();
+    for &(n, sec) in chapters {
+        if n >= 1 && n <= imported.segments.len() {
+            let formatted = format_chapter_timecode(sec);
+            imported.segments[n - 1].time = formatted.clone();
+            entries.push((n, formatted));
+        }
+    }
+    let date = if imported.date.trim().is_empty() {
+        fallback_date.trim().to_string()
+    } else {
+        imported.date
+    };
+    let segments = imported
+        .segments
+        .into_iter()
+        .map(|seg| SegmentInput {
+            text: seg.text,
+            time: seg.time,
+            link: seg.link,
+            producer: seg.producer,
+        })
+        .collect();
+    let doc = DocumentInput {
+        date,
+        segments,
+        full_link: imported.full_link,
+        settings: settings.clone(),
+    };
+    let rendered = render(&doc);
+    let changed = to_crlf(&rendered.text) != to_crlf(clean_raw);
+    Ok(AppliedChapters {
+        rendered_text: rendered.text,
+        entries,
+        changed,
+        warnings: rendered.warnings,
+    })
+}
+
 struct Part {
     number: usize,
     title: String,
@@ -612,5 +714,67 @@ mod tests {
 全集"
         ));
         assert!(!r.text.contains("第七段") && !r.text.contains("Part7"));
+    }
+
+    #[test]
+    fn format_chapter_timecode_rounding() {
+        assert_eq!(format_chapter_timecode(0.0), "00:00:00");
+        assert_eq!(format_chapter_timecode(-1.0), "00:00:00");
+        assert_eq!(format_chapter_timecode(10.0000001), "00:00:10");
+        assert_eq!(format_chapter_timecode(10.01), "00:00:11");
+        assert_eq!(format_chapter_timecode(3661.2), "01:01:02");
+    }
+
+    #[test]
+    fn apply_chapters_to_script_preserves_document_and_updates_times() {
+        let mut s1 = seg("一段標題測試內容\n這是一條內文\n#關鍵字", "00:00:00");
+        s1.link = "https://youtu.be/seg1".into();
+        s1.producer = "王小明".into();
+        let mut s2 = seg("二段標題測試內容\n第二段內文", "");
+        s2.link = "https://youtu.be/seg2".into();
+        let mut d = doc(vec![
+            s1,
+            s2,
+            seg("", ""),
+            seg("", ""),
+            seg("", ""),
+            seg("", ""),
+        ]);
+        d.full_link = "https://youtu.be/full".into();
+        d.settings.show_header = true;
+        let original = render(&d).text;
+
+        let applied = apply_chapters_to_script(
+            &format!("\u{feff}{original}"),
+            &[(1, 0.0), (2, 745.05)],
+            &d.settings,
+            "20261228",
+        )
+        .unwrap();
+        assert!(applied.changed);
+        assert_eq!(
+            applied.entries,
+            vec![(1, "00:00:00".to_string()), (2, "00:12:26".to_string())]
+        );
+        assert!(applied.rendered_text.contains("串一 https://youtu.be/seg1"));
+        assert!(applied.rendered_text.contains("串二 https://youtu.be/seg2"));
+        assert!(applied.rendered_text.contains("全集 https://youtu.be/full"));
+        assert!(applied.rendered_text.contains("張炤和 王小明"));
+        assert!(applied.rendered_text.contains(",關鍵字"));
+        assert!(applied
+            .rendered_text
+            .contains("(00:00:00)Part1：一段標題測試內容【關鍵時刻】20261016-1張炤和 王小明"));
+        assert!(applied
+            .rendered_text
+            .contains("(00:12:26)Part2：二段標題測試內容【關鍵時刻】20261016-2張炤和"));
+
+        let second = apply_chapters_to_script(
+            &applied.rendered_text,
+            &[(1, 0.0), (2, 745.05)],
+            &d.settings,
+            "20261228",
+        )
+        .unwrap();
+        assert!(!second.changed);
     }
 }

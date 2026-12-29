@@ -2117,7 +2117,9 @@ fn weak_candidate_splits_even_when_flash_suppression_fires() {
     }
     let cut_at = 4 * fps + (0.8 * FPS) as usize;
     frames[cut_at].cut_diff = 55.5;
-    frames[cut_at].luma = 41.5;
+    for f in &mut frames[cut_at..cut_at + 10] {
+        f.luma = 41.5; // 實際 12/28 M11 型態：硬切進暗場約 0.33 秒（10 格）
+    }
     for f in &mut frames[cut_at + 10..cut_at + 20] {
         f.luma = 80.0; // 0.33 秒後回亮到原本附近，is_shot_cut 會壓成閃光
     }
@@ -2205,4 +2207,121 @@ fn non_1080p_still_high_sim_candidate_beats_weak_limit() {
             .any(|c| c.start == target_s && c.end == target_e && c.stills.contains(&1)),
         "高相似非 1080p 候選不應被低 IoU 雜訊擠掉：{weak:?}"
     );
+}
+
+/// 瞬間 3 格相機閃光（亮度跳升後 3 格回彈）不應把 3.5 秒短灰色地帶切碎而漏遮
+#[test]
+fn weak_preserves_short_clip_with_brief_camera_flash() {
+    let fps = FPS as usize;
+    let mut set = one_still_set();
+    let tmpl = super::super::stills::Template {
+        layout: Layout::Full,
+        mask: super::super::frame::Mask::from_fn(20, 20, |_, _| 255.0),
+        stills: vec![0],
+        generic: false,
+        split: Some(10),
+    };
+    set.templates = vec![tmpl];
+    set.stills[0].template = Some(0);
+
+    let total = 10 * fps;
+    let mut frames: Vec<FrameInfo> = (0..total)
+        .map(|_| FrameInfo {
+            program: true,
+            layout: Layout::Full,
+            luma: 80.0,
+            cut_diff: 0.0,
+            tmpl: -1,
+            iou: 0.0,
+            label_lines: 0,
+            sims: vec![0.1],
+        })
+        .collect();
+    // 1.0s–4.5s 共 3.5 秒的灰色地帶，中間在 2.6s 出現 3 格相機閃光（luma 80 -> 200 -> 80）
+    let s = fps;
+    let e = fps + (3.5 * FPS) as usize;
+    for f in &mut frames[s..e] {
+        f.tmpl = 0;
+        f.iou = 0.30;
+        f.label_lines = 2;
+    }
+    let flash_s = fps + (1.6 * FPS) as usize;
+    for f in &mut frames[flash_s..flash_s + 3] {
+        f.luma = 200.0;
+    }
+    frames[flash_s].cut_diff = 55.0;
+    frames[flash_s + 3].cut_diff = 55.0;
+
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let weak: Vec<_> = ai_candidates(&frames, &set, &seg, &[])
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Weak)
+        .collect();
+    assert_eq!(weak.len(), 1, "短暫閃光不應切碎 3.5s 灰色地帶：{weak:?}");
+    assert_eq!((weak[0].start, weak[0].end), (s, e));
+}
+
+/// 12/28 M11 型態：硬切進暗場持續 9 格（≈0.3 秒）後才放煙火亮起，仍應視為真正換鏡頭並切開
+#[test]
+fn weak_splits_dark_scene_cut_before_brightening() {
+    let fps = FPS as usize;
+    let mut set = one_still_set();
+    let tmpl = super::super::stills::Template {
+        layout: Layout::Full,
+        mask: super::super::frame::Mask::from_fn(20, 20, |_, _| 255.0),
+        stills: vec![0],
+        generic: false,
+        split: Some(10),
+    };
+    set.templates = vec![tmpl];
+    set.stills[0].template = Some(0);
+
+    let total = 10 * fps;
+    let mut frames: Vec<FrameInfo> = (0..total)
+        .map(|_| FrameInfo {
+            program: true,
+            layout: Layout::Full,
+            luma: 86.0,
+            cut_diff: 0.0,
+            tmpl: -1,
+            iou: 0.0,
+            label_lines: 0,
+            sims: vec![0.1],
+        })
+        .collect();
+    // 1.0s–6.0s 連續灰色地帶；在 3.5s 硬切進暗場（41.0）9 格，之後亮回 74.0（差 < FLASH_LUMA/2）
+    let s = fps;
+    let cut_at = fps + (2.5 * FPS) as usize;
+    let e = 6 * fps;
+    for f in &mut frames[s..e] {
+        f.tmpl = 0;
+        f.iou = 0.30;
+        f.label_lines = 2;
+    }
+    frames[cut_at].cut_diff = 55.5;
+    for f in &mut frames[cut_at..cut_at + 9] {
+        f.luma = 41.0;
+    }
+    for f in &mut frames[cut_at + 9..e] {
+        f.luma = 74.0;
+    }
+
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let weak: Vec<_> = ai_candidates(&frames, &set, &seg, &[])
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Weak)
+        .collect();
+    assert_eq!(weak.len(), 2, "暗場 9 格後亮起的真換鏡應確實切開：{weak:?}");
+    assert_eq!((weak[0].start, weak[0].end), (s, cut_at));
+    assert_eq!((weak[1].start, weak[1].end), (cut_at, e));
 }

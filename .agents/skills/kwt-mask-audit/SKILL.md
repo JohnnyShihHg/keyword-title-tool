@@ -1,13 +1,12 @@
 ---
 name: kwt-mask-audit
 description: >-
-  關鍵時刻剪輯工具遮罩稽查與自動修正流程。當使用者提到「關鍵時刻」、
-  要求檢查輸出影片是否遮蓋成功、確認誤遮／漏遮、修正遮罩或重新輸出可用影片時使用。
-  會自動定位當日專案資料夾、產生原片與靜圖比對拼圖、安全寫入 mask_overrides.json、
-  避開監看中衝突並完成局部 GOP 重出與驗收。
+  關鍵時刻剪輯工具遮罩稽查、自動修正、全集章節時間標回寫文稿與 promo 裁切／加掛流程。
+  當使用者提到「關鍵時刻」、要求檢查輸出影片是否遮蓋成功、確認誤遮／漏遮、
+  修正遮罩並重出可用影片、輸出全集時間標並寫回文稿、或砍／加片尾 promo 時使用。
 ---
 
-# 關鍵時刻：遮罩稽查與自動修正
+# 關鍵時刻：遮罩稽查、修正與後製 CLI
 
 原則：**寧可少遮，不能多遮**。永遠走內建通道，**不要**手動改 `第N段.mp4`、`第N段.filter.txt` 或刪 `.done`。
 
@@ -19,9 +18,9 @@ description: >-
   1. `%LOCALAPPDATA%\KeywordTitleTool\keyword-title-tool.exe`（安裝版）
   2. 本機 repo 編譯的 `target\release\keyword-title-tool.exe`
 
-## 步驟 2：一鍵產出比對拼圖（可與監看中工具並行）
+> Windows 下此程式為 GUI 子系統，所有 CLI 指令都必須使用 `Start-Process -Wait -PassThru`，並讀取產出的 JSON／error.txt。PowerShell 5.1 傳入含空白的路徑時請手動加雙引號（例如 `"\"$path\""`），避免被切開；`--promo` 參數也可省略讓程式自動讀 `settings.json`。
 
-Windows 下此程式為 GUI 子系統，必須使用 `Start-Process -Wait` 等待結束：
+## 步驟 2：一鍵產出比對拼圖（可與監看中工具並行）
 
 ```powershell
 Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir -Wait -PassThru
@@ -70,3 +69,33 @@ Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir, '--veri
 
 - 用 `read_file` 檢查 `<output_dir>\.autocut\audit_sheets\verify_overrides.jpg`，確認所有 `exclude` 已還原為正常原始畫面、`add` 已確實遮住。
 - 回報：每段修正明細（原誤遮時間與原因）、重出耗時、以及最終可用成品 `第N段.mp4` 完整路徑。
+
+## 附加功能 A：計算全集時間標並回寫文稿
+
+依 `<output_dir>\第1段.mp4..第N段.mp4` 與 promo 設定（優先讀 `rerender_cfg.json`，再讀設定頁 `settings.json`）算出全集章節時間標，**直接回寫進文稿 `.txt` 內部**（保留所有內文、連結、製作人與全集連結，並經 `sync::write` 兩段驗證＋衝突檢查）：
+
+```powershell
+# output_dir 可省略（自動讀 last_autocut.json）；可加 --dry-run 只預覽不寫檔
+Start-Process -FilePath $exe -ArgumentList '--write-chapters', $outputDir -Wait -PassThru
+# 常用參數：--titles <文稿.txt> --promo-20 <檔> --promo-45 <檔> --no-promo --transition <秒> --dry-run --force
+```
+
+- 結果檔：`<output_dir>\.autocut\chapters_result.json`（錯誤在 `chapters_error.txt`）。
+- 檢查 `written`、`changed`、`segments[].timecode`、`warnings`，若發生衝突請先確認共用資料夾文稿是否被其他人更新，不要隨意加 `--force`。
+
+## 附加功能 B：單檔砍片尾 promo／加片尾 promo
+
+沿用工具既有的聲音能量包絡對齊與 `1080p 29.97fps Main bf=0 bt709` 聰明直拷管線（自動選擇直拷／聰明重編接點／退回重編）：
+
+```powershell
+# 砍片尾 45 秒 promo（以聲音包絡自動找切點；沒偵測到會拒絕誤砍）
+Start-Process -FilePath $exe -ArgumentList '--promo', 'trim', $inputMp4, '--out', $outMp4 -Wait -PassThru
+# 選填：--promo <promo45.mp4> --adjust <秒> --cut-at <秒> --fallback-duration --in-place --encoder <x264|nvenc|qsv|amf|mf>
+
+# 加片尾 20 秒或 45 秒 promo（自動依正片規格挑選同系列 promo 檔）
+Start-Process -FilePath $exe -ArgumentList '--promo', 'add', $inputMp4, '--secs', '45', '--out', $outMp4 -Wait -PassThru
+# 選填：--promo <promo.mp4> --flash --transition <秒> --in-place --encoder <x264|nvenc|qsv|amf|mf>
+```
+
+- 結果檔：輸出檔旁 `<檔名>.promo_result.json`（若同層有 `.autocut`，也會更新 `.autocut\promo_result.json`）；錯誤在 `<檔名>.promo_error.txt` 或 `.autocut\promo_error.txt`。
+- 若指定 `--in-place` 且該資料夾正在監看中（有有效 `watcher.lock`），會以 `ExitCode == 3` 拒絕覆寫以防衝突。

@@ -1,7 +1,7 @@
 //! AI 輔助判斷候選區段與手動遮罩規劃。
 
 use super::super::stills::StillSet;
-use super::super::{FrameInfo, Layout, FPS, LABEL_IOU, SIM_NCC};
+use super::super::{FrameInfo, Layout, FLASH_LUMA, FPS, LABEL_IOU, SIM_NCC};
 use super::masks::SHOT_LABEL_IOU;
 use super::{
     best_still_by_score, for_segment, is_any_cut, is_cut, layout_spans, majority_layout,
@@ -34,6 +34,34 @@ pub const AI_WEAK_NON1080P_SIM: f32 = 0.75;
 pub const AI_WEAK_NON1080P_MIN_SECS: f64 = 1.2;
 /// 灰色地帶每段最多問幾處（空檔一定問，不受限）
 pub const AI_MAX_WEAK_PER_SEGMENT: usize = 12;
+/// 灰色地帶切開鏡頭時視為「瞬間閃光」的最長格數（5 格≈0.17 秒）：
+/// 真閃光會在 1～5 格內回彈原亮度（不切開，避免把 3.5 秒短素材切碎漏遮）；
+/// 真正換鏡頭（如 12/28 M11 切進暗場 9 格後才放煙火亮起）仍會確實切開，避免吞入別支素材
+pub const WEAK_FLASH_MAX_FRAMES: usize = 5;
+
+/// 灰色地帶內部的鏡頭切換判定：雙框看左框變化；滿版則只抑制 1～5 格內回彈的真閃光
+pub(crate) fn is_weak_shot_cut(frames: &[FrameInfo], i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    if frames[i].layout == Layout::Dual && frames[i - 1].layout == Layout::Dual {
+        return frames[i].cut_diff > DUAL_CUT_DIFF;
+    }
+    if !is_cut(frames, i) {
+        return false;
+    }
+    let (before, now) = (frames[i - 1].luma, frames[i].luma);
+    if (now - before).abs() > FLASH_LUMA {
+        let starts = frames[i + 1..(i + 1 + WEAK_FLASH_MAX_FRAMES).min(frames.len())]
+            .iter()
+            .any(|f| (f.luma - before).abs() < FLASH_LUMA / 2.0);
+        let ends = frames[i.saturating_sub(WEAK_FLASH_MAX_FRAMES + 1)..i - 1]
+            .iter()
+            .any(|f| (f.luma - now).abs() < FLASH_LUMA / 2.0);
+        return !starts && !ends;
+    }
+    true
+}
 
 pub const MANUAL_NOTE: &str = "手動指定";
 /// 手動遮罩沒選圖時，自動挑同版型靜圖的平均相似度門檻
@@ -120,13 +148,7 @@ pub fn ai_candidates(
                 .iter()
                 .any(|o| !o.from_full && !o.from_box && o.path == st.path && specific(o.template))
     };
-    let weak_cut = |i: usize| {
-        if frames[i].layout == Layout::Dual && frames[i - 1].layout == Layout::Dual {
-            frames[i].cut_diff > DUAL_CUT_DIFF
-        } else {
-            is_cut(frames, i)
-        }
-    };
+    let weak_cut = |i: usize| is_weak_shot_cut(frames, i);
     let min_weak_len = (AI_WEAK_MIN_SECS * FPS) as usize;
     let min_non1080p_len = (AI_WEAK_NON1080P_MIN_SECS * FPS) as usize;
     let mut weak_cands: Vec<(bool, AiCandidate)> = Vec::new();

@@ -25,6 +25,29 @@ pub(crate) fn app_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// 應用程式設定檔目錄（對應 Tauri `app_config_dir()`）
+pub(crate) fn app_config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("tw.ebc.keyword-title-tool"))
+    } else {
+        std::env::var_os("HOME").map(|d| PathBuf::from(d).join(".config/tw.ebc.keyword-title-tool"))
+    }
+}
+
+/// 讀取使用者存於設定頁的 `settings.json`（先找 config 目錄，再退回 local data 目錄）
+pub(crate) fn load_app_settings() -> Option<keyword_title_core::Settings> {
+    let candidates = [app_config_dir(), app_data_dir()];
+    for dir in candidates.into_iter().flatten() {
+        let p = dir.join("settings.json");
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            if let Ok(s) = serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn last_autocut_path() -> Option<PathBuf> {
     app_data_dir().map(|d| d.join(LAST_AUTOCUT_FILE))
 }

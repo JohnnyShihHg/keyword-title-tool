@@ -144,6 +144,30 @@ fn main() {
             }
         }
     }
+    if let Some(chap_args) = autocut::parse_write_chapters_args(&cli_args) {
+        match chap_args.and_then(autocut::run_write_chapters) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                if e.starts_with(autocut::WATCHER_ACTIVE_PREFIX) {
+                    std::process::exit(3);
+                }
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(promo_args) = autocut::parse_promo_args(&cli_args) {
+        match promo_args.and_then(autocut::run_promo) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                if e.starts_with(autocut::WATCHER_ACTIVE_PREFIX) {
+                    std::process::exit(3);
+                }
+                std::process::exit(2);
+            }
+        }
+    }
     let batch = match batch_config() {
         Some(Ok(cfg)) => Some(cfg),
         Some(Err(e)) => {

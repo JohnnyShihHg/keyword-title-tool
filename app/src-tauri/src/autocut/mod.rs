@@ -5,6 +5,7 @@
 mod ai;
 mod audit_sheets;
 mod chain_all;
+mod cli_tools;
 mod commands;
 mod gemini;
 mod job;
@@ -22,6 +23,9 @@ mod watcher;
 mod tests;
 
 pub(crate) use audit_sheets::{parse_audit_sheets_args, run_audit_sheets};
+pub(crate) use cli_tools::{
+    parse_promo_args, parse_write_chapters_args, run_promo, run_write_chapters,
+};
 pub use commands::*;
 pub(crate) use lock::WATCHER_ACTIVE_PREFIX;
 pub(crate) use smart::{default_audio_codec, fast_copy_plan, smart_render_video, SmartCancel};
