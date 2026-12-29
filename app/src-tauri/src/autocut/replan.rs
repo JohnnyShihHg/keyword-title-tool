@@ -491,13 +491,36 @@ impl Watcher {
                                 if gemini::is_transient_error(&e) {
                                     *transient_fails.entry(seg.n).or_default() += 1;
                                 }
+                                let kind = match c.kind {
+                                    plan::AiKind::Gap => "空檔",
+                                    plan::AiKind::Weak => "灰色地帶",
+                                    plan::AiKind::Scene => "相鄰鏡頭",
+                                };
                                 if self.ai.is_none() && e.starts_with("本機 AI 不確定") {
                                     log.push_str(&format!(
-                                        "  AI：第 {} 段 側錄 {} – {} → {e}（不遮）\n",
+                                        "  AI：第 {} 段 側錄 {} – {}（{kind}）→ {e}（不遮）\n",
                                         seg.n,
                                         tc(secs(c.start)),
                                         tc(secs(c.end))
                                     ));
+                                    let out_s = out_time(&seg.pieces, c.start);
+                                    let out_e = out_time(&seg.pieces, c.end);
+                                    let still_name = c
+                                        .stills
+                                        .first()
+                                        .and_then(|&k| self.stills.stills.get(k))
+                                        .map(|s| s.name.clone())
+                                        .unwrap_or_default();
+                                    ai_records.entry(seg.n).or_default().push(AuditAiDecision {
+                                        start_sec: out_s,
+                                        end_sec: out_e,
+                                        start_tc: tc(out_s),
+                                        end_tc: tc(out_e),
+                                        kind: kind.to_string(),
+                                        accepted: false,
+                                        still_name,
+                                        note: e.clone(),
+                                    });
                                 } else {
                                     log.push_str(&format!(
                                         "  ★ AI 補判失敗（第 {} 段 側錄 {}）：{e}\n",
@@ -1042,6 +1065,9 @@ impl Watcher {
                 path: s.path.clone(),
                 layout: s.layout.into(),
                 has_template: s.template.is_some(),
+                generic_template: s.template.is_some_and(|t| stills.templates[t].generic),
+                pillarbox: s.content_x,
+                non_1080p: s.non_1080p,
                 derived: s.derived(),
             })
             .collect();
@@ -1052,16 +1078,22 @@ impl Watcher {
                 let mut pieces = Vec::new();
                 for &(s, e) in &seg.pieces {
                     let dur = secs(e.saturating_sub(s));
-                    let file = files
-                        .iter()
-                        .rev()
-                        .find(|(_, fs, _)| *fs <= secs(s) + 1e-6)
+                    let matched_file = files.iter().rev().find(|(_, fs, _)| *fs <= secs(s) + 1e-6);
+                    let file = matched_file
                         .and_then(|(p, _, _)| p.file_name())
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_string();
+                    let file_path = matched_file
+                        .map(|(p, _, _)| p.display().to_string())
+                        .unwrap_or_default();
+                    let file_offset_sec = matched_file
+                        .map(|(_, fs, _)| (secs(s) - *fs).max(0.0))
+                        .unwrap_or(0.0);
                     pieces.push(AuditPiece {
                         file,
+                        file_path,
+                        file_offset_sec,
                         rec_start_sec: secs(s),
                         rec_end_sec: secs(e),
                         out_start_sec: acc,
@@ -1142,6 +1174,7 @@ impl Watcher {
                 self.log(format!("★ 寫入 audit.json 失敗：{e}"));
             }
         }
+        super::lock::write_last_autocut(&self.cfg, !self.cfg.batch);
     }
 
     pub(super) fn write_report(&self) {

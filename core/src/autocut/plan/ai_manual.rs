@@ -28,6 +28,10 @@ pub const AI_WEAK_IOU: f32 = 0.15;
 pub const AI_WEAK_SIM: f32 = 0.65;
 /// 灰色地帶至少要持續幾秒才問
 pub const AI_WEAK_MIN_SECS: f64 = 2.0;
+/// 非 1080p 裁切截圖靠畫面相似進入灰色地帶的最低門檻（裁切與播放器角標常把 NCC 拉低到 0.78–0.85）
+pub const AI_WEAK_NON1080P_SIM: f32 = 0.75;
+/// 非 1080p 裁切截圖灰色地帶最短連續秒數（1.5–1.8 秒短鏡頭也交由本機 OCR 驗證，避免漏遮）
+pub const AI_WEAK_NON1080P_MIN_SECS: f64 = 1.2;
 /// 灰色地帶每段最多問幾處（空檔一定問，不受限）
 pub const AI_MAX_WEAK_PER_SEGMENT: usize = 12;
 
@@ -66,16 +70,12 @@ pub fn ai_candidates(
     // ① 兩段同來源遮罩之間的空檔
     for w in masks.windows(2) {
         let (m1, m2) = (&w[0], &w[1]);
-        let generic = |k: usize| template_of(k).is_some_and(|t| set.templates[t].generic);
-        let same_source = m1.still == m2.still
-            || (template_of(m1.still).is_some()
-                && template_of(m1.still) == template_of(m2.still)
-                && !generic(m1.still));
+        let specific = |k: usize| template_of(k).is_some_and(|t| !set.templates[t].generic);
+        let same_source = specific(m1.still)
+            && (m1.still == m2.still || template_of(m1.still) == template_of(m2.still));
         let gap = m2.start.saturating_sub(m1.end);
-        // 空檔補判只比右上角來源字；兩邊靜圖都沒有來源字時問了必定讀空字串，跳過交給相鄰鏡頭看整張畫面
-        let has_label = template_of(m1.still).is_some() || template_of(m2.still).is_some();
+        // 空檔補判只比右上角來源字；無來源字或單行通用字（「翻攝 X」「翻攝 網路」）問了會誤接，交給看整張畫面的相鄰鏡頭
         if !same_source
-            || !has_label
             || m1.layout != m2.layout
             || gap == 0
             || gap as f64 > AI_GAP_MAX_SECS * FPS
@@ -100,10 +100,10 @@ pub fn ai_candidates(
         }
     }
     // ② 灰色地帶：沒被遮、但來源字或畫面有幾分像（單行通用字、沒有來源字的靜圖不問——灰色地帶只裁右上角比來源字，避免 AI 把目標字當成參考字誤遮，見 12/18 第 5 段）
-    let gaps = out.len();
     let covered = |i: usize| masks.iter().any(|m| i >= m.start && i < m.end);
     let is_weak_label = |f: &FrameInfo| {
         f.tmpl >= 0
+            && f.label_lines >= 2
             && f.iou >= AI_WEAK_IOU
             && !set.templates[f.tmpl as usize].generic
             && !set.templates[f.tmpl as usize].stills.is_empty()
@@ -120,7 +120,84 @@ pub fn ai_candidates(
                 .iter()
                 .any(|o| !o.from_full && !o.from_box && o.path == st.path && specific(o.template))
     };
+    let weak_cut = |i: usize| {
+        if frames[i].layout == Layout::Dual && frames[i - 1].layout == Layout::Dual {
+            frames[i].cut_diff > DUAL_CUT_DIFF
+        } else {
+            is_cut(frames, i)
+        }
+    };
+    let min_weak_len = (AI_WEAK_MIN_SECS * FPS) as usize;
+    let min_non1080p_len = (AI_WEAK_NON1080P_MIN_SECS * FPS) as usize;
+    let mut weak_cands: Vec<(bool, AiCandidate)> = Vec::new();
     for &(s, e) in &seg.pieces {
+        // ① 非 1080p 裁切截圖補救：畫面相似度達 AI_WEAK_NON1080P_SIM 且 >= 1.2 秒即優先交由本機 AI OCR 驗證
+        if set.stills.iter().any(|st| st.non_1080p) {
+            let n1080: Vec<bool> = (s..e)
+                .map(|i| {
+                    let f = &frames[i];
+                    f.program
+                        && !covered(i)
+                        && f.sims.iter().enumerate().any(|(k, &v)| {
+                            v >= AI_WEAK_NON1080P_SIM
+                                && !set.is_off(k)
+                                && set.stills[k].non_1080p
+                                && still_has_specific_label(k)
+                        })
+                })
+                .collect();
+            for (ra, rb) in runs(&n1080, fps / 2, min_non1080p_len) {
+                let mut cuts = vec![ra + s];
+                for i in ra + s + 1..rb + s {
+                    if weak_cut(i) {
+                        cuts.push(i);
+                    }
+                }
+                cuts.push(rb + s);
+                for w in cuts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    if b.saturating_sub(a) < min_non1080p_len
+                        || !n1080[a - s..b - s].iter().any(|&x| x)
+                        || out.iter().any(|c: &AiCandidate| a < c.end && b > c.start)
+                        || weak_cands.iter().any(|(_, c)| a < c.end && b > c.start)
+                    {
+                        continue;
+                    }
+                    let layout = majority_layout(&frames[a..b]);
+                    let mut scored: Vec<(usize, f32)> = (0..set.stills.len())
+                        .filter(|&k| {
+                            !set.is_off(k)
+                                && set.stills[k].non_1080p
+                                && set.stills[k].layout == layout
+                                && still_has_specific_label(k)
+                        })
+                        .filter_map(|k| {
+                            let peak = frames[a..b]
+                                .iter()
+                                .filter_map(|f| f.sims.get(k).copied())
+                                .fold(0f32, f32::max);
+                            (peak >= AI_WEAK_NON1080P_SIM).then_some((k, peak))
+                        })
+                        .collect();
+                    scored.sort_by(|x, y| y.1.total_cmp(&x.1));
+                    let stills: Vec<usize> = scored.into_iter().take(3).map(|(k, _)| k).collect();
+                    if !stills.is_empty() {
+                        weak_cands.push((
+                            true,
+                            AiCandidate {
+                                start: a,
+                                end: b,
+                                layout,
+                                stills,
+                                samples: samples(a, b),
+                                kind: AiKind::Weak,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        // ② 既有灰色地帶（沿原始硬切 weak_cut 切開，避免閃光誤判把尾端別支素材吞進來，如 12/28 M11 外灘倒數）
         let weak: Vec<bool> = (s..e)
             .map(|i| {
                 let f = &frames[i];
@@ -130,47 +207,74 @@ pub fn ai_candidates(
                 f.program && !covered(i) && (is_weak_label(f) || sim_weak)
             })
             .collect();
-        for (a, b) in runs(&weak, fps / 2, (AI_WEAK_MIN_SECS * FPS) as usize) {
-            let (a, b) = (a + s, b + s);
-            if out.iter().any(|c: &AiCandidate| a < c.end && b > c.start) {
-                continue;
-            }
-            let layout = majority_layout(&frames[a..b]);
-            let mut stills: Vec<usize> = top_vote(
-                frames[a..b]
-                    .iter()
-                    .filter(|f| is_weak_label(f))
-                    .map(|f| f.tmpl),
-            )
-            .map(|(t, _)| set.templates[t as usize].stills.clone())
-            .unwrap_or_default();
-            if let Some((best, sc)) = best_still_by_score(
-                &frames[a..b],
-                (0..set.stills.len()).filter(|&k| {
-                    set.stills[k].layout == layout && !set.is_off(k) && still_has_specific_label(k)
-                }),
-            ) {
-                if sc / ((b - a) as f32) >= AI_WEAK_SIM && !stills.contains(&best) {
-                    stills.push(best);
+        for (ra, rb) in runs(&weak, fps / 2, min_weak_len) {
+            let mut cuts = vec![ra + s];
+            for i in ra + s + 1..rb + s {
+                if weak_cut(i) {
+                    cuts.push(i);
                 }
             }
-            stills.retain(|&k| {
-                set.stills[k].layout == layout || set.stills.iter().all(|s| s.layout != layout)
-            });
-            stills.truncate(3);
-            if !stills.is_empty() {
-                out.push(AiCandidate {
-                    start: a,
-                    end: b,
-                    layout,
-                    stills,
-                    samples: samples(a, b),
-                    kind: AiKind::Weak,
+            cuts.push(rb + s);
+            for w in cuts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if b.saturating_sub(a) < min_weak_len
+                    || !weak[a - s..b - s].iter().any(|&x| x)
+                    || out.iter().any(|c: &AiCandidate| a < c.end && b > c.start)
+                    || weak_cands.iter().any(|(_, c)| a < c.end && b > c.start)
+                {
+                    continue;
+                }
+                let layout = majority_layout(&frames[a..b]);
+                let mut stills: Vec<usize> = top_vote(
+                    frames[a..b]
+                        .iter()
+                        .filter(|f| is_weak_label(f))
+                        .map(|f| f.tmpl),
+                )
+                .map(|(t, _)| set.templates[t as usize].stills.clone())
+                .unwrap_or_default();
+                if let Some((best, sc)) = best_still_by_score(
+                    &frames[a..b],
+                    (0..set.stills.len()).filter(|&k| {
+                        set.stills[k].layout == layout
+                            && !set.is_off(k)
+                            && still_has_specific_label(k)
+                    }),
+                ) {
+                    if sc / ((b - a) as f32) >= AI_WEAK_SIM && !stills.contains(&best) {
+                        stills.push(best);
+                    }
+                }
+                stills.retain(|&k| {
+                    set.stills[k].layout == layout || set.stills.iter().all(|s| s.layout != layout)
                 });
+                stills.truncate(3);
+                if !stills.is_empty() {
+                    let high_sim = frames[a..b].iter().any(|f| {
+                        stills
+                            .iter()
+                            .any(|&k| f.sims.get(k).copied().unwrap_or(0.0) >= AI_WEAK_SIM)
+                    });
+                    weak_cands.push((
+                        high_sim,
+                        AiCandidate {
+                            start: a,
+                            end: b,
+                            layout,
+                            stills,
+                            samples: samples(a, b),
+                            kind: AiKind::Weak,
+                        },
+                    ));
+                }
             }
         }
     }
-    out.truncate(gaps + AI_MAX_WEAK_PER_SEGMENT);
+    // 高相似度候選（含非 1080p 裁切截圖補救）優先保留，不被大量低 IoU 雜訊擠出 AI_MAX_WEAK_PER_SEGMENT
+    weak_cands.sort_by_key(|(high_sim, c)| (!*high_sim, c.start));
+    weak_cands.truncate(AI_MAX_WEAK_PER_SEGMENT);
+    weak_cands.sort_by_key(|(_, c)| c.start);
+    out.extend(weak_cands.into_iter().map(|(_, c)| c));
     // ③ 遮罩前後緊接著的鏡頭（雙框看左框換畫面，只看左框）
     let lim = (SCENE_MAX_SECS * FPS) as usize;
     let min_len = (SCENE_MIN_SECS * FPS) as usize;
@@ -343,7 +447,8 @@ fn scene_has_other_label(
                 .count();
             other as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
         }
-        None => {
+        // 無來源字或單行通用字（「翻攝 X」）遮罩本身幾乎沒兩行字，切到明確兩行來源字的鏡頭視為別支素材
+        None | Some(_) => {
             let mf = &frames[m.start.min(frames.len())..m.end.min(frames.len())];
             let m_labeled = mf.iter().filter(|f| f.label_lines >= 2).count();
             let m_unlabeled =
@@ -351,7 +456,6 @@ fn scene_has_other_label(
             let g_labeled = g.iter().filter(|f| f.label_lines >= 2).count();
             m_unlabeled && g_labeled as f64 >= g.len() as f64 * SCENE_OTHER_LABEL_SHARE
         }
-        Some(_) => false,
     }
 }
 

@@ -23,6 +23,8 @@ pub struct Still {
     pub small: GrayImage,
     /// 直式純黑黑邊扣除後的內容欄範圍 `(x0, x1)`（`None`＝無明顯黑邊，走原本整張 NCC）
     pub content_x: Option<(u32, u32)>,
+    /// 原始寬或高明顯非 1920×1080（差距 ≥ `NON_1080P_TOL_PCT`%）：裁切截圖易導致來源字位移出 ROI，需進入本機 AI 補判
+    pub non_1080p: bool,
     /// 滿版靜圖自動做的「小框版本」（layout＝Dual、path 是原本的滿版圖）：同一支素材在雙框左框播時也比得到。
     /// 只比畫面（沒有來源字樣板），出片時把滿版圖照 `FULL_IN_BOX` 壓進小框蓋上
     pub from_full: bool,
@@ -83,6 +85,9 @@ pub struct StillSet {
 
 /// 來源字比對算法的版本（label-v3：兩行來源字第二行逐字比）
 const SIGNATURE_VERSION: &str = "label-v3";
+
+/// 靜圖原始寬或高與 1920×1080 差距達此比例（≥ 2%）時視為裁切截圖：來源字易位移出 ROI，放寬進入本機 AI 補判
+const NON_1080P_TOL_PCT: u32 = 2;
 
 /// 兩張靜圖的來源字每一塊至少要重疊幾成才算同一個來源（見 `SourceText::same`）
 const SAME_SOURCE: f32 = 0.65;
@@ -146,6 +151,9 @@ impl StillSet {
         let mut fulls: Vec<(usize, RgbImage)> = Vec::new();
         let mut duals: Vec<(usize, RgbImage)> = Vec::new();
         for (name, path, img) in images {
+            let (orig_w, orig_h) = img.dimensions();
+            let non_1080p = orig_w.abs_diff(W) * 100 >= W * NON_1080P_TOL_PCT
+                || orig_h.abs_diff(H) * 100 >= H * NON_1080P_TOL_PCT;
             let img = if img.dimensions() != (W, H) {
                 imageops::resize(&img, W, H, imageops::FilterType::Triangle)
             } else {
@@ -209,6 +217,7 @@ impl StillSet {
                 source,
                 small,
                 content_x,
+                non_1080p,
                 from_full: false,
                 from_box: false,
             });
@@ -230,6 +239,7 @@ impl StillSet {
                 source: SourceText::from_image(&canvas, Layout::Dual),
                 small,
                 content_x,
+                non_1080p: false,
                 from_full: true,
                 from_box: false,
             };
@@ -252,6 +262,7 @@ impl StillSet {
                 source: SourceText::from_image(&canvas, Layout::Full),
                 small,
                 content_x,
+                non_1080p: false,
                 from_full: false,
                 from_box: true,
             };
@@ -344,6 +355,7 @@ impl StillSet {
             source: SourceText::empty(),
             small: GrayImage::new(1, 1),
             content_x: None,
+            non_1080p: false,
             from_full: false,
             from_box: false,
         });
@@ -361,6 +373,7 @@ impl StillSet {
             source: SourceText::empty(),
             small: GrayImage::new(1, 1),
             content_x: None,
+            non_1080p: false,
             from_full,
             from_box,
         });

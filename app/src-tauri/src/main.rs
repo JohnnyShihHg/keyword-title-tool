@@ -134,6 +134,16 @@ fn batch_config() -> Option<Result<autocut::AutocutConfig, String>> {
 }
 
 fn main() {
+    let cli_args: Vec<String> = std::env::args().collect();
+    if let Some(sheet_args) = autocut::parse_audit_sheets_args(&cli_args) {
+        match autocut::run_audit_sheets(sheet_args) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let batch = match batch_config() {
         Some(Ok(cfg)) => Some(cfg),
         Some(Err(e)) => {
@@ -164,6 +174,9 @@ fn main() {
                 let state = app.state::<autocut::AutocutState>();
                 if let Err(e) = autocut::start(handle, &state, cfg) {
                     eprintln!("{e}");
+                    if e.starts_with(autocut::WATCHER_ACTIVE_PREFIX) {
+                        std::process::exit(3);
+                    }
                     std::process::exit(2);
                 }
             }

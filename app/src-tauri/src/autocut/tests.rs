@@ -612,6 +612,7 @@ mod smart_render_tests {
 
 mod local_ai_integration_tests {
     use super::*;
+    use crate::autocut::ai;
 
     fn synthetic_rgb(w: u32, h: u32, seed: u8) -> image::RgbImage {
         image::RgbImage::from_fn(w, h, |x, y| {
@@ -1123,5 +1124,118 @@ mod local_ai_integration_tests {
         std::fs::write(&tmp, "{}").unwrap();
         assert!(overrides_stamp(&tmp).is_some());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ocr_majority_verdict_blocks_single_hit_with_empty_samples() {
+        // 12/28 第 4 段 M10/M11：3 格只有 1 格 OCR 符合、其餘 2 格無字/棚內 → 不可放行整段
+        assert_eq!(
+            ai::ocr_majority_verdict(3, 1, 0, false, Some("翻攝抖音 / 福建泉州跨年"), None, "ok"),
+            None
+        );
+        // 3 格中有 2 格符合且無衝突 → 可放行
+        assert_eq!(
+            ai::ocr_majority_verdict(3, 2, 0, false, Some("翻攝抖音 / 福建泉州跨年"), None, "ok"),
+            Some((true, "ok「翻攝抖音 / 福建泉州跨年」".into()))
+        );
+        // 有任何衝突 → 不放行
+        assert_eq!(
+            ai::ocr_majority_verdict(3, 2, 1, true, Some("翻攝抖音 / 福建泉州跨年"), None, "ok"),
+            None
+        );
+        // 衝突過半 → 明確判不遮
+        assert_eq!(
+            ai::ocr_majority_verdict(3, 0, 2, true, None, Some("翻攝網路 / 中國各地跨年"), "ok"),
+            Some((
+                false,
+                "本機 OCR：不同來源「翻攝網路 / 中國各地跨年」".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn gemini_generic_ref_and_prompt_guardrails() {
+        assert!(ai::is_generic_gemini_ref(""));
+        assert!(ai::is_generic_gemini_ref("翻攝 X"));
+        assert!(ai::is_generic_gemini_ref("翻攝 網路"));
+        assert!(ai::is_generic_gemini_ref("翻攝 抖音"));
+        assert!(!ai::is_generic_gemini_ref("翻攝 抖音 / 福建泉州跨年"));
+        assert!(!ai::is_generic_gemini_ref("翻攝 X\n伊朗國產汽車品質差"));
+
+        let p_box = gemini::compare_box_prompt(1, 3);
+        assert!(!p_box.contains("右上角的來源標示不同沒關係"));
+        assert!(p_box.contains("不確定就回 same: false"));
+        assert!(p_box.contains("同一支外部影片"));
+
+        let p_scene_studio = gemini::compare_scene_prompt(1, 3, true);
+        let p_scene_plain = gemini::compare_scene_prompt(1, 3, false);
+        assert!(p_scene_studio.contains("同一支翻攝影片"));
+        assert!(p_scene_studio.contains("不確定就回 same: false"));
+        assert!(p_scene_plain.contains("同一支翻攝影片"));
+        assert!(p_scene_plain.contains("不確定就回 same: false"));
+
+        let p_label = gemini::compare_label_prompt(1, 3);
+        assert!(p_label.contains("單行通用平台字樣"));
+    }
+
+    #[test]
+    fn filter_ai_cache_from_handles_local_v2() {
+        let mut cache = HashMap::from([
+            (
+                "local_v2|deadbeef|100|200|Scene|Full|a.jpg|ours2".into(),
+                (false, "keep".into()),
+            ),
+            (
+                "local_v2|deadbeef|500|600|Gap|Full|a.jpg".into(),
+                (true, "drop".into()),
+            ),
+        ]);
+        assert!(filter_ai_cache_from(&mut cache, 500));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("local_v2|deadbeef|100|200|Scene|Full|a.jpg|ours2"));
+    }
+
+    #[test]
+    fn audit_sheets_args_and_tag_drawing() {
+        let a = vec!["ktt.exe".into(), "--audit-sheets".into()];
+        let parsed = crate::autocut::parse_audit_sheets_args(&a).unwrap();
+        assert!(parsed.output_dir.is_none());
+        assert!(!parsed.verify);
+
+        let b = vec![
+            "ktt.exe".into(),
+            "--audit-sheets".into(),
+            r"D:\out".into(),
+            "--verify".into(),
+        ];
+        let parsed_b = crate::autocut::parse_audit_sheets_args(&b).unwrap();
+        assert_eq!(parsed_b.output_dir, Some(PathBuf::from(r"D:\out")));
+        assert!(parsed_b.verify);
+
+        let mut img = image::RgbImage::new(200, 40);
+        crate::autocut::audit_sheets::draw_tag(
+            &mut img,
+            4,
+            4,
+            "M01 | S4",
+            image::Rgb([255, 224, 64]),
+        );
+        assert!(img.pixels().any(|p| p[0] == 255 && p[1] == 224));
+
+        // 缺少 audit.json 時應回 Err 並留下 error.txt
+        let dir = std::env::temp_dir().join(format!("kwt-asheets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = crate::autocut::run_audit_sheets(crate::autocut::audit_sheets::AuditSheetsArgs {
+            output_dir: Some(dir.clone()),
+            verify: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("audit.json"), "{err}");
+        assert!(dir
+            .join(".autocut")
+            .join("audit_sheets")
+            .join("error.txt")
+            .is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,12 @@ impl Watcher {
         )
     }
 
-    pub(super) fn scan(&mut self, name: &str, path: &Path, size: u64) -> Result<Scanned, String> {
+    pub(super) fn scan(
+        &mut self,
+        name: &str,
+        path: &Path,
+        size: u64,
+    ) -> Result<(Scanned, bool), String> {
         let (cache_path, ocr_path) = self.cache_paths(name);
         let ocr_cached = std::fs::read_to_string(&ocr_path)
             .ok()
@@ -57,13 +62,16 @@ impl Watcher {
             match cache::decode(&b, size, &self.signature) {
                 Ok(frames) => {
                     self.log(format!("{name}：沿用掃描快取（{} 格）", frames.len()));
-                    return Ok(Scanned {
-                        name: name.into(),
-                        path: path.into(),
-                        size,
-                        frames,
-                        ocr: ocr.clone(),
-                    });
+                    return Ok((
+                        Scanned {
+                            name: name.into(),
+                            path: path.into(),
+                            size,
+                            frames,
+                            ocr: ocr.clone(),
+                        },
+                        true,
+                    ));
                 }
                 Err(why) => self.log(format!("{name}：快取不能沿用（{why}），重新掃描")),
             }
@@ -89,13 +97,16 @@ impl Watcher {
             cache::encode(size, &self.signature, self.stills.stills.len(), &frames),
         )
         .map_err(|e| format!("寫不進掃描快取：{e}"))?;
-        Ok(Scanned {
-            name: name.into(),
-            path: path.into(),
-            size,
-            frames,
-            ocr,
-        })
+        Ok((
+            Scanned {
+                name: name.into(),
+                path: path.into(),
+                size,
+                frames,
+                ocr,
+            },
+            false,
+        ))
     }
 
     /// 解碼一個側錄檔、逐格判斷；`want_ocr` 為 true 時透過記憶體管道同步每 2 秒辨識標題條，不落盤 PNG

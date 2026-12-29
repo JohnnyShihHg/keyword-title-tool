@@ -170,6 +170,43 @@ fn ensure_studio_anchor(
     Some(emb)
 }
 
+/// 本機 AI 多數抽樣 OCR 判定：避免 1 格符合＋其餘格沒讀到字就誤遮整段（12/28 第 4 段 M10 棚內與 M11 外灘倒數）
+pub(super) fn ocr_majority_verdict(
+    total_samples: usize,
+    matched_samples: usize,
+    conflict_samples: usize,
+    any_conflict: bool,
+    matched_label: Option<&str>,
+    conflict_label: Option<&str>,
+    matched_prefix: &str,
+) -> Option<(bool, String)> {
+    if total_samples == 0 {
+        return None;
+    }
+    if let Some(label) = matched_label {
+        if !any_conflict && matched_samples * 2 > total_samples {
+            return Some((true, format!("{matched_prefix}「{label}」")));
+        }
+        return None;
+    }
+    if conflict_samples * 2 > total_samples {
+        let label = conflict_label.unwrap_or_default();
+        return Some((false, format!("本機 OCR：不同來源「{label}」")));
+    }
+    None
+}
+
+/// 判斷雲端 Gemini `compare()` 回傳的 `ref` 文字是否為空或僅含單行通用來源字
+pub(super) fn is_generic_gemini_ref(reference: &str) -> bool {
+    let lines: Vec<String> = reference
+        .split(['/', '／', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    is_generic_source_lines(&lines)
+}
+
 fn local_eval_candidate(
     local: &LocalAi,
     stills: &StillSet,
@@ -186,6 +223,20 @@ fn local_eval_candidate(
 
     match c.kind {
         plan::AiKind::Gap | plan::AiKind::Weak => {
+            // 步驟 1：2A 棚內濾除（滿版 Gap／Weak 也先擋掉本節目攝影棚，避免送雲端浪費額度或夾帶棚內畫面）
+            if c.layout == Layout::Full {
+                if let Some(anchor) = studio_anchor {
+                    let wholes: Vec<RgbImage> =
+                        grabbed.iter().map(|img| whole_768x432(img)).collect();
+                    if let Ok(embs) = local.embed_clip(&wholes) {
+                        for emb in &embs {
+                            if is_studio_by_clip(emb, &[anchor]).is_some() {
+                                return LocalVerdict::NoMask("本機 CLIP：本節目攝影棚".into());
+                            }
+                        }
+                    }
+                }
+            }
             let mut cand_ocr: Vec<Vec<String>> = Vec::with_capacity(grabbed.len());
             for img in &grabbed {
                 if let Ok(lines) = local.ocr_source_roi(img, c.layout) {
@@ -211,14 +262,17 @@ fn local_eval_candidate(
                 return LocalVerdict::Unsure;
             }
             let mut matched_label: Option<String> = None;
+            let mut matched_samples = 0usize;
             let mut any_conflict = false;
             let mut conflict_samples = 0usize;
             let mut conflict_label: Option<String> = None;
             for s_lines in &cand_ocr {
+                let mut sample_matched = false;
                 let mut sample_conflicts_all = true;
                 for r_lines in &non_generic_refs {
                     match compare_source_lines(s_lines, r_lines) {
                         Some(true) => {
+                            sample_matched = true;
                             if matched_label.is_none() {
                                 matched_label = Some(s_lines.join(" / "));
                             }
@@ -232,6 +286,9 @@ fn local_eval_candidate(
                         }
                     }
                 }
+                if sample_matched {
+                    matched_samples += 1;
+                }
                 if sample_conflicts_all {
                     conflict_samples += 1;
                     if conflict_label.is_none() {
@@ -239,17 +296,19 @@ fn local_eval_candidate(
                     }
                 }
             }
-            if let Some(label) = matched_label {
-                if !any_conflict {
-                    return LocalVerdict::Mask(format!("本機 OCR：來源字符合「{label}」"));
-                }
-                return LocalVerdict::Unsure;
+            match ocr_majority_verdict(
+                c.samples.len(),
+                matched_samples,
+                conflict_samples,
+                any_conflict,
+                matched_label.as_deref(),
+                conflict_label.as_deref(),
+                "本機 OCR：來源字符合",
+            ) {
+                Some((true, note)) => LocalVerdict::Mask(note),
+                Some((false, note)) => LocalVerdict::NoMask(note),
+                None => LocalVerdict::Unsure,
             }
-            if conflict_samples * 2 > c.samples.len() {
-                let label = conflict_label.unwrap_or_default();
-                return LocalVerdict::NoMask(format!("本機 OCR：不同來源「{label}」"));
-            }
-            LocalVerdict::Unsure
         }
         plan::AiKind::Scene => {
             // 步驟 1：2A 棚內濾除（僅滿版畫面，需有有效棚內錨點）
@@ -290,6 +349,7 @@ fn local_eval_candidate(
             }
             if !two_line_refs.is_empty() {
                 let mut matched_label: Option<String> = None;
+                let mut matched_samples = 0usize;
                 let mut any_conflict = false;
                 let mut conflict_samples = 0usize;
                 let mut conflict_label: Option<String> = None;
@@ -298,10 +358,12 @@ fn local_eval_candidate(
                         continue;
                     };
                     let s_lines: Vec<String> = lines.into_iter().map(|l| l.text).collect();
+                    let mut sample_matched = false;
                     let mut sample_conflicts_all = true;
                     for r_lines in &two_line_refs {
                         match compare_source_lines(&s_lines, r_lines) {
                             Some(true) => {
+                                sample_matched = true;
                                 if matched_label.is_none() {
                                     matched_label = Some(s_lines.join(" / "));
                                 }
@@ -315,6 +377,9 @@ fn local_eval_candidate(
                             }
                         }
                     }
+                    if sample_matched {
+                        matched_samples += 1;
+                    }
                     if sample_conflicts_all {
                         conflict_samples += 1;
                         if conflict_label.is_none() {
@@ -322,17 +387,22 @@ fn local_eval_candidate(
                         }
                     }
                 }
-                if let Some(label) = matched_label {
-                    if !any_conflict {
-                        return LocalVerdict::Mask(format!("本機 OCR：同來源「{label}」"));
-                    }
-                    return LocalVerdict::Unsure;
+                if let Some((accepted, note)) = ocr_majority_verdict(
+                    c.samples.len(),
+                    matched_samples,
+                    conflict_samples,
+                    any_conflict,
+                    matched_label.as_deref(),
+                    conflict_label.as_deref(),
+                    "本機 OCR：同來源",
+                ) {
+                    return if accepted {
+                        LocalVerdict::Mask(note)
+                    } else {
+                        LocalVerdict::NoMask(note)
+                    };
                 }
-                if conflict_samples * 2 > c.samples.len() {
-                    let label = conflict_label.unwrap_or_default();
-                    return LocalVerdict::NoMask(format!("本機 OCR：不同來源「{label}」"));
-                }
-                if any_conflict {
+                if any_conflict || matched_label.is_some() {
                     return LocalVerdict::Unsure;
                 }
             }
@@ -429,7 +499,7 @@ fn local_match_refs(
     None
 }
 
-/// 從 `ai_cache` 解析可沿用的相鄰鏡頭（`Scene|...|ours2`）判斷結果，驗證 `local_v1` 項目的 `<sig8>` 是否仍符合目前靜圖
+/// 從 `ai_cache` 解析可沿用的相鄰鏡頭（`Scene|...|ours2`）判斷結果，驗證 `local_v1`/`local_v2` 項目的 `<sig8>` 是否仍符合目前靜圖
 pub(super) fn parse_scene_priors(
     ai_cache: &HashMap<String, (bool, String)>,
     signature: &str,
@@ -439,7 +509,7 @@ pub(super) fn parse_scene_priors(
         .iter()
         .filter_map(|(k, (same, note))| {
             let p: Vec<&str> = k.split('|').collect();
-            if p.first() == Some(&"local_v1") {
+            if matches!(p.first(), Some(&"local_v1" | &"local_v2")) {
                 if p.len() >= 8 && p[4] == "Scene" && p.last() == Some(&"ours2") {
                     let names: Vec<&str> = if p[6].is_empty() {
                         Vec::new()
@@ -511,7 +581,7 @@ impl Watcher {
             .zip(&gemini_keys)
             .map(|(c, gk)| {
                 let sig8 = local_sig8(&self.signature, &self.stills, &c.stills);
-                format!("local_v1|{sig8}|{gk}")
+                format!("local_v2|{sig8}|{gk}")
             })
             .collect();
 
@@ -536,9 +606,7 @@ impl Watcher {
 
         // 第一層：本機 AI（2A CLIP 棚內濾除 -> 2B PP-OCRv5 -> 2C XFeat）
         if let Some(local) = self.local_ai.as_ref() {
-            let need_anchor = todo
-                .iter()
-                .any(|&i| cands[i].kind == plan::AiKind::Scene && cands[i].layout == Layout::Full);
+            let need_anchor = todo.iter().any(|&i| cands[i].layout == Layout::Full);
             let studio_anchor = if need_anchor {
                 ensure_studio_anchor(local, &mut self.studio_anchors, &self.ffmpeg, files, studio)
             } else {
@@ -674,7 +742,7 @@ impl Watcher {
 
         let key = |&(s, e, l): &(usize, usize, Layout)| format!("{s}|{e}|Shot|{l:?}|v2|{ref_tag}");
         let local_key = |&(s, e, l): &(usize, usize, Layout)| {
-            format!("local_v1|{shot_sig8}|{s}|{e}|Shot|{l:?}|{ref_tag}")
+            format!("local_v2|{shot_sig8}|{s}|{e}|Shot|{l:?}|{ref_tag}")
         };
 
         let mut out: Vec<Option<(Option<bool>, String)>> = shots
@@ -875,7 +943,7 @@ impl Watcher {
             let rkey =
                 |&(s, e, l): &(usize, usize, Layout)| format!("{s}|{e}|Recheck|{l:?}|v1|{ref_tag}");
             let local_rkey = |&(s, e, l): &(usize, usize, Layout)| {
-                format!("local_v1|{shot_sig8}|{s}|{e}|Recheck|{l:?}|{ref_tag}")
+                format!("local_v2|{shot_sig8}|{s}|{e}|Recheck|{l:?}|{ref_tag}")
             };
             let mut todo: Vec<usize> = Vec::new();
             for i in 0..shots.len() {
@@ -1063,10 +1131,11 @@ fn ai_eval(
     let ours =
         |i: usize| boxed || studio.is_none() || ans.ours.get(i).copied().flatten().unwrap_or(true);
     let blocked = ans.studio.iter().enumerate().any(|(i, b)| *b && ours(i));
+    let generic_ref = !whole && is_generic_gemini_ref(&ans.reference);
     let same = if whole {
         !ans.same.is_empty() && yes == ans.same.len() && !blocked
     } else {
-        !ans.reference.trim().is_empty() && yes * 2 > ans.same.len().max(1)
+        !generic_ref && yes * 2 > ans.same.len().max(1)
     };
     let mut note = format!(
         "參考「{}」、讀到 {}",
@@ -1077,6 +1146,9 @@ fn ai_eval(
             .collect::<Vec<_>>()
             .join("")
     );
+    if generic_ref && !ans.reference.trim().is_empty() {
+        note.push_str("（僅通用來源字，不單獨判定）");
+    }
     if whole && blocked {
         note.push_str(if boxed {
             "（左框是本節目的圖卡／棚內，不接）"

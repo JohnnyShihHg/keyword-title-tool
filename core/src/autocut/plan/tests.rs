@@ -39,6 +39,7 @@ fn one_still_set() -> StillSet {
                 .clone(),
             small: GrayImage::new(80, 45),
             content_x: None,
+            non_1080p: false,
             from_full: false,
             from_box: false,
         }],
@@ -823,10 +824,11 @@ fn weak_scores_go_to_ai_and_become_a_mask() {
             sims: vec![0.1],
         })
         .collect();
-    // 10～14 秒：來源字分數 0.3（灰色地帶）
+    // 10～14 秒：來源字分數 0.3（灰色地帶，兩行來源字）
     for f in &mut frames[10 * fps..14 * fps] {
         f.tmpl = 0;
         f.iou = 0.3;
+        f.label_lines = 2;
     }
     let seg = Segment {
         n: 1,
@@ -879,6 +881,7 @@ fn gaps_are_never_dropped_by_the_weak_limit() {
         for f in &mut frames[k * 6 * fps..(k * 6 + 3) * fps] {
             f.tmpl = 0;
             f.iou = 0.3;
+            f.label_lines = 2;
         }
     }
     let seg = Segment {
@@ -1165,7 +1168,7 @@ fn neighbor_shot_with_other_label_is_not_joined() {
         f.label_lines = 1;
     }
     assert_eq!(scene(&frames), vec![(17, 20), (25, 28)]);
-    // 靜圖的樣板只有一行（generic）→ 來源字不能當證據，照舊問
+    // 12/28 修正：單行通用字（generic）遮罩本身幾乎無兩行字，切到明確兩行來源字鏡頭一律視為別支素材，不送 Scene
     let mut generic = set.clone();
     generic.templates[0].generic = true;
     for f in &mut frames[25 * fps..28 * fps] {
@@ -1176,7 +1179,7 @@ fn neighbor_shot_with_other_label_is_not_joined() {
         .filter(|c| c.kind == AiKind::Scene)
         .map(|c| (c.start / fps, c.end / fps))
         .collect();
-    assert_eq!(c, vec![(17, 20), (25, 28)]);
+    assert!(c.is_empty(), "{c:?}");
 }
 
 /// 手動遮罩：一定遮，重疊的原本遮罩切掉重疊那截；沒指定靜圖就挑這段平均最像的
@@ -1924,4 +1927,282 @@ fn external_manual_stills_override_auto_masks_in_both_layouts_and_rotate() {
         .collect();
     assert_eq!(ext_turns, vec!["ext01.jpg", "ext02.jpg"]);
     let _ = frames.pop();
+}
+
+/// 12/28 第 4 段 M15：單行通用字（「翻攝 X」）或無來源字的非衍生靜圖，遇明確兩行來源字畫面且 sim < 0.90 不可硬遮
+#[test]
+fn generic_or_unlabeled_full_still_does_not_hit_two_line_label_below_strong_ncc() {
+    let mut set = one_still_set();
+    set.templates[0].generic = true;
+
+    let mut f = frame(true);
+    f.tmpl = 0;
+    f.iou = 0.29;
+    f.label_lines = 2;
+    f.sims = vec![0.849];
+    assert!(
+        !sim_hit_still(&f, &set, 0),
+        "單行通用字靜圖遇兩行來源字且 sim=0.849 不可命中"
+    );
+
+    f.sims = vec![0.91];
+    assert!(sim_hit_still(&f, &set, 0), "sim >= 0.90 仍可命中");
+
+    f.sims = vec![0.849];
+    f.label_lines = 1;
+    assert!(sim_hit_still(&f, &set, 0), "無兩行來源字時照常命中");
+
+    // 無來源字靜圖同樣不可在 0.80–0.89 壓過明確兩行來源字
+    set.stills[0].template = None;
+    f.label_lines = 2;
+    assert!(!sim_hit_still(&f, &set, 0));
+    f.sims = vec![0.91];
+    assert!(sim_hit_still(&f, &set, 0));
+}
+
+/// 12/28 第 4 段：單行通用字靜圖即使同一張（m1.still == m2.still），也不可產生只看右上角的 Gap 候選
+#[test]
+fn gap_candidate_skips_generic_single_line_still() {
+    let fps = FPS as usize;
+    let mut set = one_still_set();
+    set.templates[0].generic = true;
+    let frames = vec![frame(true); 20 * fps];
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let masks = vec![
+        MaskSeg {
+            start: fps,
+            end: 5 * fps,
+            layout: Layout::Full,
+            still: 0,
+            by_label: false,
+            iou: 0.0,
+            ai: false,
+            note: None,
+            rotate_pool: Vec::new(),
+        },
+        MaskSeg {
+            start: 12 * fps,
+            end: 16 * fps,
+            layout: Layout::Full,
+            still: 0,
+            by_label: false,
+            iou: 0.0,
+            ai: false,
+            note: None,
+            rotate_pool: Vec::new(),
+        },
+    ];
+    let cands = ai_candidates(&frames, &set, &seg, &masks);
+    assert!(
+        cands.iter().all(|c| c.kind != AiKind::Gap),
+        "單行通用字靜圖不應產生 Gap 候選：{cands:?}"
+    );
+}
+
+/// 12/28 第 3 段 E16：Weak 來源字必須具備 label_lines >= 2，避免單行新聞標題以低 IoU 狂觸發 AI
+#[test]
+fn weak_label_requires_two_lines() {
+    let fps = FPS as usize;
+    let set = one_still_set();
+    let mut frames = vec![frame(true); 10 * fps];
+    for f in &mut frames[2 * fps..7 * fps] {
+        f.tmpl = 0;
+        f.iou = 0.25;
+        f.label_lines = 1;
+    }
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let cands = ai_candidates(&frames, &set, &seg, &[]);
+    assert!(
+        cands.iter().all(|c| c.kind != AiKind::Weak),
+        "單行字不應觸發 Weak：{cands:?}"
+    );
+    for f in &mut frames[2 * fps..7 * fps] {
+        f.label_lines = 2;
+    }
+    let cands2 = ai_candidates(&frames, &set, &seg, &[]);
+    assert!(cands2.iter().any(|c| c.kind == AiKind::Weak));
+}
+
+/// 12/28 第 4 段 M11：Weak 區段遇硬切鏡頭需切開，不可把短於 AI_WEAK_MIN_SECS 的尾段（外灘倒數）吞進同一候選
+#[test]
+fn weak_candidate_splits_at_hard_cut() {
+    let fps = FPS as usize;
+    let set = one_still_set();
+    let mut frames = vec![frame(true); 10 * fps];
+    for f in &mut frames[fps..6 * fps] {
+        f.tmpl = 0;
+        f.iou = 0.25;
+        f.label_lines = 2;
+    }
+    // 4.8 秒處硬切（前段 3.8s >= 2.0s 保留；尾段 1.2s < 2.0s 不吞入）
+    let cut_at = 4 * fps + (0.8 * FPS) as usize;
+    frames[cut_at].cut_diff = 55.5;
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let cands = ai_candidates(&frames, &set, &seg, &[]);
+    let weak: Vec<_> = cands
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Weak)
+        .collect();
+    assert_eq!(weak.len(), 1, "{weak:?}");
+    assert_eq!((weak[0].start, weak[0].end), (fps, cut_at));
+}
+
+/// 12/28 第 4 段 E19/E20：單行通用字遮罩（本身幾乎無兩行字）緊接兩行來源字鏡頭時，不應產生 Scene 候選
+#[test]
+fn scene_skips_two_line_neighbor_for_generic_single_line_still() {
+    let fps = FPS as usize;
+    let mut set = one_still_set();
+    set.templates[0].generic = true;
+    let mut frames = vec![frame(true); 15 * fps];
+    for f in &mut frames[fps..5 * fps] {
+        f.label_lines = 1;
+    }
+    for f in &mut frames[5 * fps..10 * fps] {
+        f.label_lines = 2;
+    }
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let masks = vec![MaskSeg {
+        start: fps,
+        end: 5 * fps,
+        layout: Layout::Full,
+        still: 0,
+        by_label: false,
+        iou: 0.0,
+        ai: false,
+        note: None,
+        rotate_pool: Vec::new(),
+    }];
+    let cands = ai_candidates(&frames, &set, &seg, &masks);
+    assert!(
+        cands
+            .iter()
+            .all(|c| !(c.kind == AiKind::Scene && c.start == 5 * fps)),
+        "單行通用字遮罩不應往兩行來源字相鄰鏡頭送 Scene：{cands:?}"
+    );
+}
+
+/// 12/28 第 4 段 M11：cut_diff 夠大但 0.3 秒後亮度回彈（會被 is_shot_cut 誤判閃光）時，Weak 仍須在硬切處切開
+#[test]
+fn weak_candidate_splits_even_when_flash_suppression_fires() {
+    let fps = FPS as usize;
+    let set = one_still_set();
+    let mut frames = vec![frame(true); 10 * fps];
+    for f in &mut frames {
+        f.luma = 86.0;
+    }
+    for f in &mut frames[fps..6 * fps] {
+        f.tmpl = 0;
+        f.iou = 0.25;
+        f.label_lines = 2;
+    }
+    let cut_at = 4 * fps + (0.8 * FPS) as usize;
+    frames[cut_at].cut_diff = 55.5;
+    frames[cut_at].luma = 41.5;
+    for f in &mut frames[cut_at + 10..cut_at + 20] {
+        f.luma = 80.0; // 0.33 秒後回亮到原本附近，is_shot_cut 會壓成閃光
+    }
+    assert!(
+        !is_shot_cut(&frames, cut_at),
+        "前置確認：is_shot_cut 確實將此處壓成閃光"
+    );
+    let seg = Segment {
+        n: 1,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let weak: Vec<_> = ai_candidates(&frames, &set, &seg, &[])
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Weak)
+        .collect();
+    assert_eq!(weak.len(), 1, "{weak:?}");
+    assert_eq!((weak[0].start, weak[0].end), (fps, cut_at));
+}
+
+/// 12/28 第 4 段 1798462083026.jpg（1720×1075 裁切截圖）：標記 non_1080p，且 sim=0.81 短鏡頭優先於大量低 IoU 雜訊不被擠掉
+#[test]
+fn non_1080p_still_high_sim_candidate_beats_weak_limit() {
+    let fps = FPS as usize;
+    let img_1080 = image::RgbImage::new(crate::autocut::W, crate::autocut::H);
+    let img_crop = image::RgbImage::new(1720, 1075);
+    let mut set = StillSet::build(vec![
+        ("a_full.jpg".into(), "/a_full.jpg".into(), img_1080),
+        ("b_crop.jpg".into(), "/b_crop.jpg".into(), img_crop),
+    ]);
+    // 模擬兩張都有具體兩行來源字樣板
+    let tmpl = super::super::stills::Template {
+        layout: Layout::Full,
+        mask: super::super::frame::Mask::from_fn(20, 20, |_, _| 255.0),
+        stills: vec![0, 1],
+        generic: false,
+        split: Some(10),
+    };
+    set.templates = vec![tmpl];
+    set.stills[0].template = Some(0);
+    set.stills[1].template = Some(0);
+    assert!(!set.stills[0].non_1080p);
+    assert!(set.stills[1].non_1080p);
+
+    let mut frames: Vec<FrameInfo> = (0..220 * fps)
+        .map(|_| FrameInfo {
+            program: true,
+            layout: Layout::Full,
+            luma: 100.0,
+            cut_diff: 0.0,
+            tmpl: -1,
+            iou: 0.0,
+            label_lines: 0,
+            sims: vec![0.1; set.stills.len()],
+        })
+        .collect();
+    // 前面塞滿 20 段低 IoU 兩行雜訊（超過 AI_MAX_WEAK_PER_SEGMENT = 12）
+    for k in 0..20 {
+        for f in &mut frames[k * 6 * fps..(k * 6 + 3) * fps] {
+            f.tmpl = 0;
+            f.iou = 0.25;
+            f.label_lines = 2;
+        }
+    }
+    // 後段出現 1.8 秒（< 2.0s）的非 1080p 截圖高相似 0.81 命中
+    let target_s = 180 * fps;
+    let target_e = 181 * fps + (0.8 * FPS) as usize;
+    for f in &mut frames[target_s..target_e] {
+        f.sims[1] = 0.81;
+    }
+    let seg = Segment {
+        n: 4,
+        pieces: vec![(0, frames.len())],
+        start_ok: true,
+        end_ok: true,
+    };
+    let weak: Vec<_> = ai_candidates(&frames, &set, &seg, &[])
+        .into_iter()
+        .filter(|c| c.kind == AiKind::Weak)
+        .collect();
+    assert_eq!(weak.len(), AI_MAX_WEAK_PER_SEGMENT);
+    assert!(
+        weak.iter()
+            .any(|c| c.start == target_s && c.end == target_e && c.stills.contains(&1)),
+        "高相似非 1080p 候選不應被低 IoU 雜訊擠掉：{weak:?}"
+    );
 }

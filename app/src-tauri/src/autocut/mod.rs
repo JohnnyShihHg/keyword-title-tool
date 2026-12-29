@@ -3,11 +3,13 @@
 //! 執行 ffmpeg／OCR、逐檔快取、段落狀態與出片佇列。
 
 mod ai;
+mod audit_sheets;
 mod chain_all;
 mod commands;
 mod gemini;
 mod job;
 mod local_ai;
+mod lock;
 mod mxf_cache;
 mod render;
 mod replan;
@@ -19,7 +21,9 @@ mod watcher;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use audit_sheets::{parse_audit_sheets_args, run_audit_sheets};
 pub use commands::*;
+pub(crate) use lock::WATCHER_ACTIVE_PREFIX;
 pub(crate) use smart::{default_audio_codec, fast_copy_plan, smart_render_video, SmartCancel};
 pub use stills_share::*;
 
@@ -400,6 +404,7 @@ struct Shared {
     chain_renders: Mutex<HashMap<usize, Render>>,
     all_progress: Mutex<Option<f64>>,
     log_file: Mutex<Option<PathBuf>>,
+    last_render_status_key: Mutex<String>,
 }
 
 #[derive(Default)]
@@ -532,6 +537,26 @@ impl Shared {
 
     fn publish(&self, app: &AppHandle) {
         let _ = app.emit("autocut-status", self.status());
+        let output_dir = self
+            .config
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.output_dir.clone());
+        if let Some(dir) = output_dir {
+            let running = self.running.load(Ordering::SeqCst);
+            let renders = self.renders.lock().unwrap().clone();
+            let chain_renders = self.chain_renders.lock().unwrap().clone();
+            let all_busy = self.all_progress.lock().unwrap().is_some();
+            let (key, status) =
+                lock::build_render_status(&dir, running, &renders, &chain_renders, all_busy);
+            let mut last = self.last_render_status_key.lock().unwrap();
+            if *last != key {
+                *last = key;
+                drop(last);
+                lock::write_render_status_file(&dir, &status);
+            }
+        }
     }
 
     fn log(&self, app: &AppHandle, line: impl Into<String>) {

@@ -1,6 +1,7 @@
 //! Tauri 指令：開始／停止監看、狀態查詢、即時選項更新、當天設定備份與開啟檔案總管。
 
 use super::chain_all::chain_marker;
+use super::lock::{write_last_autocut, LockGuard};
 use super::render::render_loop;
 use super::watcher::Watcher;
 use super::{
@@ -37,11 +38,11 @@ pub fn start(app: AppHandle, state: &AutocutState, config: AutocutConfig) -> Res
     if config.output_dir.trim().is_empty() {
         return Err("請選擇成品資料夾".into());
     }
-    std::fs::create_dir_all(Path::new(&config.output_dir).join(".autocut"))
-        .map_err(|e| format!("無法建立成品資料夾：{e}"))?;
+    let lock = LockGuard::acquire(&config.output_dir, config.batch)?;
     let ffmpeg = require_tool(&app, "ffmpeg")?;
     let ffprobe = require_tool(&app, "ffprobe")?;
 
+    write_last_autocut(&config, !config.batch);
     let shared = Arc::new(Shared::default());
     shared.running.store(true, Ordering::SeqCst);
     shared
@@ -71,9 +72,10 @@ pub fn start(app: AppHandle, state: &AutocutState, config: AutocutConfig) -> Res
     let cfg2 = config.clone();
     let render =
         std::thread::spawn(move || render_loop(&app2, &shared2, &ffmpeg2, &ffprobe, &cfg2, rx));
-    let (batch, output_dir) = (config.batch, config.output_dir.clone());
+    let (batch, output_dir, cfg_end) = (config.batch, config.output_dir.clone(), config.clone());
     std::thread::spawn(move || {
-        let r = Watcher::new(app.clone(), shared.clone(), config, ffmpeg).and_then(|mut w| w.run());
+        let r = Watcher::new(app.clone(), shared.clone(), config, ffmpeg)
+            .and_then(|mut w| w.run(&lock));
         if let Err(e) = r {
             *shared.message.lock().unwrap() = e.clone();
             shared.log(&app, format!("★ {e}"));
@@ -90,6 +92,7 @@ pub fn start(app: AppHandle, state: &AutocutState, config: AutocutConfig) -> Res
         }
         *shared.all_progress.lock().unwrap() = None;
         shared.running.store(false, Ordering::SeqCst);
+        write_last_autocut(&cfg_end, false);
         shared.publish(&app);
         if batch {
             // 出片、合成全集的耗時也要進報告

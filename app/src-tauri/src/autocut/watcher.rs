@@ -143,7 +143,7 @@ impl Watcher {
         self.shared.log(&self.app, line);
     }
 
-    pub(super) fn run(&mut self) -> Result<(), String> {
+    pub(super) fn run(&mut self, lock: &super::lock::LockGuard) -> Result<(), String> {
         self.log(format!("開始監看 {}", self.cfg.watch_dir));
         match &self.ai {
             Some(g) => self.log(format!(
@@ -158,6 +158,14 @@ impl Watcher {
             None => self.log("本機 AI：未安裝模型，略過"),
         }
         while !self.shared.stopped() {
+            let rendering = self
+                .shared
+                .renders
+                .lock()
+                .unwrap()
+                .values()
+                .any(|r| matches!(r, Render::Queued | Render::Rendering(_)));
+            lock.heartbeat(rendering);
             match self.poll().or_else(|e| {
                 if self.shared.stopped() {
                     Ok(false)
@@ -380,10 +388,11 @@ impl Watcher {
                     .collect();
                 self.shared.publish(&self.app);
                 let local_path = self.mxf_cache.get_or_fetch(&self.app, name, path, *size);
-                match self.scan(name, &local_path, *size) {
-                    Ok(s) => {
+                let from_cache = match self.scan(name, &local_path, *size) {
+                    Ok((s, from_cache)) => {
                         self.failed.remove(name);
                         self.scanned.push(s);
+                        from_cache
                     }
                     // 最後一個檔（或任一母帶）其實還在錄／還在匯出：重等大小穩定再掃
                     Err(e)
@@ -431,8 +440,21 @@ impl Watcher {
                             .collect();
                         return Err(format!("{name}：{e}"));
                     }
-                }
+                };
                 self.dirty = true;
+                statuses.push(FileStatus {
+                    name: name.clone(),
+                    state: "done",
+                    frames: self.scanned[scan_idx].frames.len(),
+                    error: None,
+                });
+                scan_idx += 1;
+                *self.shared.files.lock().unwrap() = statuses.clone();
+                // 沿用掃描快取時先讀完所有快取檔，最後在迴圈外一次 replan（避免 rerender_cfg 重複規劃 N 次）
+                if !from_cache {
+                    self.replan();
+                }
+                continue;
             }
             statuses.push(FileStatus {
                 name: name.clone(),
@@ -442,9 +464,6 @@ impl Watcher {
             });
             scan_idx += 1;
             *self.shared.files.lock().unwrap() = statuses.clone();
-            if self.dirty {
-                self.replan();
-            }
         }
         if self.scanned.len() > scan_idx {
             self.truncate_scanned_from(scan_idx);
@@ -652,7 +671,7 @@ impl Watcher {
     }
 }
 
-/// 保留格號 `< from_frame` 的 AI 快取項目（支援舊版 `<start>|...` 與新版 `local_v1|<sig8>|<start>|...`）
+/// 保留格號 `< from_frame` 的 AI 快取項目（支援舊版 `<start>|...` 與 `local_v1`/`local_v2|<sig8>|<start>|...`）
 pub(super) fn filter_ai_cache_from(
     cache: &mut HashMap<String, (bool, String)>,
     from_frame: usize,
@@ -660,7 +679,7 @@ pub(super) fn filter_ai_cache_from(
     let before = cache.len();
     cache.retain(|k, _| {
         let p: Vec<&str> = k.split('|').collect();
-        let start_str = if p.first() == Some(&"local_v1") {
+        let start_str = if matches!(p.first(), Some(&"local_v1" | &"local_v2")) {
             p.get(2)
         } else {
             p.first()

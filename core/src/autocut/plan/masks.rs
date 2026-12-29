@@ -60,11 +60,16 @@ pub fn sim_hit_still(f: &FrameInfo, set: &StillSet, k: usize) -> bool {
     if sim >= SIM_NCC_WITH_LABEL {
         return true;
     }
-    let Some(t) = set.stills.get(k).and_then(|s| s.template) else {
+    let Some(st) = set.stills.get(k) else {
         return true;
     };
+    let Some(t) = st.template else {
+        // 12/28 第 4 段：無來源字靜圖（模糊側邊直式）不可在 0.80–0.89 壓過明確兩行來源字畫面
+        return st.derived() || f.label_lines < 2;
+    };
     if set.templates[t].generic {
-        return true;
+        // 12/28 第 4 段：伊朗汽車起火（兩行來源字）誤配古巴單行「翻攝 X」模糊側邊靜圖（最高 0.849），要求 >= SIM_NCC_WITH_LABEL
+        return st.derived() || f.label_lines < 2;
     }
     matches_label(f, set, t, SHOT_LABEL_IOU)
 }
@@ -485,6 +490,7 @@ mod tests {
             source: set.stills[0].source.clone(),
             small: GrayImage::new(80, 45),
             content_x: None,
+            non_1080p: false,
             from_full: false,
             from_box: false,
         };
