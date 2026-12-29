@@ -217,6 +217,8 @@ fn promo_like(
             };
             !s.extradata_hash.is_empty()
                 && p.extradata_hash == s.extradata_hash
+                && !s.time_base.is_empty()
+                && p.time_base == s.time_base
                 && p.has_b_frames == s.has_b_frames
                 && p.color_space == s.color_space
                 && p.color_range == s.color_range

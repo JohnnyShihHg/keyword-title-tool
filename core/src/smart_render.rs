@@ -17,6 +17,11 @@ pub const KEYFRAME_WINDOW_SECS: f64 = 30.0;
 pub const SMART_FPS_NTSC: &str = "30000/1001";
 pub const SMART_FPS_30: &str = "30/1";
 
+/// 聰明直拷統一的 MP4 video track timescale（避免混接 1/30 與 1/15360 造成 ffconcat 時間戳壓縮 512 倍）
+pub const SMART_TIMESCALE_NTSC: u32 = 30000;
+/// 30fps 與 ffmpeg 預設 MP4 muxer（1/15360）一致，可對齊 segment 與重編小段的 time_base
+pub const SMART_TIMESCALE_30: u32 = 15360;
+
 /// 單段不符基準規格且超過此秒數時，先單獨用顯卡正規化再進聰明直拷：
 /// 避免數十分鐘的異質段落併入巨型 Run，導致 CPU 逐格跑 framemd5 雜湊
 pub const PRE_NORMALIZE_MIN_SECS: f64 = 30.0;
@@ -53,6 +58,38 @@ pub fn canonical_smart_fps(fps: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// 標準幀率對應的 MP4 `-video_track_timescale` 數值。
+pub fn canonical_timescale(fps: &str) -> Option<u32> {
+    if same_fps(fps, SMART_FPS_NTSC) {
+        Some(SMART_TIMESCALE_NTSC)
+    } else if same_fps(fps, SMART_FPS_30) {
+        Some(SMART_TIMESCALE_30)
+    } else {
+        None
+    }
+}
+
+/// 標準幀率對應的 ffprobe `time_base` 字串（與 [`canonical_timescale`] 成對）。
+pub fn canonical_time_base(fps: &str) -> Option<&'static str> {
+    if same_fps(fps, SMART_FPS_NTSC) {
+        Some("1/30000")
+    } else if same_fps(fps, SMART_FPS_30) {
+        Some("1/15360")
+    } else {
+        None
+    }
+}
+
+/// 無損重包 MP4 的影片串流，只改寫 `time_base`（`-video_track_timescale`），不重編碼畫面。
+pub fn remux_timebase_args(path: &str, timescale: u32, output: &str) -> Vec<String> {
+    let mut args = strings(&["-hide_banner", "-y", "-loglevel", "error", "-i"]);
+    args.push(path.to_string());
+    args.extend(strings(&["-map", "0:v:0", "-c", "copy", "-an"]));
+    args.extend(["-video_track_timescale".into(), timescale.to_string()]);
+    video::push_output_flags(&mut args, false, output);
+    args
 }
 
 /// 把 ffprobe 回報的 H.264 profile 名稱轉成 ffmpeg `-profile:v` 參數
@@ -236,7 +273,13 @@ pub fn run_args(
         output: output.to_string(),
         ..spec.clone()
     };
-    video::render_args(&sub, &ats, false, enc)
+    let mut enc_owned = enc.to_vec();
+    if output != "-" {
+        if let Some(ts) = canonical_timescale(&spec.fps) {
+            enc_owned.extend(["-video_track_timescale".into(), ts.to_string()]);
+        }
+    }
+    video::render_args(&sub, &ats, false, &enc_owned)
 }
 
 /// 重編小段多做到直接複製開頭之後這麼多秒，避開調幀率濾鏡吃掉最後一格的問題
@@ -517,6 +560,7 @@ pub struct StreamInfo {
     pub frame_rate: String,
     pub time_base: String,
     pub frames: u64,
+    pub duration: f64,
     pub start: f64,
     pub encoder: String,
     /// B-frame 重排深度（0、1、2）：重編小段必須 >= 參考值，接回複製段才不會發生 DTS 碰撞
@@ -531,7 +575,7 @@ pub struct StreamInfo {
 pub fn stream_probe_args(path: &str) -> Vec<String> {
     let mut args = strings(&[
         "-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5", "-show_entries",
-        "stream=codec_name,profile,level,width,height,pix_fmt,color_space,color_range,has_b_frames,r_frame_rate,time_base,start_time,nb_frames,extradata_hash:stream_tags=encoder",
+        "stream=codec_name,profile,level,width,height,pix_fmt,color_space,color_range,has_b_frames,r_frame_rate,time_base,start_time,nb_frames,duration,extradata_hash:stream_tags=encoder",
         "-of", "json",
     ]);
     args.push(path.to_string());
@@ -559,6 +603,7 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
         time_base: Option<String>,
         start_time: Option<String>,
         nb_frames: Option<String>,
+        duration: Option<String>,
         extradata_hash: Option<String>,
         #[serde(default)]
         tags: std::collections::HashMap<String, String>,
@@ -576,6 +621,7 @@ pub fn parse_stream_probe(json: &str) -> Result<StreamInfo, String> {
         frame_rate: s.r_frame_rate.unwrap_or_default(),
         time_base: s.time_base.unwrap_or_default(),
         frames: s.nb_frames.and_then(|n| n.parse().ok()).unwrap_or(0),
+        duration: s.duration.and_then(|d| d.parse().ok()).unwrap_or(0.0),
         start: s.start_time.and_then(|n| n.parse().ok()).unwrap_or(0.0),
         encoder: s.tags.get("encoder").cloned().unwrap_or_default(),
         has_b_frames: s.has_b_frames.unwrap_or(0),
@@ -691,6 +737,9 @@ pub fn normalize_clip_args(
     };
     args.extend(["-vf".into(), vf, "-an".into()]);
     args.extend(enc.iter().cloned());
+    if let Some(ts) = canonical_timescale(fps) {
+        args.extend(["-video_track_timescale".into(), ts.to_string()]);
+    }
     video::push_output_flags(&mut args, false, output);
     args
 }
@@ -764,7 +813,7 @@ pub fn fast_copy_entries(
     }
     let reference = &infos[0];
     let fps = canonical_smart_fps(&reference.frame_rate)?;
-    if reference.extradata_hash.is_empty() {
+    if reference.extradata_hash.is_empty() || reference.time_base.is_empty() {
         return None;
     }
     if spec.force_standard
@@ -787,6 +836,8 @@ pub fn fast_copy_entries(
             || info.frames == 0
             || info.extradata_hash.is_empty()
             || info.extradata_hash != reference.extradata_hash
+            || info.time_base.is_empty()
+            || info.time_base != reference.time_base
             || info.has_b_frames != reference.has_b_frames
             || info.color_space != reference.color_space
             || info.color_range != reference.color_range

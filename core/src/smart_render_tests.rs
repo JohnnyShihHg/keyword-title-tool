@@ -593,6 +593,7 @@ fn end_trimmed_clip_copies_body_and_reencodes_tail() {
         frame_rate: "30000/1001".into(),
         time_base: "1/30000".into(),
         frames: 2000,
+        duration: 0.0,
         start: 0.0,
         encoder: "Lavc61.19.101 h264_nvenc".into(),
         has_b_frames: 0,
@@ -621,6 +622,7 @@ fn pick_reference_auto_detects_30fps_jianying_and_2997fps_nvenc() {
         frame_rate: "30/1".into(),
         time_base: "1/30".into(),
         frames: 27000,
+        duration: 0.0,
         start: 0.0,
         encoder: String::new(),
         has_b_frames: 1,
@@ -710,6 +712,7 @@ fn pick_reference_auto_detects_30fps_jianying_and_2997fps_nvenc() {
                 frame_rate: "30/1".into(),
                 time_base: "1/30".into(),
                 frames: 27000,
+                duration: 0.0,
                 start: 0.0,
                 encoder: String::new(),
                 has_b_frames: 1,
@@ -788,6 +791,7 @@ fn fast_copy_entries_requires_matching_extradata_bframes_color_and_size() {
         frame_rate: "30000/1001".into(),
         time_base: "1/30000".into(),
         frames: 1000,
+        duration: 0.0,
         start: 0.0,
         has_b_frames: 0,
         extradata_hash: "MD5:abc".into(),
@@ -978,4 +982,71 @@ fn pre_normalize_threshold_and_args() {
     assert!(!args_plain.contains(&"-ss".to_string()));
     let vf_plain = &args_plain[args_plain.iter().position(|a| a == "-vf").unwrap() + 1];
     assert!(!vf_plain.contains("setparams="));
+}
+
+#[test]
+fn fast_copy_entries_rejects_mismatched_timebase() {
+    let base = StreamInfo {
+        codec: "h264".into(),
+        profile: "Main".into(),
+        level: 40,
+        width: 1920,
+        height: 1080,
+        pix_fmt: "yuv420p".into(),
+        frame_rate: "30/1".into(),
+        time_base: "1/15360".into(),
+        frames: 1000,
+        duration: 33.333,
+        start: 0.0,
+        encoder: String::new(),
+        has_b_frames: 1,
+        extradata_hash: "MD5:eb4159d853ec740e37fa8714be14b3f0".into(),
+        color_space: "bt709".into(),
+        color_range: "tv".into(),
+    };
+    let promo_tb30 = StreamInfo {
+        time_base: "1/30".into(),
+        frames: 1351,
+        duration: 45.033,
+        ..base.clone()
+    };
+    let s = spec(vec![
+        clip("seg.mp4", 1000, Join::Cut),
+        clip("promo45.mp4", 1351, Join::Cut),
+    ]);
+    assert!(
+        fast_copy_entries(&s, &[base.clone(), promo_tb30]).is_none(),
+        "time_base 不同（1/15360 vs 1/30）不可直接走 raw ffconcat"
+    );
+    let promo_same_tb = StreamInfo {
+        frames: 1351,
+        duration: 45.033,
+        ..base.clone()
+    };
+    assert!(fast_copy_entries(&s, &[base, promo_same_tb]).is_some());
+}
+
+#[test]
+fn canonical_timescale_and_remux_args() {
+    assert_eq!(canonical_timescale("30000/1001"), Some(30000));
+    assert_eq!(canonical_time_base("30000/1001"), Some("1/30000"));
+    assert_eq!(canonical_timescale("30/1"), Some(15360));
+    assert_eq!(canonical_time_base("30/1"), Some("1/15360"));
+    assert_eq!(canonical_timescale("24/1"), None);
+    assert_eq!(canonical_time_base("24/1"), None);
+
+    let args = remux_timebase_args("promo.mp4", SMART_TIMESCALE_30, "promo_tb.mp4");
+    assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["-video_track_timescale", "15360"]));
+    assert!(args.contains(&"-an".to_string()));
+    assert_eq!(args.last().map(String::as_str), Some("promo_tb.mp4"));
+
+    let parsed = parse_stream_probe(
+        r#"{"streams":[{"codec_name":"h264","profile":"Main","level":40,"width":1920,"height":1080,"pix_fmt":"yuv420p","r_frame_rate":"30/1","time_base":"1/15360","nb_frames":"1351","duration":"45.033333","start_time":"0.000000","extradata_hash":"MD5:abc"}]}"#,
+    )
+    .unwrap();
+    assert!((parsed.duration - 45.033333).abs() < 1e-6);
+    assert_eq!(parsed.time_base, "1/15360");
 }

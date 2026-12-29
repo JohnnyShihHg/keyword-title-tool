@@ -513,6 +513,41 @@ fn smart_render_with_fps(
         }
     }
 
+    let target_tb = smart_render::canonical_time_base(&spec.fps);
+    let target_ts = smart_render::canonical_timescale(&spec.fps);
+    let ensure_timebase = |piece_path: String,
+                           info: smart_render::StreamInfo,
+                           expected_frames: u64,
+                           remux_name: String,
+                           progress: &mut dyn FnMut(f64, Option<&str>)|
+     -> Result<(String, f64), String> {
+        let (Some(want_tb), Some(want_ts)) = (target_tb, target_ts) else {
+            return Ok((piece_path, info.start));
+        };
+        if info.time_base == want_tb {
+            return Ok((piece_path, info.start));
+        }
+        let remux_path = work.join(remux_name);
+        let remux_str = remux_path.display().to_string();
+        let est_dur = (expected_frames as f64 * fd).max(0.1);
+        run_ffmpeg(
+            shared,
+            ffmpeg,
+            &smart_render::remux_timebase_args(&piece_path, want_ts, &remux_str),
+            est_dur,
+            is_all,
+            &mut |_| progress(audio_progress(), Some("對齊影片時間基準")),
+        )?;
+        let got = probe_stream(ffprobe, &remux_str)?;
+        if got.frames != expected_frames || got.time_base != want_tb {
+            return Err(format!(
+                "{piece_path} 對齊 time_base 失敗（{} 格／{}，應為 {expected_frames} 格／{want_tb}）",
+                got.frames, got.time_base
+            ));
+        }
+        Ok((remux_str, got.start))
+    };
+
     let mut files: Vec<smart_render::ListEntry> = Vec::new();
     let mut copied_clip_indices: HashSet<usize> = HashSet::new();
     let (mut t_split, mut t_enc) = (0.0, 0.0);
@@ -526,7 +561,14 @@ fn smart_render_with_fps(
                 let m = &media[*clip];
                 let path = &spec.clips[*clip].path;
                 let piece = if *from == 0 && *to == m.frames {
-                    (path.clone(), probe_stream(ffprobe, path)?.start)
+                    let info = probe_stream(ffprobe, path)?;
+                    ensure_timebase(
+                        path.clone(),
+                        info,
+                        to - from,
+                        format!("tb_c{clip}_{k}.mp4"),
+                        progress,
+                    )?
                 } else {
                     let cuts: Vec<u64> = [*from, *to]
                         .into_iter()
@@ -551,7 +593,8 @@ fn smart_render_with_fps(
                                 std::fs::remove_file(work.join(format!("c{clip}_{drop_idx}.mp4")));
                         }
                     }
-                    let got = probe_stream(ffprobe, &piece.display().to_string())?;
+                    let piece_str = piece.display().to_string();
+                    let got = probe_stream(ffprobe, &piece_str)?;
                     if got.frames != to - from || got.extradata_hash != reference.extradata_hash {
                         return Err(format!(
                             "{path} 切出來的畫面不對（{} 格，應該 {} 格）",
@@ -559,7 +602,13 @@ fn smart_render_with_fps(
                             to - from
                         ));
                     }
-                    (piece.display().to_string(), got.start)
+                    ensure_timebase(
+                        piece_str,
+                        got,
+                        to - from,
+                        format!("tb_c{clip}_{k}.mp4"),
+                        progress,
+                    )?
                 };
                 files.push(smart_render::ListEntry {
                     path: piece.0,
@@ -674,12 +723,15 @@ fn smart_render_with_fps(
                     encode_run(false)?
                 };
                 t_enc += t.elapsed().as_secs_f64();
+                let frames = got.frames;
+                let (aligned_path, aligned_start) =
+                    ensure_timebase(out_str, got, frames, format!("tb_r{k}.mp4"), progress)?;
                 files.push(smart_render::ListEntry {
-                    path: out_str,
-                    frames: got.frames,
-                    start: got.start,
+                    path: aligned_path,
+                    frames,
+                    start: aligned_start,
                 });
-                pos += got.frames;
+                pos += frames;
             }
         }
     }
@@ -744,10 +796,13 @@ fn smart_render_with_fps(
     let t_mux = t.elapsed().as_secs_f64();
     let got = probe_stream(ffprobe, &spec.output)?;
     let len = pos as f64 * fd;
-    if got.frames != pos || (len - total_secs).abs() > 1.0 {
+    if got.frames != pos
+        || (len - total_secs).abs() > 1.0
+        || (got.duration > 0.0 && (got.duration - total_secs).abs() > 1.0)
+    {
         return Err(format!(
-            "合成出來 {} 格（應該 {pos} 格）、{len:.2} 秒（應該 {total_secs:.2} 秒）",
-            got.frames
+            "合成出來 {} 格／{:.2} 秒（應該 {pos} 格／{total_secs:.2} 秒）",
+            got.frames, got.duration
         ));
     }
     let orig_copied = copied_clip_indices
