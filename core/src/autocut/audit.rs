@@ -23,11 +23,12 @@ pub const WATCHER_LOCK_STALE_SECS: u64 = 60;
 /// 索引格式版本
 pub const AUDIT_SCHEMA_VERSION: u32 = 1;
 
-/// `audit.json` 版型欄位（跟既有 `Layout` 序列化格式相容：`Full` / `Dual`）
+/// `audit.json` 版型欄位（跟既有 `Layout` 序列化格式相容：`Full` / `Dual` / `Overlay`）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditLayout {
     Full,
     Dual,
+    Overlay,
 }
 
 impl From<Layout> for AuditLayout {
@@ -35,6 +36,7 @@ impl From<Layout> for AuditLayout {
         match v {
             Layout::Full => AuditLayout::Full,
             Layout::Dual => AuditLayout::Dual,
+            Layout::Overlay => AuditLayout::Overlay,
         }
     }
 }
@@ -44,6 +46,10 @@ pub struct AuditStill {
     pub index: usize,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_hint: Option<String>,
     pub layout: AuditLayout,
     pub has_template: bool,
     #[serde(default)]
@@ -105,6 +111,9 @@ pub struct AuditSegment {
     pub rec_end_sec: Option<f64>,
     pub pieces: Vec<AuditPiece>,
     pub masks: Vec<AuditMask>,
+    /// 被 `mask_overrides.json`（`exclude` 或 `mode: "replace"`）清掉的原遮罩區間，供 `--verify` 抽格確認已還原
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleared_masks: Vec<AuditMask>,
     pub ai_decisions: Vec<AuditAiDecision>,
     pub override_applied: bool,
 }
@@ -197,6 +206,8 @@ mod tests {
                 index: 0,
                 name: "a.jpg".into(),
                 path: r"C:\stills\a.jpg".into(),
+                segment: None,
+                prefix_hint: None,
                 layout: Layout::Full.into(),
                 has_template: false,
                 generic_template: false,
@@ -232,6 +243,7 @@ mod tests {
                     still_path: r"C:\stills\a.jpg".into(),
                     source: "畫面相似".into(),
                 }],
+                cleared_masks: Vec::new(),
                 ai_decisions: vec![AuditAiDecision {
                     start_sec: 61.061,
                     end_sec: 70.954,

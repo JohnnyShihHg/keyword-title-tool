@@ -24,7 +24,20 @@ impl Watcher {
                 .iter()
                 .map(|m| {
                     let s = &stills.stills[m.still];
-                    (m.clone(), s.path.clone(), s.file_layout())
+                    let file_layout = if m.layout == Layout::Overlay
+                        || (Path::new(&s.path)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                            && super::replan::detect_still_file_layout(
+                                &mut self.manual_still_layouts,
+                                &s.path,
+                            ) == Ok(Layout::Overlay))
+                    {
+                        Layout::Overlay
+                    } else {
+                        s.file_layout()
+                    };
+                    (m.clone(), s.path.clone(), file_layout)
                 })
                 .collect();
         // 指紋裡的位置寫成「檔名@檔內第幾格」：往前多讀一個檔時，同一判斷的指紋不變

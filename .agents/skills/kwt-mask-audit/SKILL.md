@@ -14,20 +14,34 @@ description: >-
 
 - 若使用者沒有指定輸出資料夾，優先讀取 `%LOCALAPPDATA%\tw.ebc.keyword-title-tool\last_autocut.json`，取得：
   - `output_dir`、`audit_path`、`overrides_path`、`rerender_cfg_path`、`lock_path`、`render_status_path`、`watching`
-- 執行檔優先順序：
-  1. `%LOCALAPPDATA%\KeywordTitleTool\keyword-title-tool.exe`（安裝版）
-  2. 本機 repo 編譯的 `target\release\keyword-title-tool.exe`
+- 執行檔挑選（同時檢查安裝版與本機編譯版，**兩者皆存在時取 `LastWriteTimeUtc` 較新者**，避免本機剛改完未發版卻跑舊安裝檔，或自動更新後跑舊編譯檔）：
+  ```powershell
+  $exe = @(
+    "$env:LOCALAPPDATA\KeywordTitleTool\keyword-title-tool.exe",
+    'D:\kwt\keyword-title-tool\target\release\keyword-title-tool.exe'
+  ) | Where-Object { Test-Path -LiteralPath $_ } |
+    Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending |
+    Select-Object -First 1
+  ```
 
 > Windows 下此程式為 GUI 子系統，所有 CLI 指令都必須使用 `Start-Process -Wait -PassThru`，並讀取產出的 JSON／error.txt。PowerShell 5.1 傳入含空白的路徑時請手動加雙引號（例如 `"\"$path\""`），避免被切開；`--promo` 參數也可省略讓程式自動讀 `settings.json`。
 
 ## 步驟 2：一鍵產出比對拼圖（可與監看中工具並行）
 
 ```powershell
+# 全段自動遮罩＋本機 AI 不確定候選拼圖
 Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir -Wait -PassThru
+
+# 抓漏遮（FN）：整段定時總覽（預設每 4 秒 1 格，已遮格標示 [MASK]；可傳 '4'、'1,4' 或 'all'，選填 '--step', '3'、'--rendered'）
+Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir, '--overview', '4' -Wait -PassThru
+
+# 找精準切點或漏遮起訖：指定秒數區間高密度放大（時間支援純秒數如 '65.5' 或時間碼 '01:05.5'／'00;01;05;15'，選填 '--step', '0.25'、'--rendered'）
+Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir, '--zoom', '4', '60', '90' -Wait -PassThru
 ```
 
-- 讀 `<output_dir>\.autocut\audit_sheets\index.json`（錯誤在同目錄 `error.txt`）。
-- 用 `read_file`（高解析度）**逐張目視檢查**所有 `masks_part*.jpg` 與 `unsure_part*.jpg`。
+- 讀 `<output_dir>\.autocut\audit_sheets\index.json`（總覽讀 `overview_index.json`、放大讀 `zoom_index.json`；錯誤皆在同目錄 `error.txt`，純 Rust 繪字無 Fontconfig 警告）。
+- 同步檢查 `<output_dir>\.autocut\audit.json` 的 `stills[]`：若根目錄「每段都比」（`segment: null`）的靜圖帶有 `prefix_hint`（檔名前綴 `22`／`23-1`／`23-2` 等），留意是否應歸入對應段落子資料夾（小框衍生圖放「每段都比」已提高門檻至 `NCC >= 0.90` 防跨段誤遮，但專屬某段的圖放回該段資料夾最準）。
+- 用 `read_file`（高解析度）**逐張目視檢查**所有 `masks_part*.jpg`、`unsure_part*.jpg`（以及需要抓漏遮／找拆段點時的 `overview_s*.jpg`／`zoom_s*.jpg`）。
 - 依畫面分類每條遮罩：**正確（TP）**／**誤遮（FP）**／**邊界過長含棚內或別支素材（Over-extend）**／**漏遮（FN）**。
 
 ## 步驟 3：寫入覆寫檔 `mask_overrides.json`
@@ -37,18 +51,27 @@ Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir -Wait -P
 ```json
 {
   "version": 1,
+  "splits": [
+    { "segment": 5, "at": 605.23 }
+  ],
   "segments": {
     "4": {
       "mode": "patch",
       "exclude": [[202.402, 203.603]],
-      "add": [{ "start": 67.57, "end": 70.95, "still": "example.jpg", "layout": "full" }]
+      "add": [
+        { "start": 67.57, "end": 70.95, "still": "example.jpg", "layout": "full" },
+        { "start": 120.0, "end": 128.5, "still": "關鍵遮版(小).png", "layout": "overlay" }
+      ]
     }
   }
 }
 ```
 
 - PowerShell 5.1 特別注意：`ConvertTo-Json` 會把單元素二維陣列壓扁成 `[a, b]`，**請直接用字串寫入或確認 `exclude` 為 `[[a, b]]`**。
+- 段號支援動態 `"1"`～`"10"` 段（前端自動切段／串接／壓 BAR／手動遮罩／靜圖與後端同步支援最多 10 段）。
 - `mode`：`"patch"`（預設增刪）或 `"replace"`（清空自動遮罩只留 `add`）。
+- `layout`：`"full"`、`"dual"` 或 `"overlay"`（1920×1080 透明挖空公版小框圖卡如 `關鍵遮版(小).png` 填 `"overlay"`；即使填 `"dual"` 或省略也會自動偵測透明挖空 PNG 並原位 1:1 透明疊加，不會從正中央裁切縮進左框）。
+- `splits`（選填）：需將某段拆成兩段（如 23-2 拆為第 5、6 段）時填 `{ "segment": 5, "at": 段內秒數 }`（若第 6 段已存在會自動將後續段落順移 +1；亦可在單段填 `"rec_ranges": [[側錄起秒, 側錄訖秒]]` 直接覆寫切點）。
 
 ## 步驟 4：防衝突重出
 
@@ -67,12 +90,12 @@ Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir -Wait -P
 Start-Process -FilePath $exe -ArgumentList '--audit-sheets', $outputDir, '--verify' -Wait -PassThru
 ```
 
-- 用 `read_file` 檢查 `<output_dir>\.autocut\audit_sheets\verify_overrides.jpg`，確認所有 `exclude` 已還原為正常原始畫面、`add` 已確實遮住。
+- 用 `read_file` 檢查 `<output_dir>\.autocut\audit_sheets\verify_overrides.jpg`（與 `verify_index.json`），確認所有 `exclude`（`EXCL*`）及 `mode: "replace"` 清掉的原自動遮罩區間（`CLR*`／`CLEAN`，即使 `exclude` 為空也會自動從 `cleared_masks` 抽格）已還原為正常原始畫面、`add`（`ADD*`）已確實遮住。
 - 回報：每段修正明細（原誤遮時間與原因）、重出耗時、以及最終可用成品 `第N段.mp4` 完整路徑。
 
 ## 附加功能 A：計算全集時間標並回寫文稿
 
-依 `<output_dir>\第1段.mp4..第N段.mp4` 與 promo 設定（優先讀 `rerender_cfg.json`，再讀設定頁 `settings.json`）算出全集章節時間標，**直接回寫進文稿 `.txt` 內部**（保留所有內文、連結、製作人與全集連結，並經 `sync::write` 兩段驗證＋衝突檢查）：
+依 `<output_dir>\第1段.mp4..第N段.mp4`（支援 1～10 段動態段數）與 promo 設定（優先讀 `rerender_cfg.json`，再讀設定頁 `settings.json`）算出全集章節時間標，**直接回寫進文稿 `.txt` 內部**（保留所有內文、連結、製作人與全集連結，並經 `sync::write` 兩段驗證＋衝突檢查）：
 
 ```powershell
 # output_dir 可省略（自動讀 last_autocut.json）；可加 --dry-run 只預覽不寫檔

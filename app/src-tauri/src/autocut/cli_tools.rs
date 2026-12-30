@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 
-/// 全集章節掃描最多檢查第 1～7 段（與 core `SEGMENT_COUNT` 常見擴充一致）
-const MAX_CHAPTER_SEGMENTS: usize = 7;
+/// 全集章節掃描最多檢查第 1～10 段（與 core `MAX_SEGMENTS` 一致）
+const MAX_CHAPTER_SEGMENTS: usize = keyword_title_core::render::MAX_SEGMENTS;
 /// 裁切或 promo 起點最小保留長度（秒），避免輸出 0 秒壞檔
 const MIN_CLIP_SECS: f64 = 0.1;
 /// 預設閃白轉場秒數（與設定頁預設一致）

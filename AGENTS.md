@@ -35,7 +35,8 @@ keyword-title-tool.exe --autocut-batch cfg.json   # 離線重跑一次監看，�
    }
    ```
    - `mode`：`"patch"`（預設，在自動＋手動遮罩上增刪）或 `"replace"`（清空自動遮罩只保留 `add`）。
-   - `still`：可填靜圖資料夾內的檔名或任意圖片完整路徑；`layout` 可省略（自動依圖片版型），或填 `"full"`／`"dual"`。
+   - `still`：可填靜圖資料夾內的檔名或任意圖片完整路徑；`layout` 可省略（一般圖片依版型自動判斷；1920×1080 透明挖空遮版 PNG 會自動原位透明疊加），或填 `"full"`／`"dual"`／`"overlay"`。
+   - 若某段需要拆成兩段（例如 23-2 拆兩段）或微調側錄切點，可在頂層加 `"splits": [{ "segment": 5, "at": 605.23 }]`（段內相對秒數，後續段落自動順移）或在該段加 `"rec_ranges": [[起秒, 訖秒]]`。
 3. **套用重出**：
    - 工具正在監看中：存檔 `mask_overrides.json` 後工具會自動在 0.2 秒內喚醒重規劃。
    - 工具未在監看：執行 `keyword-title-tool.exe --autocut-batch "<輸出資料夾>\.autocut\rerender_cfg.json"`（此檔不含 API 金鑰）。

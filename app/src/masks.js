@@ -13,6 +13,7 @@ async function acLoadMasks() {
   const saved = await acDayLoad("acMasks", {});
   if (date !== acMasksDate) return; // 讀檔途中又換了日期
   acMasks = saved;
+  acSyncSegCount();
   acBuildMasks();
 }
 
@@ -47,7 +48,7 @@ function acPushMasks(n) {
 
 /** 開始監看時一起送的設定 */
 function acMasksConfig() {
-  return Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [n, acMaskPayload(n)]).filter(([, m]) => m.length));
+  return Object.fromEntries(acSegNums().map((n) => [n, acMaskPayload(n)]).filter(([, m]) => m.length));
 }
 
 function acBuildMasks() {
@@ -56,7 +57,7 @@ function acBuildMasks() {
   const open = new Set(Object.entries(acMaskEls).filter(([, el]) => el.details.open).map(([n]) => Number(n)));
   acMaskEls = {};
   root.replaceChildren(
-    ...[1, 2, 3, 4, 5, 6].map((n) => {
+    ...acSegNums().map((n) => {
       const details = document.createElement("details");
       details.className = "ac-bar-seg";
       details.open = open.has(n); // 預設收起來（東西多時整頁太長）；有幾個遮罩看標題旁的數字
@@ -217,6 +218,13 @@ function acUpdateMaskChips() {
 }
 
 window.acMaskCount = (n) => (acMasks[n] || []).filter(acMaskComplete).length;
+window.acSyncMaskSegs = () => {
+  const nums = acSegNums();
+  const shown = Object.keys(acMaskEls).map(Number);
+  if (shown.length !== nums.length || nums.some((n, i) => shown[i] !== n)) {
+    acBuildMasks();
+  }
+};
 
 listen("autocut-status", () => acUpdateMaskChips());
 

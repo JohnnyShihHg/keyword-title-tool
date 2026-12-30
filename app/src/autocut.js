@@ -21,7 +21,46 @@ let acStatus = null;
 let acTitlesTimer = null;
 let acRunDate = "";
 let acLiveTimer = null;
+let acLastSegCount = BASE_SEGMENTS;
 const acAlertedFiles = new Set();
+
+/** 自動切段頁目前的段數（至少 6 段、最多 10 段）：跟著文稿頁段數、監看狀態或已設定的第 7+ 段自動增減 */
+function acSegCount() {
+  let max = Math.max(BASE_SEGMENTS, segments.length);
+  for (const s of acStatus?.segments || []) if (s.n > max) max = s.n;
+  for (const obj of [
+    typeof acChains === "object" ? acChains : null,
+    typeof acBars === "object" ? acBars : null,
+    typeof acMasks === "object" ? acMasks : null,
+    typeof acStills === "object" ? acStills : null,
+  ]) {
+    if (!obj) continue;
+    for (const [k, v] of Object.entries(obj)) {
+      const n = Number(k);
+      if (!(n > max)) continue;
+      const hasData = Array.isArray(v)
+        ? v.length > 0
+        : !!v && !!(v.videos?.length || v.yt_mode || (v.promo != null && v.promo !== 45));
+      if (hasData) max = n;
+    }
+  }
+  return Math.min(MAX_SEGMENTS, max);
+}
+
+function acSegNums() {
+  return Array.from({ length: acSegCount() }, (_, i) => i + 1);
+}
+
+/** 段數變動時同步更新串接、替換畫面、壓 BAR 與手動遮罩的段落列 */
+function acSyncSegCount() {
+  const next = acSegCount();
+  if (next === acLastSegCount) return;
+  acLastSegCount = next;
+  window.acSyncChainSegs?.();
+  window.acSyncStillSegs?.();
+  window.acSyncBarSegs?.();
+  window.acSyncMaskSegs?.();
+}
 
 function acOutputDir() {
   return settings.autocut_output_dir || settings.output_dir || "";
@@ -289,7 +328,7 @@ $("acStartBtn").addEventListener("click", async () => {
         ...(await acLiveOptions(date)),
         date_tag: /^\d{8}$/.test(date) ? date.slice(4) : "",
         chains: Object.fromEntries(
-          [1, 2, 3, 4, 5, 6].map((n) => [n, acChainPayload(n)]).filter(([, c]) => c),
+          acSegNums().map((n) => [n, acChainPayload(n)]).filter(([, c]) => c),
         ),
         bars: acBarsConfig(),
         manual_masks: acMasksConfig(),
@@ -420,6 +459,7 @@ function acRenderFileAlert(st) {
 
 function acShow(st) {
   acStatus = st;
+  acSyncSegCount();
   acRenderFileAlert(st);
   $("acStartBtn").classList.toggle("hidden", st.running);
   $("acStopBtn").classList.toggle("hidden", !st.running);
@@ -656,6 +696,13 @@ document.querySelectorAll("[data-clear-field]").forEach((btn) => {
     settingsFieldChanged();
   });
 });
+
+// 文稿頁段數改變（新增／移除第七段、匯入 txt）時，自動切段頁各區塊跟著增減
+const acPrevSegCountChanged = window.onSegmentCountChanged;
+window.onSegmentCountChanged = (count) => {
+  acPrevSegCountChanged?.(count);
+  acSyncSegCount();
+};
 
 // 文稿頁更新後（打字、按「今天」、匯入、跨日）側錄資料夾跟著換日期
 window.onDocRefreshed = () => {

@@ -293,7 +293,7 @@ pub fn luma(p: &[u8]) -> f32 {
 /// 比相似度的區域（320×180 座標）：滿版取字幕以上，雙框取左框
 pub fn sim_region(layout: Layout) -> (u32, u32, u32, u32) {
     match layout {
-        Layout::Full => (0, 0, 320, BAND.0 / 6),
+        Layout::Full | Layout::Overlay => (0, 0, 320, BAND.0 / 6),
         Layout::Dual => (
             BOX.0 / 6,
             BOX.1 / 6,
@@ -518,9 +518,11 @@ pub fn judge(buf: &[u8], set: &StillSet) -> (FrameInfo, GrayImage) {
     }
     let layout = layout_from_strip(&strip);
     let label_mask = match layout {
-        Layout::Full => Mask::from_fn(ROI_FULL.2 as usize, ROI_FULL.3 as usize, |x, y| {
-            px(LF.0 + x, LF.1 + y)
-        }),
+        Layout::Full | Layout::Overlay => {
+            Mask::from_fn(ROI_FULL.2 as usize, ROI_FULL.3 as usize, |x, y| {
+                px(LF.0 + x, LF.1 + y)
+            })
+        }
         Layout::Dual => Mask::from_fn(ROI_DUAL.2 as usize, ROI_DUAL.3 as usize, |x, y| {
             px(LD.0 + x, LD.1 + y)
         }),

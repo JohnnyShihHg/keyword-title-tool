@@ -157,7 +157,7 @@ pub(super) fn still_box(st: &Still) -> Result<Vec<u8>, String> {
 pub(super) fn crop_box(layout: Layout) -> (u32, u32, u32, u32, u32) {
     match layout {
         Layout::Dual => (560, 70, 382, 160, 2),
-        Layout::Full => (1280, 40, 640, 210, 1),
+        Layout::Full | Layout::Overlay => (1280, 40, 640, 210, 1),
     }
 }
 

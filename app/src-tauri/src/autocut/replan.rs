@@ -18,7 +18,9 @@ use keyword_title_core::autocut::audit::{
 use keyword_title_core::autocut::overrides;
 use keyword_title_core::autocut::plan::{self, MaskSeg, Segment};
 use keyword_title_core::autocut::seam::Seam;
-use keyword_title_core::autocut::stills::{detect_layout, StillSet};
+use keyword_title_core::autocut::stills::{
+    detect_layout, has_alpha_cutout, segment_hint_of_name, StillSet,
+};
 use keyword_title_core::autocut::{cache, image, secs, tc, FrameInfo, Layout, FPS, START_DELAY};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -74,6 +76,42 @@ pub(super) fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
+/// 偵測並快取圖片檔案本身的版型：若為帶透明挖空的 PNG（如 `關鍵遮版(小).png`）自動回傳 `Layout::Overlay`
+pub(super) fn detect_still_file_layout(
+    layout_cache: &mut HashMap<String, (u64, u64, Layout)>,
+    path: &str,
+) -> Result<Layout, String> {
+    let p = Path::new(path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("找不到或讀不到 {path}：{e}"))?;
+    if !meta.is_file() {
+        return Err(format!("不是檔案：{path}"));
+    }
+    let stamp = (file_mtime_secs(p), meta.len());
+    if let Some(&(m, l, lay)) = layout_cache.get(path) {
+        if (m, l) == stamp {
+            return Ok(lay);
+        }
+    }
+    let dyn_img = image::open(p).map_err(|e| format!("讀不到圖片 {path}：{e}"))?;
+    let lay = if dyn_img.color().has_alpha() && has_alpha_cutout(&dyn_img.to_rgba8()) {
+        Layout::Overlay
+    } else {
+        detect_layout(&dyn_img.to_rgb8())
+    };
+    layout_cache.insert(path.to_string(), (stamp.0, stamp.1, lay));
+    Ok(lay)
+}
+
+fn is_png_alpha_overlay(
+    layout_cache: &mut HashMap<String, (u64, u64, Layout)>,
+    path: &str,
+) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        && detect_still_file_layout(layout_cache, path) == Ok(Layout::Overlay)
+}
+
 /// 載入並快取外部手動遮罩圖片的版型（不放進靜圖資料夾也能直接拿來遮，且不用重掃側錄）
 pub(super) fn resolve_manual_still_indices(
     stills: &mut StillSet,
@@ -88,31 +126,26 @@ pub(super) fn resolve_manual_still_indices(
         .map(|(k, _)| k)
         .collect();
     if !found.is_empty() {
+        let base_path = stills.stills[found[0]].path.clone();
+        if is_png_alpha_overlay(layout_cache, &base_path) {
+            if let Some(&ov_idx) = found
+                .iter()
+                .find(|&&k| stills.stills[k].layout == Layout::Overlay)
+            {
+                return Ok(vec![ov_idx]);
+            }
+            let name = stills.stills[found[0]].name.clone();
+            return Ok(stills.push_manual_still_with_layout(name, base_path, Layout::Overlay));
+        }
         return Ok(found);
     }
     let p = Path::new(path);
-    let meta = std::fs::metadata(p).map_err(|e| format!("找不到或讀不到 {path}：{e}"))?;
-    if !meta.is_file() {
-        return Err(format!("不是檔案：{path}"));
-    }
-    let stamp = (file_mtime_secs(p), meta.len());
-    let layout = match layout_cache.get(path) {
-        Some(&(m, l, lay)) if (m, l) == stamp => lay,
-        _ => {
-            let img = image::open(p)
-                .map_err(|e| format!("讀不到圖片 {path}：{e}"))?
-                .to_rgb8();
-            let lay = detect_layout(&img);
-            layout_cache.insert(path.to_string(), (stamp.0, stamp.1, lay));
-            lay
-        }
-    };
+    let layout = detect_still_file_layout(layout_cache, path)?;
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
-    let pair = stills.push_manual_still_with_layout(name, path.to_string(), layout);
-    Ok(pair.to_vec())
+    Ok(stills.push_manual_still_with_layout(name, path.to_string(), layout))
 }
 
 /// 解析 AI 覆寫檔 `add[].still`：可填靜圖資料夾內的檔名（如 `cuba02.jpg`）或任意圖片完整路徑
@@ -140,6 +173,15 @@ pub(super) fn resolve_override_still(
         .map(|(k, _)| k)
         .collect();
     if !matches.is_empty() {
+        let base_pick = matches
+            .iter()
+            .copied()
+            .find(|&k| !stills.stills[k].derived())
+            .unwrap_or(matches[0]);
+        let base_path = stills.stills[base_pick].path.clone();
+        if hint == Some(Layout::Overlay) || is_png_alpha_overlay(layout_cache, &base_path) {
+            return Ok((base_pick, Layout::Overlay));
+        }
         let pick = hint
             .and_then(|h| {
                 matches
@@ -147,16 +189,13 @@ pub(super) fn resolve_override_still(
                     .copied()
                     .find(|&k| stills.stills[k].layout == h)
             })
-            .or_else(|| {
-                matches
-                    .iter()
-                    .copied()
-                    .find(|&k| !stills.stills[k].derived())
-            })
-            .unwrap_or(matches[0]);
+            .unwrap_or(base_pick);
         return Ok((pick, stills.stills[pick].layout));
     }
     let pair = resolve_manual_still_indices(stills, layout_cache, trimmed)?;
+    if hint == Some(Layout::Overlay) || stills.stills[pair[0]].layout == Layout::Overlay {
+        return Ok((pair[0], Layout::Overlay));
+    }
     let pick = hint
         .and_then(|h| pair.iter().copied().find(|&k| stills.stills[k].layout == h))
         .unwrap_or(pair[0]);
@@ -405,6 +444,28 @@ impl Watcher {
                         seg.n,
                         tc(secs(s))
                     )),
+                }
+            }
+        }
+        let mut override_applied: HashSet<usize> = HashSet::new();
+        if !self.last_overrides.is_empty() {
+            let geo_logs = overrides::apply_segment_geometry_overrides(
+                &mut segs,
+                frames.len(),
+                &self.last_overrides,
+            );
+            for line in geo_logs {
+                log.push_str(&format!("  {line}\n"));
+            }
+            for sp in &self.last_overrides.splits {
+                override_applied.insert(sp.segment);
+                override_applied.insert(sp.segment + 1);
+            }
+            for (k, seg_ov) in &self.last_overrides.segments {
+                if seg_ov.rec_ranges.is_some() {
+                    if let Ok(n) = k.parse::<usize>() {
+                        override_applied.insert(n);
+                    }
                 }
             }
         }
@@ -808,12 +869,13 @@ impl Watcher {
         }
 
         // AI 遮罩覆寫檔（.autocut\mask_overrides.json）：在自動＋手動遮罩之後套用，保證最高優先權
-        let mut override_applied: HashSet<usize> = HashSet::new();
+        let mut cleared_by_override: HashMap<usize, Vec<MaskSeg>> = HashMap::new();
         for (seg, masks) in planned.iter_mut().filter(|(s, _)| s.complete()) {
             let Some(ov) = self.last_overrides.segment(seg.n) else {
                 continue;
             };
             override_applied.insert(seg.n);
+            let mut pre_masks = masks.clone();
             let lines = overrides::apply_segment_override(masks, &seg.pieces, ov, |spec, hint| {
                 resolve_override_still(
                     &mut effective_stills,
@@ -822,6 +884,11 @@ impl Watcher {
                     hint,
                 )
             });
+            let kept_ranges: Vec<(usize, usize)> = masks.iter().map(|m| (m.start, m.end)).collect();
+            overrides::subtract_ranges(&mut pre_masks, &kept_ranges);
+            if !pre_masks.is_empty() {
+                cleared_by_override.insert(seg.n, pre_masks);
+            }
             for line in lines {
                 log.push_str(&format!("  第 {} 段 {line}\n", seg.n));
             }
@@ -1018,6 +1085,7 @@ impl Watcher {
             &files,
             &ai_records,
             &override_applied,
+            &cleared_by_override,
         );
         self.shared.publish(&self.app);
     }
@@ -1029,6 +1097,7 @@ impl Watcher {
         files: &[(PathBuf, f64, f64)],
         ai_records: &HashMap<usize, Vec<AuditAiDecision>>,
         override_applied: &HashSet<usize>,
+        cleared_by_override: &HashMap<usize, Vec<MaskSeg>>,
     ) {
         let overrides_path = self.overrides_path();
         let rerender_cfg_path = self.work.join("rerender_cfg.json");
@@ -1059,16 +1128,23 @@ impl Watcher {
             .stills
             .iter()
             .enumerate()
-            .map(|(index, s)| AuditStill {
-                index,
-                name: s.name.clone(),
-                path: s.path.clone(),
-                layout: s.layout.into(),
-                has_template: s.template.is_some(),
-                generic_template: s.template.is_some_and(|t| stills.templates[t].generic),
-                pillarbox: s.content_x,
-                non_1080p: s.non_1080p,
-                derived: s.derived(),
+            .map(|(index, s)| {
+                let prefix_hint = (!s.derived() && s.segment.is_none())
+                    .then(|| segment_hint_of_name(&s.name).map(|h| h.summary()))
+                    .flatten();
+                AuditStill {
+                    index,
+                    name: s.name.clone(),
+                    path: s.path.clone(),
+                    segment: s.segment,
+                    prefix_hint,
+                    layout: s.layout.into(),
+                    has_template: s.template.is_some(),
+                    generic_template: s.template.is_some_and(|t| stills.templates[t].generic),
+                    pillarbox: s.content_x,
+                    non_1080p: s.non_1080p,
+                    derived: s.derived(),
+                }
             })
             .collect();
         let audit_segments: Vec<AuditSegment> = planned
@@ -1101,39 +1177,41 @@ impl Watcher {
                     });
                     acc += dur;
                 }
-                let audit_masks: Vec<AuditMask> = masks
-                    .iter()
-                    .map(|m| {
-                        let out_s = out_time(&seg.pieces, m.start);
-                        let out_e = out_time(&seg.pieces, m.end);
-                        let (still_name, still_path) = stills
-                            .stills
-                            .get(m.still)
-                            .map(|s| (s.name.clone(), s.path.clone()))
-                            .unwrap_or_default();
-                        let source = if let Some(note) = m.note {
-                            note.to_string()
-                        } else if m.ai {
-                            "AI 補判".to_string()
-                        } else if m.by_label {
-                            "來源字".to_string()
-                        } else {
-                            "畫面相似".to_string()
-                        };
-                        AuditMask {
-                            start_sec: out_s,
-                            end_sec: out_e,
-                            start_tc: tc(out_s),
-                            end_tc: tc(out_e),
-                            rec_start_sec: secs(m.start),
-                            rec_end_sec: secs(m.end),
-                            layout: m.layout.into(),
-                            still_name,
-                            still_path,
-                            source,
-                        }
-                    })
-                    .collect();
+                let to_audit_mask = |m: &MaskSeg| {
+                    let out_s = out_time(&seg.pieces, m.start);
+                    let out_e = out_time(&seg.pieces, m.end);
+                    let (still_name, still_path) = stills
+                        .stills
+                        .get(m.still)
+                        .map(|s| (s.name.clone(), s.path.clone()))
+                        .unwrap_or_default();
+                    let source = if let Some(note) = m.note {
+                        note.to_string()
+                    } else if m.ai {
+                        "AI 補判".to_string()
+                    } else if m.by_label {
+                        "來源字".to_string()
+                    } else {
+                        "畫面相似".to_string()
+                    };
+                    AuditMask {
+                        start_sec: out_s,
+                        end_sec: out_e,
+                        start_tc: tc(out_s),
+                        end_tc: tc(out_e),
+                        rec_start_sec: secs(m.start),
+                        rec_end_sec: secs(m.end),
+                        layout: m.layout.into(),
+                        still_name,
+                        still_path,
+                        source,
+                    }
+                };
+                let audit_masks: Vec<AuditMask> = masks.iter().map(to_audit_mask).collect();
+                let cleared_masks: Vec<AuditMask> = cleared_by_override
+                    .get(&seg.n)
+                    .map(|ms| ms.iter().map(to_audit_mask).collect())
+                    .unwrap_or_default();
                 let state = if !seg.start_ok {
                     "incomplete"
                 } else if seg.complete() {
@@ -1153,6 +1231,7 @@ impl Watcher {
                     rec_end_sec: seg.end_ok.then_some(secs(seg.end())),
                     pieces,
                     masks: audit_masks,
+                    cleared_masks,
                     ai_decisions: ai_records.get(&seg.n).cloned().unwrap_or_default(),
                     override_applied: override_applied.contains(&seg.n),
                 }

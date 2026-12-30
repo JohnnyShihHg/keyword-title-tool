@@ -69,6 +69,7 @@ pub fn parse_done_fingerprint(fp: &str) -> Option<ParsedFingerprint> {
         let layout = match lay_str {
             "Full" => Layout::Full,
             "Dual" => Layout::Dual,
+            "Overlay" => Layout::Overlay,
             _ => return None,
         };
         masks.push(FingerprintMask {
@@ -119,10 +120,15 @@ pub fn mask_diff_ranges(
         a: u64,
         b: u64,
     ) -> Vec<(u8, &'a str)> {
+        let lay_code = |l: Layout| match l {
+            Layout::Full => 0u8,
+            Layout::Dual => 1u8,
+            Layout::Overlay => 2u8,
+        };
         let mut v: Vec<(u8, &'a str)> = list
             .iter()
             .filter(|(s, e, _, _)| *s <= a && *e >= b)
-            .map(|(_, _, lay, path)| (u8::from(*lay == Layout::Dual), path.as_str()))
+            .map(|(_, _, lay, path)| (lay_code(*lay), path.as_str()))
             .collect();
         v.sort_unstable();
         v.dedup();
@@ -321,6 +327,26 @@ mod tests {
             vec![(200, 260), (500, 600), (900, 1000), (1200, 1250)]
         );
         assert!(mask_diff_ranges(&old, &old).is_empty());
+
+        // 同張透明圖卡從 Dual 改成 Overlay 必須被識別為異動區間並支援指紋解析
+        let fp_dual = sample_fp(
+            "A.MXF@300 A.MXF@450 Dual C:\\cards\\關鍵遮版(小).png",
+            "\ngain 6",
+        );
+        let fp_ov = sample_fp(
+            "A.MXF@300 A.MXF@450 Overlay C:\\cards\\關鍵遮版(小).png",
+            "\ngain 6",
+        );
+        let (om, nm) = only_masks_changed(&fp_dual, &fp_ov).unwrap();
+        assert_eq!(om[0].layout, Layout::Dual);
+        assert_eq!(nm[0].layout, Layout::Overlay);
+        assert_eq!(
+            mask_diff_ranges(
+                &[(300, 450, Layout::Dual, "card.png".into())],
+                &[(300, 450, Layout::Overlay, "card.png".into())]
+            ),
+            vec![(300, 450)]
+        );
     }
 
     #[test]

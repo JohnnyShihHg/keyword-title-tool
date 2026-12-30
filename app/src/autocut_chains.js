@@ -43,27 +43,34 @@ let acChainsDate = null;
 let acChainEls = {}; // 段號 → { tr, list, count }
 const acVideoEls = new WeakMap(); // 影片 → 它的「影片狀態」欄（不存進 localStorage）
 
+function acParseSavedChain(n, s) {
+  let c;
+  if (!s) c = acChainDefault(n);
+  else if (Array.isArray(s.videos)) c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.videos.map((v) => ({ ...acNewVideo(), ...v })) };
+  else {
+    // 0.6.18 以前：一段只有一支影片，欄位直接放在段上
+    const v = { ...acNewVideo(s.src || "yt"), url: s.url || "", ytPath: s.ytPath || s.path || "", file: s.file || "", startText: s.startText || "", endText: s.endText || "", start: s.start ?? null, end: s.end ?? null, flash: s.flash !== false };
+    c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.yt_mode || !acVideoEmpty(v) ? [v] : [] };
+  }
+  for (const v of c.videos) {
+    v.ytStatus = acVideoStatus(v);
+    v.ytError = false;
+  }
+  return c;
+}
+
 async function acLoadChains() {
   const date = (acChainsDate = dateInput.value.trim());
   const saved = await acDayLoad("acChains", null);
   if (date !== acChainsDate) return; // 讀檔途中又換了日期
   acChains = {};
-  for (const n of [1, 2, 3, 4, 5, 6]) {
-    const s = saved?.[n];
-    let c;
-    if (!s) c = acChainDefault(n);
-    else if (Array.isArray(s.videos)) c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.videos.map((v) => ({ ...acNewVideo(), ...v })) };
-    else {
-      // 0.6.18 以前：一段只有一支影片，欄位直接放在段上
-      const v = { ...acNewVideo(s.src || "yt"), url: s.url || "", ytPath: s.ytPath || s.path || "", file: s.file || "", startText: s.startText || "", endText: s.endText || "", start: s.start ?? null, end: s.end ?? null, flash: s.flash !== false };
-      c = { promo: s.promo ?? 45, yt_mode: !!s.yt_mode, videos: s.yt_mode || !acVideoEmpty(v) ? [v] : [] };
-    }
-    for (const v of c.videos) {
-      v.ytStatus = acVideoStatus(v);
-      v.ytError = false;
-    }
-    acChains[n] = c;
+  const maxSaved = Math.max(0, ...Object.keys(saved || {}).map(Number).filter((k) => Number.isInteger(k) && k > 0));
+  const nums = acSegNums();
+  const limit = Math.min(MAX_SEGMENTS, Math.max(nums[nums.length - 1] || BASE_SEGMENTS, maxSaved));
+  for (let n = 1; n <= limit; n++) {
+    acChains[n] = acParseSavedChain(n, saved?.[n]);
   }
+  acSyncSegCount();
   acBuildChainRows();
 }
 
@@ -95,9 +102,11 @@ async function acPushChain(n, retry = false) {
 }
 
 function acBuildChainRows() {
+  const nums = acSegNums();
+  for (const n of nums) acChains[n] ||= acChainDefault(n);
   acChainEls = {};
   $("acChains").replaceChildren(
-    ...[1, 2, 3, 4, 5, 6].map((n) => {
+    ...nums.map((n) => {
       const c = acChains[n];
       const tr = document.createElement("tr");
       tr.dataset.chain = n;
@@ -307,6 +316,19 @@ function acChainCell(td, s, running) {
     );
   }
 }
+
+window.acSyncChainSegs = () => {
+  const nums = acSegNums();
+  const added = nums.filter((n) => !acChains[n]);
+  for (const n of added) acChains[n] = acChainDefault(n);
+  const shown = Object.keys(acChainEls).map(Number);
+  if (shown.length !== nums.length || nums.some((n, i) => shown[i] !== n)) {
+    acBuildChainRows();
+  }
+  if (acStatus?.running && added.length) {
+    for (const n of added) acPushChain(n);
+  }
+};
 
 // 換日期＝換一組串接設定
 dateInput.addEventListener("change", () => {

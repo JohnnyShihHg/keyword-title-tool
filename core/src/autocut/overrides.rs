@@ -1,8 +1,8 @@
 //! AI 遮罩覆寫檔（`.autocut\mask_overrides.json`）：不重寫 `.done`、不改原始比對邏輯，
 //! 就能對指定段號精準排除誤遮、新增或延伸遮罩，或整段覆寫遮罩清單。
 
-use super::plan::MaskSeg;
-use super::{secs, Layout, FPS};
+use super::plan::{MaskSeg, Segment};
+use super::{secs, tc, Layout, FPS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -29,6 +29,8 @@ pub enum OverrideLayout {
     Full,
     #[serde(alias = "Dual", alias = "雙框")]
     Dual,
+    #[serde(alias = "Overlay", alias = "透明疊加", alias = "原位", alias = "透明")]
+    Overlay,
 }
 
 impl From<OverrideLayout> for Layout {
@@ -36,8 +38,19 @@ impl From<OverrideLayout> for Layout {
         match v {
             OverrideLayout::Full => Layout::Full,
             OverrideLayout::Dual => Layout::Dual,
+            OverrideLayout::Overlay => Layout::Overlay,
         }
     }
+}
+
+/// 將某一段在成品相對秒數 `at` 處拆成兩段（例如 23-2 拆成第 5、6 段）：
+/// `shift` 省略時，若 `segment + 1` 已存在則自動把 `>= segment + 1` 往後順移 +1；空缺則直接補入。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SegmentSplitOverride {
+    pub segment: usize,
+    pub at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<bool>,
 }
 
 /// 新增／延伸／替換的一段遮罩（秒數一律為該段成品 MP4 內的相對秒數）
@@ -55,6 +68,9 @@ pub struct OverrideAdd {
 pub struct SegmentOverride {
     #[serde(default)]
     pub mode: OverrideMode,
+    /// 選填：直接覆寫或建立該段的側錄時間軸區間 `[rec_start_sec, rec_end_sec)`（秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rec_ranges: Option<Vec<(f64, f64)>>,
     /// 要從該段移除的成品相對秒數區間 `[start, end)`
     #[serde(default)]
     pub exclude: Vec<(f64, f64)>,
@@ -72,6 +88,8 @@ fn default_version() -> u32 {
 pub struct MaskOverridesFile {
     #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SegmentSplitOverride>,
     #[serde(default)]
     pub segments: BTreeMap<String, SegmentOverride>,
 }
@@ -82,7 +100,7 @@ impl MaskOverridesFile {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.segments.is_empty()
+        self.segments.is_empty() && self.splits.is_empty()
     }
 }
 
@@ -184,6 +202,151 @@ fn merge_adjacent_masks(masks: &mut Vec<MaskSeg>) {
     *masks = merged;
 }
 
+/// 在遮罩規劃前套用段落切點覆寫（`rec_ranges` 與 `splits` 拆段），回傳人可讀紀錄行
+pub fn apply_segment_geometry_overrides(
+    segs: &mut Vec<Segment>,
+    total_frames: usize,
+    ov: &MaskOverridesFile,
+) -> Vec<String> {
+    let mut logs = Vec::new();
+    for (key, seg_ov) in &ov.segments {
+        let Some(ranges) = &seg_ov.rec_ranges else {
+            continue;
+        };
+        let Ok(n) = key.parse::<usize>() else {
+            logs.push(format!("★ AI 覆寫 rec_ranges 段號無效：{key}"));
+            continue;
+        };
+        if !(1..=crate::render::MAX_SEGMENTS).contains(&n) {
+            logs.push(format!("★ AI 覆寫 rec_ranges 段號超出範圍：{n}"));
+            continue;
+        }
+        let mut pieces = Vec::new();
+        for &(a, b) in ranges {
+            if !a.is_finite() || !b.is_finite() || b <= a || a < 0.0 {
+                logs.push(format!("★ 第 {n} 段 rec_ranges 無效區間：{a} – {b}"));
+                continue;
+            }
+            let s = ((a * FPS).round() as usize).min(total_frames);
+            let e = ((b * FPS).round() as usize).min(total_frames);
+            if e.saturating_sub(s) >= MIN_OVERRIDE_MASK_FRAMES {
+                pieces.push((s, e));
+            }
+        }
+        if pieces.is_empty() {
+            logs.push(format!("★ 第 {n} 段 rec_ranges 沒有有效側錄格數，略過"));
+            continue;
+        }
+        match segs.iter_mut().find(|s| s.n == n) {
+            Some(existing) => {
+                existing.pieces = pieces.clone();
+                existing.start_ok = true;
+                existing.end_ok = true;
+            }
+            None => segs.push(Segment {
+                n,
+                pieces: pieces.clone(),
+                start_ok: true,
+                end_ok: true,
+            }),
+        }
+        let summary = pieces
+            .iter()
+            .map(|&(s, e)| format!("{}–{}", tc(secs(s)), tc(secs(e))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        logs.push(format!("第 {n} 段 AI 切點覆寫（rec_ranges）：{summary}"));
+    }
+    segs.sort_by_key(|s| s.n);
+
+    for sp in &ov.splits {
+        if !(1..crate::render::MAX_SEGMENTS).contains(&sp.segment) {
+            logs.push(format!("★ AI 拆段段號超出範圍：{}", sp.segment));
+            continue;
+        }
+        let Some(idx) = segs.iter().position(|s| s.n == sp.segment) else {
+            logs.push(format!("★ AI 拆段找不到第 {} 段", sp.segment));
+            continue;
+        };
+        let Some(cut_f) = sec_to_frame(&segs[idx].pieces, sp.at) else {
+            logs.push(format!(
+                "★ AI 拆段第 {} 段切點超出段長：{:.3}s",
+                sp.segment, sp.at
+            ));
+            continue;
+        };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for &(s, e) in &segs[idx].pieces {
+            if e <= cut_f {
+                left.push((s, e));
+            } else if s >= cut_f {
+                right.push((s, e));
+            } else {
+                left.push((s, cut_f));
+                right.push((cut_f, e));
+            }
+        }
+        let left_frames: usize = left.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
+        let right_frames: usize = right.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
+        if left_frames < MIN_OVERRIDE_MASK_FRAMES || right_frames < MIN_OVERRIDE_MASK_FRAMES {
+            logs.push(format!(
+                "★ AI 拆段第 {} 段切點 {:.3}s 太靠邊界，略過",
+                sp.segment, sp.at
+            ));
+            continue;
+        }
+        let next_n = sp.segment + 1;
+        let next_exists = segs.iter().any(|s| s.n == next_n);
+        let do_shift = sp.shift.unwrap_or(next_exists);
+        if do_shift {
+            if segs
+                .iter()
+                .any(|s| s.n >= next_n && s.n >= crate::render::MAX_SEGMENTS)
+            {
+                logs.push(format!(
+                    "★ AI 拆段第 {} 段順移後會超過上限 {} 段，略過",
+                    sp.segment,
+                    crate::render::MAX_SEGMENTS
+                ));
+                continue;
+            }
+            for s in segs.iter_mut() {
+                if s.n >= next_n {
+                    s.n += 1;
+                }
+            }
+        } else if next_exists {
+            segs.retain(|s| s.n != next_n);
+        }
+        let pos = segs.iter().position(|s| s.n == sp.segment).unwrap();
+        let orig_end_ok = segs[pos].end_ok;
+        segs[pos].pieces = left;
+        segs[pos].end_ok = true;
+        segs.push(Segment {
+            n: next_n,
+            pieces: right,
+            start_ok: true,
+            end_ok: orig_end_ok,
+        });
+        segs.sort_by_key(|s| s.n);
+        logs.push(format!(
+            "第 {} 段 AI 拆段：於段內 {}（側錄 {}）拆為第 {}、{} 段{}",
+            sp.segment,
+            tc(sp.at),
+            tc(secs(cut_f)),
+            sp.segment,
+            next_n,
+            if do_shift && next_exists {
+                "（後續段落順移 +1）"
+            } else {
+                ""
+            }
+        ));
+    }
+    logs
+}
+
 /// 將單段 `SegmentOverride` 套用到規劃好的 `masks`，回傳人可讀的紀錄／警告行
 pub fn apply_segment_override(
     masks: &mut Vec<MaskSeg>,
@@ -263,8 +426,8 @@ pub fn apply_segment_override(
             });
             logs.push(format!(
                 "AI 覆寫：{} – {} {}套用 {}",
-                super::tc(secs(cs)),
-                super::tc(secs(ce)),
+                tc(secs(cs)),
+                tc(secs(ce)),
                 layout.zh(),
                 item.still
             ));
@@ -344,6 +507,7 @@ mod tests {
         let mut ms = vec![mask(100 + 1800, 100 + 2025, 2, Layout::Full)];
         let ov = SegmentOverride {
             mode: OverrideMode::Patch,
+            rec_ranges: None,
             exclude: vec![],
             add: vec![OverrideAdd {
                 start: secs(2025),
@@ -369,6 +533,7 @@ mod tests {
         let mut ms = vec![mask(100, 500, 0, Layout::Full)];
         let ov = SegmentOverride {
             mode: OverrideMode::Patch,
+            rec_ranges: None,
             exclude: vec![],
             add: vec![OverrideAdd {
                 start: secs(200),
@@ -395,6 +560,7 @@ mod tests {
         ];
         let ov = SegmentOverride {
             mode: OverrideMode::Replace,
+            rec_ranges: None,
             exclude: vec![],
             add: vec![OverrideAdd {
                 start: secs(500),
@@ -416,5 +582,119 @@ mod tests {
         assert_eq!(sec_to_frame(&pieces, secs(300)), Some(400));
         assert_eq!(sec_to_frame(&pieces, secs(310)), Some(1010));
         assert_eq!(sec_to_frame(&pieces, secs(650)), None);
+    }
+
+    #[test]
+    fn overlay_layout_aliases_and_geometry_splits_and_rec_ranges() {
+        let raw = r#"{
+            "version": 1,
+            "splits": [{"segment": 5, "at": 10.0}],
+            "segments": {
+                "1": {
+                    "add": [
+                        {"start": 1.0, "end": 5.0, "still": "關鍵遮版(小).png", "layout": "overlay"},
+                        {"start": 6.0, "end": 9.0, "still": "card.png", "layout": "透明疊加"}
+                    ]
+                },
+                "2": {
+                    "rec_ranges": [[20.0, 40.0]]
+                }
+            }
+        }"#;
+        let parsed = parse_overrides(raw).unwrap();
+        assert!(!parsed.is_empty());
+        assert_eq!(parsed.splits.len(), 1);
+        let s1 = parsed.segment(1).unwrap();
+        assert_eq!(s1.add[0].layout.map(Layout::from), Some(Layout::Overlay));
+        assert_eq!(s1.add[1].layout.map(Layout::from), Some(Layout::Overlay));
+        assert_eq!(
+            parsed.segment(2).unwrap().rec_ranges,
+            Some(vec![(20.0, 40.0)])
+        );
+
+        // 6 段節目中把 23-2（第 5 段，1000..2000 格）在段內第 300 格拆兩段：
+        // 原第 6 段（23-3，2500..3000 格）自動順移成第 7 段
+        let mut segs = vec![
+            Segment {
+                n: 4,
+                pieces: vec![(100, 800)],
+                start_ok: true,
+                end_ok: true,
+            },
+            Segment {
+                n: 5,
+                pieces: vec![(1000, 2000)],
+                start_ok: true,
+                end_ok: true,
+            },
+            Segment {
+                n: 6,
+                pieces: vec![(2500, 3000)],
+                start_ok: true,
+                end_ok: true,
+            },
+        ];
+        let ov_split = MaskOverridesFile {
+            version: 1,
+            splits: vec![SegmentSplitOverride {
+                segment: 5,
+                at: secs(300),
+                shift: None,
+            }],
+            segments: BTreeMap::from([(
+                "2".into(),
+                SegmentOverride {
+                    rec_ranges: Some(vec![(secs(10), secs(50))]),
+                    ..Default::default()
+                },
+            )]),
+        };
+        let logs = apply_segment_geometry_overrides(&mut segs, 4000, &ov_split);
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert_eq!(
+            segs.iter()
+                .map(|s| (s.n, s.pieces.clone(), s.complete()))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, vec![(10, 50)], true),
+                (4, vec![(100, 800)], true),
+                (5, vec![(1000, 1300)], true),
+                (6, vec![(1300, 2000)], true),
+                (7, vec![(2500, 3000)], true),
+            ]
+        );
+
+        // 若文稿已先建成 7 段（第 6 段空缺，只有 5 與 7），拆第 5 段時直接填入第 6 段，不順移第 7 段
+        let mut pre_seven = vec![
+            Segment {
+                n: 5,
+                pieces: vec![(1000, 2000)],
+                start_ok: true,
+                end_ok: true,
+            },
+            Segment {
+                n: 7,
+                pieces: vec![(2500, 3000)],
+                start_ok: true,
+                end_ok: true,
+            },
+        ];
+        let ov_fill = MaskOverridesFile {
+            version: 1,
+            splits: vec![SegmentSplitOverride {
+                segment: 5,
+                at: secs(400),
+                shift: None,
+            }],
+            segments: BTreeMap::new(),
+        };
+        apply_segment_geometry_overrides(&mut pre_seven, 4000, &ov_fill);
+        assert_eq!(
+            pre_seven
+                .iter()
+                .map(|s| (s.n, s.pieces[0]))
+                .collect::<Vec<_>>(),
+            vec![(5, (1000, 1400)), (6, (1400, 2000)), (7, (2500, 3000))]
+        );
     }
 }

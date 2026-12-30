@@ -73,14 +73,16 @@ pub const LOGO_H: u32 = 45;
 pub enum Layout {
     Full,
     Dual,
+    /// 1920×1080 透明遮版／公版圖卡原位透明疊加（不壓進小框、不挖空字幕帶）
+    Overlay,
 }
 
 impl Layout {
     pub fn zh(self) -> &'static str {
-        if self == Layout::Full {
-            "滿版"
-        } else {
-            "雙框"
+        match self {
+            Layout::Full => "滿版",
+            Layout::Dual => "雙框",
+            Layout::Overlay => "透明疊加",
         }
     }
 }

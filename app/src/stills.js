@@ -3,9 +3,11 @@
 // 貼 LINE 的遮蓋訊息：抓出資料夾、檔名前綴、編號範圍去找圖，再用主題對文稿標題猜是第幾段。
 // 和 autocut.js、bars.js 共用全域的 invoke、$、settings、listen、dialog、convertFileSrc、acMessage、acBarTitles。
 
-const AC_STILL_SEGS = [1, 2, 3, 4, 5, 6, 0]; // 0＝每段都比
+function acStillSegs() {
+  return [...acSegNums(), 0]; // 0＝每段都比
+}
 let acStills = {}; // 段號 → [路徑]
-let acStillEls = {}; // 段號 → { details, count, grid }
+let acStillEls = {}; // 段號 → { details, count, grid, warn }
 let acStillCands = []; // 貼訊息找到、還沒加入的圖
 
 function acStillsDir() {
@@ -16,6 +18,15 @@ function acStillSegName(n) {
   return n ? `第 ${n} 段` : "每段都比";
 }
 
+function acRebuildStillSelect() {
+  const sel = $("acStillsSeg");
+  if (!sel) return;
+  const prev = sel.value;
+  const segs = acStillSegs();
+  sel.replaceChildren(new Option("請選段落", ""), ...segs.map((n) => new Option(acStillSegName(n), String(n))));
+  sel.value = prev !== "" && segs.includes(Number(prev)) ? prev : "";
+}
+
 function acStillThumb(path, onRemove) {
   const item = document.createElement("div");
   item.className = "ac-still";
@@ -23,10 +34,10 @@ function acStillThumb(path, onRemove) {
   const img = document.createElement("img");
   img.alt = path.split(/[\\/]/).pop();
   img.src = convertFileSrc(path);
-  img.onerror = () => item.classList.add("broken");
+  img.addEventListener("error", () => item.classList.add("broken"));
   const name = Object.assign(document.createElement("span"), { className: "ac-still-name", textContent: img.alt });
   const del = Object.assign(document.createElement("button"), { type: "button", className: "ac-still-del", textContent: "×", title: "拿掉（搬到「_已移除」資料夾）" });
-  del.onclick = onRemove;
+  del.addEventListener("click", onRemove);
   item.append(img, name, del);
   return item;
 }
@@ -35,31 +46,106 @@ function acBuildStills() {
   const root = $("acStills");
   const open = new Set(Object.entries(acStillEls).filter(([, el]) => el.details.open).map(([n]) => Number(n)));
   acStillEls = {};
+  const segs = acStillSegs();
   root.replaceChildren(
-    ...AC_STILL_SEGS.map((n) => {
+    ...segs.map((n) => {
       const details = document.createElement("details");
       details.className = "ac-bar-seg ac-still-seg";
       details.dataset.seg = n;
       details.open = open.has(n);
       details.innerHTML = `<summary><span class="ac-bar-name">${acStillSegName(n)}</span><span class="ac-bar-count"></span>${
         n ? "" : '<span class="muted ac-still-hint">直接放在靜圖資料夾裡的</span>'
-      }<span class="spacer"></span><button type="button" class="ghost small ac-still-add">＋ 加圖片</button></summary><div class="ac-stills-grid"></div>`;
-      const el = { details, count: details.querySelector(".ac-bar-count"), grid: details.querySelector(".ac-stills-grid") };
-      details.querySelector(".ac-still-add").onclick = async (e) => {
+      }<span class="spacer"></span><button type="button" class="ghost small ac-still-add">＋ 加圖片</button></summary>${
+        n ? "" : '<div class="ac-still-prefix-warn hidden"></div>'
+      }<div class="ac-stills-grid"></div>`;
+      const el = {
+        details,
+        count: details.querySelector(".ac-bar-count"),
+        warn: details.querySelector(".ac-still-prefix-warn"),
+        grid: details.querySelector(".ac-stills-grid"),
+      };
+      details.querySelector(".ac-still-add").addEventListener("click", async (e) => {
         e.preventDefault(); // 不要觸發收合
         const picked = await dialog.open({ multiple: true, filters: [{ name: "圖片", extensions: ["jpg", "jpeg", "png"] }] });
         if (picked?.length) await acAddStills(n, [].concat(picked));
-      };
+      });
       acStillEls[n] = el;
       return details;
     }),
   );
+  acRebuildStillSelect();
   acFillStills();
+}
+
+/** 檢查「每段都比」裡是否有檔名帶 22／23-1／23-2 前綴的靜圖，提示跨段誤遮風險並提供一鍵歸段 */
+function acRenderRootPrefixWarn(rootPaths) {
+  const el = acStillEls[0];
+  if (!el?.warn) return;
+  const exactGroups = new Map(); // targetSeg → [{ path, code }]
+  const halfList = [];
+  for (const p of rootPaths) {
+    const fileName = p.split(/[\\/]/).pop() || "";
+    const code = acStillCode(fileName);
+    if (!code) continue;
+    if (code.exact) {
+      if (!exactGroups.has(code.exact)) exactGroups.set(code.exact, []);
+      exactGroups.get(code.exact).push({ path: p, code: code.code });
+    } else {
+      halfList.push({ path: p, code: code.code });
+    }
+  }
+  const exactCount = [...exactGroups.values()].reduce((a, v) => a + v.length, 0);
+  if (!exactCount && !halfList.length) {
+    el.warn.classList.add("hidden");
+    el.warn.replaceChildren();
+    return;
+  }
+  el.warn.classList.remove("hidden");
+  const parts = [];
+  if (exactCount) {
+    const mapping = [...exactGroups.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([seg, items]) => `${items[0].code}→第 ${seg} 段（${items.length} 張）`)
+      .join("、");
+    parts.push(`有 ${exactCount} 張帶段落編號（${mapping}）`);
+  }
+  if (halfList.length) {
+    parts.push(`有 ${halfList.length} 張帶 22／23 前綴`);
+  }
+  const msg = mkEl("span", {
+    textContent: `⚠ ${parts.join("，")}放在「每段都比」，小框容易跨段誤遮，建議放進對應段落。`,
+  });
+  const children = [msg];
+  if (exactCount) {
+    children.push(
+      mkEl("button", {
+        type: "button",
+        className: "small",
+        textContent: `依編號移入各段（${exactCount} 張）`,
+        on: {
+          click: async () => {
+            const dir = acStillsDir();
+            if (!dir) return;
+            try {
+              for (const [seg, items] of [...exactGroups.entries()].sort((a, b) => a[0] - b[0])) {
+                await invoke("stills_add", { dir, n: seg, paths: items.map((x) => x.path) });
+              }
+              acMessage(`已依檔名編號將 ${exactCount} 張靜圖移入各段子資料夾`);
+            } catch (e) {
+              acMessage(String(e));
+            }
+            await acLoadStills();
+          },
+        },
+      }),
+    );
+  }
+  el.warn.replaceChildren(...children);
 }
 
 function acFillStills() {
   let total = 0;
-  for (const n of AC_STILL_SEGS) {
+  for (const n of acStillSegs()) {
     const el = acStillEls[n];
     if (!el) continue;
     const list = acStills[n] || [];
@@ -68,6 +154,7 @@ function acFillStills() {
     el.grid.replaceChildren(...list.map((p) => acStillThumb(p, () => acRemoveStill(p))));
     if (!list.length) el.grid.append(Object.assign(document.createElement("div"), { className: "muted ac-bar-empty", textContent: "沒有圖片（可以直接拖圖片進來）" }));
   }
+  acRenderRootPrefixWarn(acStills[0] || []);
   const bars = Object.values(typeof acBars === "object" ? acBars : {}).reduce((a, v) => a + (v?.length || 0), 0);
   const manual = Object.values(typeof acMasks === "object" ? acMasks : {}).reduce((a, v) => a + (v?.length || 0), 0);
   $("acReplaceNote").textContent = `靜圖 ${total} 張、BAR ${bars} 條${manual ? `、手動遮罩 ${manual} 個` : ""}`;
@@ -77,6 +164,7 @@ async function acLoadStills() {
   const dir = acStillsDir();
   if (!dir) {
     acStills = {};
+    acSyncSegCount();
     acFillStills();
     return;
   }
@@ -86,7 +174,14 @@ async function acLoadStills() {
     acStills = {};
     acMessage(String(e));
   }
-  acFillStills();
+  acSyncSegCount();
+  const segs = acStillSegs();
+  const shown = Object.keys(acStillEls).map(Number);
+  if (shown.length !== segs.length || !segs.every((n) => acStillEls[n])) {
+    acBuildStills();
+  } else {
+    acFillStills();
+  }
 }
 
 async function acAddStills(n, paths) {
@@ -117,14 +212,16 @@ async function acRemoveStill(path) {
 // 22-敬平-iphone duo頻傳災情01-03
 // \\伺服器\yt上傳\1027關鍵\替換畫面
 
-/** 開頭編號：22＝前半（第 1～3 段）、23＝後半（第 4～6 段）；後面再接 -N＝那半的第 N 段（22-3＝第 3 段、23-2＝第 5 段）。
- * → { segs: 可能的段落, exact: 確定是哪段（沒寫小段＝null） }；看不懂回傳 null */
+/** 開頭編號：22＝前半（第 1～3 段）、23＝後半（第 4 段起）；後面再接 -N＝那半的第 N 段（22-3＝第 3 段、23-2＝第 5 段、23-4＝第 7 段）。
+ * → { segs: 可能的段落, exact: 確定是哪段（沒寫小段＝null）, code }；看不懂回傳 null */
 function acStillCode(line) {
-  const m = line.match(/^\s*(2[23])(?:\s*[-－]\s*([1-3]))?\s*[-－]/);
+  const m = String(line || "").match(/^\s*(2[23])(?:\s*[-－_]\s*([1-6]))?\s*[-－_]/);
   if (!m) return null;
+  const maxSeg = typeof acSegCount === "function" ? acSegCount() : 6;
   const base = m[1] === "22" ? 0 : 3;
-  const exact = m[2] ? base + Number(m[2]) : null;
-  return { segs: exact ? [exact] : [base + 1, base + 2, base + 3], exact, code: m[2] ? `${m[1]}-${m[2]}` : m[1] };
+  const exact = m[2] ? Math.min(MAX_SEGMENTS, base + Number(m[2])) : null;
+  const halfSegs = m[1] === "22" ? [1, 2, 3] : Array.from({ length: Math.max(3, maxSeg - 3) }, (_, i) => 4 + i);
+  return { segs: exact ? [exact] : halfSegs, exact, code: m[2] ? `${m[1]}-${m[2]}` : m[1] };
 }
 
 /** → { dir, prefix, range: [a, b] | null, topics: [主題…], code: acStillCode 的結果 } */
@@ -202,7 +299,7 @@ async function acParseStills() {
   const p = acParseStillMsg($("acStillsMsg").value);
   // 編號寫到小段（22-3）就直接用；只有 22／23 就在那半的三段裡用標題比；沒有編號才六段一起比
   const code = p.code;
-  const half = code && !code.exact ? `${code.code}＝第 ${code.segs[0]}～${code.segs[2]} 段` : "";
+  const half = code && !code.exact ? `${code.code}＝第 ${code.segs[0]}～${code.segs[code.segs.length - 1]} 段` : "";
   const guess = code?.exact ? null : acGuessSegment(p.topics, code?.segs);
   let n = code?.exact || guess?.n || null;
   let why = "";
@@ -284,7 +381,7 @@ function acClosePaste() {
 }
 
 // 預設不選：猜不出來就要人自己選，不會默默放錯段
-$("acStillsSeg").replaceChildren(new Option("請選段落", ""), ...AC_STILL_SEGS.map((n) => new Option(acStillSegName(n), String(n))));
+acRebuildStillSelect();
 $("acStillsSeg").value = "";
 $("acStillsSeg").addEventListener("change", acFillCands);
 $("acStillsPasteBtn").addEventListener("click", () => {
@@ -357,6 +454,17 @@ listen("autocut-status", () => {
   acStillsReadAt = Date.now();
   acLoadStills();
 });
+
+window.acSyncStillSegs = () => {
+  const segs = acStillSegs();
+  const shown = Object.keys(acStillEls).map(Number);
+  if (shown.length !== segs.length || !segs.every((n) => acStillEls[n])) {
+    acBuildStills();
+  } else {
+    acRebuildStillSelect();
+    acFillStills();
+  }
+};
 
 (async function acStillsInit() {
   while (!settings) await new Promise((r) => setTimeout(r, 100));

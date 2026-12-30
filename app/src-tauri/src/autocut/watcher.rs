@@ -605,6 +605,31 @@ impl Watcher {
             set.stills.len(),
             set.templates.len()
         ));
+        let prefixed_in_root: Vec<String> = set
+            .stills
+            .iter()
+            .filter(|s| !s.derived() && s.segment.is_none())
+            .filter_map(|s| {
+                keyword_title_core::autocut::stills::segment_hint_of_name(&s.name)
+                    .map(|h| format!("{}（{}）", s.name, h.summary()))
+            })
+            .collect();
+        if !prefixed_in_root.is_empty() {
+            let preview = prefixed_in_root
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            let more = if prefixed_in_root.len() > 3 {
+                format!(" 等 {} 張", prefixed_in_root.len())
+            } else {
+                format!(" 共 {} 張", prefixed_in_root.len())
+            };
+            self.log(format!(
+                "★ 靜圖歸段提醒：發現帶 22／23 前綴的圖片放在「每段都比」（{preview}{more}），建議移入對應「第N段」子資料夾避免跨段誤遮"
+            ));
+        }
         self.stills = set;
         self.still_ai_cache.clear();
         self.dirty = true;

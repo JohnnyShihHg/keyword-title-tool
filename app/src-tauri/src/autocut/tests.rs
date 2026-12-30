@@ -1212,12 +1212,64 @@ mod local_ai_integration_tests {
         assert_eq!(parsed_b.output_dir, Some(PathBuf::from(r"D:\out")));
         assert!(parsed_b.verify);
 
+        // --overview 與 --zoom 參數解析與時間格式支援
+        let ov_args = vec![
+            "ktt.exe".into(),
+            "--audit-sheets".into(),
+            r"D:\out".into(),
+            "--overview".into(),
+            "1,4".into(),
+            "--step".into(),
+            "2.5".into(),
+            "--rendered".into(),
+        ];
+        let parsed_ov = crate::autocut::parse_audit_sheets_args(&ov_args).unwrap();
+        assert!(parsed_ov.parse_error.is_none());
+        assert_eq!(
+            parsed_ov.mode,
+            crate::autocut::audit_sheets::AuditSheetsMode::Overview {
+                segments: vec![1, 4]
+            }
+        );
+        assert_eq!(parsed_ov.step_sec, Some(2.5));
+        assert!(parsed_ov.rendered);
+
+        let zm_args = vec![
+            "ktt.exe".into(),
+            "--audit-sheets".into(),
+            "--zoom".into(),
+            "5".into(),
+            "01:05.5".into(),
+            "75.25".into(),
+            r"D:\out".into(),
+        ];
+        let parsed_zm = crate::autocut::parse_audit_sheets_args(&zm_args).unwrap();
+        assert!(parsed_zm.parse_error.is_none());
+        assert_eq!(parsed_zm.output_dir, Some(PathBuf::from(r"D:\out")));
+        assert_eq!(
+            parsed_zm.mode,
+            crate::autocut::audit_sheets::AuditSheetsMode::Zoom {
+                segment: 5,
+                start_sec: 65.5,
+                end_sec: 75.25
+            }
+        );
+        let nle = crate::autocut::audit_sheets::parse_audit_time_sec("00;01;00;15").unwrap();
+        assert!((nle - (60.0 + 15.0 / FPS)).abs() < 1e-4);
+
+        // replace 模式區間差集計算：原本 3 段自動遮罩，replace 只留中間 1 段 add → 自動挑出被清掉的 2 段驗收
+        let diff = crate::autocut::audit_sheets::subtract_sec_intervals(
+            &[(10.0, 20.0), (50.0, 60.0), (100.0, 120.0)],
+            &[(50.0, 60.0)],
+        );
+        assert_eq!(diff, vec![(10.0, 20.0), (100.0, 120.0)]);
+
         let mut img = image::RgbImage::new(200, 40);
         crate::autocut::audit_sheets::draw_tag(
             &mut img,
             4,
             4,
-            "M01 | S4",
+            "M01 | S4 [MASK]",
             image::Rgb([255, 224, 64]),
         );
         assert!(img.pixels().any(|p| p[0] == 255 && p[1] == 224));
@@ -1228,6 +1280,7 @@ mod local_ai_integration_tests {
         let err = crate::autocut::run_audit_sheets(crate::autocut::audit_sheets::AuditSheetsArgs {
             output_dir: Some(dir.clone()),
             verify: false,
+            ..Default::default()
         })
         .unwrap_err();
         assert!(err.contains("audit.json"), "{err}");
@@ -1236,6 +1289,44 @@ mod local_ai_integration_tests {
             .join("audit_sheets")
             .join("error.txt")
             .is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_cutout_png_auto_resolves_to_overlay_even_if_dual_hinted() {
+        use super::super::replan::{resolve_manual_still_indices, resolve_override_still};
+        use keyword_title_core::autocut::{BAND, BOX};
+
+        let dir = std::env::temp_dir().join(format!("kwt-alpha-ov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let card_path = dir.join("關鍵遮版(小).png");
+        let mut rgba = image::RgbaImage::from_pixel(W, H, image::Rgba([0, 0, 0, 0]));
+        for y in BOX.1..BAND.0 {
+            for x in BOX.0..BOX.2 {
+                rgba.put_pixel(x, y, image::Rgba([15, 35, 95, 255]));
+            }
+        }
+        rgba.save(&card_path).unwrap();
+        let card_str = card_path.display().to_string();
+
+        let mut stills = StillSet::default();
+        let mut cache = HashMap::new();
+
+        // 就算呼叫端傳 Layout::Dual 或 None，透明小框公版圖卡都必須回傳 Layout::Overlay（原位透明疊加，不裁切壓縮）
+        let (_, lay_dual_hint) =
+            resolve_override_still(&mut stills, &mut cache, &card_str, Some(Layout::Dual)).unwrap();
+        assert_eq!(lay_dual_hint, Layout::Overlay);
+
+        let (_, lay_auto) =
+            resolve_override_still(&mut stills, &mut cache, &card_str, None).unwrap();
+        assert_eq!(lay_auto, Layout::Overlay);
+
+        let manual_ids = resolve_manual_still_indices(&mut stills, &mut cache, &card_str).unwrap();
+        assert_eq!(manual_ids.len(), 1);
+        assert_eq!(stills.stills[manual_ids[0]].layout, Layout::Overlay);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

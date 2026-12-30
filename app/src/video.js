@@ -545,7 +545,11 @@ function syncFullSegRows(count, { refresh = true } = {}) {
   if (refresh) full.refresh();
 }
 syncFullSegRows(segments.length, { refresh: false });
-window.onSegmentCountChanged = syncFullSegRows;
+const videoPrevSegCountChanged = window.onSegmentCountChanged;
+window.onSegmentCountChanged = (count) => {
+  videoPrevSegCountChanged?.(count);
+  syncFullSegRows(count);
+};
 
 /** 全集每段全部清掉（含切點、閃白偵測結果），勾選回到預設。 */
 async function clearFullSegments() {

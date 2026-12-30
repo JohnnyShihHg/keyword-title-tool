@@ -962,7 +962,7 @@ pub(super) fn is_studio_by_clip(cand_emb: &[f32; 512], day_anchors: &[[f32; 512]
 /// 來源字辨識區域（避開 y < 95 東森台標，防止對空背景誤讀出「OBC 東森新聞」）
 pub(super) fn source_roi_box(layout: Layout) -> (u32, u32, u32, u32) {
     match layout {
-        Layout::Full => (1360, 95, 540, 125),
+        Layout::Full | Layout::Overlay => (1360, 95, 540, 125),
         Layout::Dual => (560, 90, 382, 130),
     }
 }
@@ -1419,7 +1419,7 @@ pub(super) fn compare_source_lines(cand_lines: &[String], ref_lines: &[String]) 
 /// XFeat 畫面裁剪區域（排除字幕條與框外背景）
 pub(super) fn xfeat_roi_box(layout: Layout) -> (u32, u32, u32, u32) {
     match layout {
-        Layout::Full => (
+        Layout::Full | Layout::Overlay => (
             FULL_IN_BOX.0,
             FULL_IN_BOX.1,
             FULL_IN_BOX.2,

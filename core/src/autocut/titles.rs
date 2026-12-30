@@ -624,11 +624,8 @@ pub fn bigrams(v: &[char]) -> Vec<(char, char)> {
 pub fn parse_titles(text: &str) -> Titles {
     let num = |s: &str| -> Option<usize> {
         let s = s.trim();
-        if let Some(t) = s.strip_prefix('第').and_then(|t| t.strip_suffix('段')) {
-            return "一二三四五六七八九"
-                .find(t)
-                .map(|i| i / 3 + 1)
-                .or_else(|| t.parse().ok());
+        if let Some(n) = crate::render::segment_label(s) {
+            return Some(n);
         }
         s.strip_suffix('.')
             .or_else(|| s.strip_suffix('．'))
@@ -1216,5 +1213,23 @@ mod tests {
             unpruned_dt.as_secs_f64() * 1000.0,
             pruned_dt.as_secs_f64() * 1000.0
         );
+    }
+
+    #[test]
+    fn parse_titles_supports_up_to_ten_segments() {
+        let doc = "\
+第七段
+第七段這是一條很長很長的測試標題一
+=======
+第8段
+第八段這是一條很長很長的測試標題二
+=======
+第十段
+第十段這是一條很長很長的測試標題三
+=======
+全集
+";
+        let t = parse_titles(doc);
+        assert!(t.contains_key(&7) && t.contains_key(&8) && t.contains_key(&10));
     }
 }

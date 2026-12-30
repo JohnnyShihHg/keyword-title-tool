@@ -557,12 +557,11 @@ pub fn manual_plan(
     let mut out: Vec<ManualPart> = Vec::new();
     for (i, j, layout) in layout_spans(&lay) {
         let (s, e) = (a + i, a + j);
-        // chosen 不經過 usable(k) 過濾，尊重使用者手動指定
+        // chosen 不經過 usable(k) 過濾，尊重使用者手動指定（透明疊加圖卡 Overlay 適用任何版型）
         let still = best(
-            &mut chosen
-                .iter()
-                .copied()
-                .filter(|&k| set.stills[k].layout == layout),
+            &mut chosen.iter().copied().filter(|&k| {
+                set.stills[k].layout == layout || set.stills[k].layout == Layout::Overlay
+            }),
             s,
             e,
         )
@@ -685,7 +684,12 @@ pub fn manual_shots(frames: &[FrameInfo], start: usize, end: usize) -> Vec<(usiz
 pub fn manual_rotate_pool(set: &StillSet, chosen: &[usize], layout: Layout) -> Vec<usize> {
     let mut pool = Vec::new();
     for &k in chosen {
-        if set.stills.get(k).is_some_and(|s| s.layout == layout) && !pool.contains(&k) {
+        if set
+            .stills
+            .get(k)
+            .is_some_and(|s| s.layout == layout || s.layout == Layout::Overlay)
+            && !pool.contains(&k)
+        {
             pool.push(k);
         }
     }

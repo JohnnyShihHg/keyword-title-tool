@@ -92,16 +92,103 @@ const NON_1080P_TOL_PCT: u32 = 2;
 /// 兩張靜圖的來源字每一塊至少要重疊幾成才算同一個來源（見 `SourceText::same`）
 const SAME_SOURCE: f32 = 0.65;
 
+/// 透明遮版／公版圖卡偵測：alpha 低於此門檻的像素視為透明挖空（排除邊緣抗鋸齒微幅半透明）
+const ALPHA_TRANSPARENT_MAX: u8 = 16;
+/// 整張圖至少有此百分比的像素為透明挖空（且至少有不透明像素），才自動視為 `Layout::Overlay` 原位疊加圖卡
+const ALPHA_CUTOUT_MIN_TRANSPARENT_PCT: u64 = 5;
+
+/// 檔名前綴對應的播出時段／段落提示（例：`23-2` → 第 5 段、`22` → 前半場第 1～3 段）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefixSegmentHint {
+    /// 明確寫到小段，例如 `22-1`（第 1 段）、`23-2`（第 5 段）
+    Exact { code: String, segment: usize },
+    /// 只寫 `22`（前半場第 1～3 段）或 `23`（後半場第 4 段起）
+    Half { code: String, first_segment: usize },
+}
+
+impl PrefixSegmentHint {
+    pub fn code(&self) -> &str {
+        match self {
+            PrefixSegmentHint::Exact { code, .. } | PrefixSegmentHint::Half { code, .. } => code,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            PrefixSegmentHint::Exact { code, segment } => format!("{code}→第{segment}段"),
+            PrefixSegmentHint::Half {
+                code,
+                first_segment: 1,
+            } => format!("{code}→前半場(第1~3段)"),
+            PrefixSegmentHint::Half { code, .. } => format!("{code}→後半場(第4段起)"),
+        }
+    }
+}
+
+/// 從檔名（或含子資料夾的顯示名）辨識開頭 `22`／`23`／`22-1`／`23-2` 段落編號提示
+pub fn segment_hint_of_name(name: &str) -> Option<PrefixSegmentHint> {
+    let base = file_name(name).trim_start();
+    let (h, rest) = if let Some(r) = base.strip_prefix("22") {
+        (22usize, r)
+    } else {
+        let r = base.strip_prefix("23")?;
+        (23usize, r)
+    };
+    let rest_trimmed = rest.trim_start_matches(' ');
+    let sep = |c: char| matches!(c, '-' | '－' | '_');
+    let after_first_sep = rest_trimmed.strip_prefix(sep)?;
+    let after = after_first_sep.trim_start_matches(' ');
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if let Ok(sub) = digits.parse::<usize>() {
+        let rem = after[digits.len()..].trim_start_matches(' ');
+        if (1..=6).contains(&sub) && rem.starts_with(sep) {
+            let base_seg = if h == 22 { 0 } else { 3 };
+            let segment = (base_seg + sub).min(crate::render::MAX_SEGMENTS);
+            return Some(PrefixSegmentHint::Exact {
+                code: format!("{h}-{sub}"),
+                segment,
+            });
+        }
+    }
+    // 排除像 `22-00` 或沒有主題文字的純數字檔名
+    if after.is_empty() || after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(PrefixSegmentHint::Half {
+        code: h.to_string(),
+        first_segment: if h == 22 { 1 } else { 4 },
+    })
+}
+
+/// 判斷一張 RGBA 圖片是否為帶透明挖空的遮版／公版圖卡（如 `關鍵遮版(小).png`）
+pub fn has_alpha_cutout(rgba: &image::RgbaImage) -> bool {
+    let total = u64::from(rgba.width()) * u64::from(rgba.height());
+    if total == 0 {
+        return false;
+    }
+    let mut transparent = 0u64;
+    let mut opaque_any = false;
+    for px in rgba.pixels() {
+        if px[3] <= ALPHA_TRANSPARENT_MAX {
+            transparent += 1;
+        }
+        if px[3] > ALPHA_TRANSPARENT_MAX {
+            opaque_any = true;
+        }
+    }
+    opaque_any && transparent * 100 >= total * ALPHA_CUTOUT_MIN_TRANSPARENT_PCT
+}
+
 /// 檔名（不含資料夾）
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// 段落子資料夾名稱：`第2段`、`第二段` → 2
+/// 段落子資料夾名稱：`第2段`、`第二段`、`第十段` → 2..=10
 pub fn segment_of_dir(dir: &str) -> Option<usize> {
     let n = dir.strip_prefix('第')?.strip_suffix('段')?;
     n.parse().ok().or_else(|| {
-        ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
+        ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
             .iter()
             .position(|c| *c == n)
             .map(|k| k + 1)
@@ -337,14 +424,14 @@ impl StillSet {
         self.off.get(k).copied().unwrap_or(false)
     }
 
-    /// 掛進一張手動遮罩指定的外部圖片（不在靜圖資料夾裡）：不改自動比對與簽名，
-    /// 同時補上滿版／小框兩個版型項目，讓滿版與雙框片段都能直接套用並支援輪播。
+    /// 掛進一張手動遮罩或覆寫指定的外部圖片（不在靜圖資料夾裡）：不改自動比對與簽名。
+    /// 一般圖片同時補上滿版／小框兩個版型項目；透明挖空圖卡（`Layout::Overlay`）只掛單一原位透明疊加項目。
     pub fn push_manual_still_with_layout(
         &mut self,
         name: String,
         path: String,
         file_layout: Layout,
-    ) -> [usize; 2] {
+    ) -> Vec<usize> {
         let primary = self.stills.len();
         self.stills.push(Still {
             name: name.clone(),
@@ -359,11 +446,12 @@ impl StillSet {
             from_full: false,
             from_box: false,
         });
-        let derived = self.stills.len();
         let (other_layout, suffix, from_full, from_box) = match file_layout {
             Layout::Full => (Layout::Dual, "小框", true, false),
             Layout::Dual => (Layout::Full, "滿版", false, true),
+            Layout::Overlay => return vec![primary],
         };
+        let derived = self.stills.len();
         self.stills.push(Still {
             name: format!("{name}（{suffix}）"),
             path,
@@ -377,7 +465,7 @@ impl StillSet {
             from_full,
             from_box,
         });
-        [primary, derived]
+        vec![primary, derived]
     }
 
     /// 遮罩輪播可以用的靜圖：第一張是 `k`，後面接來源字一字不差的（同版型、這段能用）。
@@ -445,7 +533,17 @@ impl StillSet {
             let seg = s
                 .segment
                 .map(|n| format!("只用在第 {n} 段"))
-                .unwrap_or_else(|| "每段都比".into());
+                .unwrap_or_else(|| {
+                    if !s.derived() {
+                        if let Some(hint) = segment_hint_of_name(&s.name) {
+                            return format!(
+                                "每段都比（★前綴 {}，建議移入對應段落子資料夾避免跨段誤遮）",
+                                hint.summary()
+                            );
+                        }
+                    }
+                    "每段都比".into()
+                });
             let layout = if s.from_full {
                 "滿版圖壓進小框"
             } else if s.from_box {
@@ -907,6 +1005,88 @@ mod tests {
             ("c.jpg".into(), "/s/c.jpg".into(), still_with_label(2)),
         ]);
         assert_eq!(moved.signature(), set.signature());
+    }
+
+    #[test]
+    fn alpha_cutout_and_prefix_segment_hints() {
+        // 1920×1080 只有左框不透明的透明遮版 PNG → true
+        let mut left_card = image::RgbaImage::from_pixel(W, H, image::Rgba([0, 0, 0, 0]));
+        for y in BOX.1..BAND.0 {
+            for x in BOX.0..BOX.2 {
+                left_card.put_pixel(x, y, image::Rgba([20, 40, 90, 255]));
+            }
+        }
+        assert!(has_alpha_cutout(&left_card));
+
+        // 一般整張不透明的截圖 PNG → false
+        let opaque = image::RgbaImage::from_pixel(320, 180, image::Rgba([80, 90, 100, 255]));
+        assert!(!has_alpha_cutout(&opaque));
+
+        // 全透明空圖 → false
+        let blank = image::RgbaImage::from_pixel(320, 180, image::Rgba([0, 0, 0, 0]));
+        assert!(!has_alpha_cutout(&blank));
+
+        // 22 / 23 / 22-N / 23-N 檔名前綴解析與第十段資料夾
+        assert_eq!(segment_of_dir("第十段"), Some(10));
+        assert_eq!(
+            segment_hint_of_name("23-2-跳傘01.jpg"),
+            Some(PrefixSegmentHint::Exact {
+                code: "23-2".into(),
+                segment: 5
+            })
+        );
+        assert_eq!(
+            segment_hint_of_name("23-4_加段素材01.png"),
+            Some(PrefixSegmentHint::Exact {
+                code: "23-4".into(),
+                segment: 7
+            })
+        );
+        assert_eq!(
+            segment_hint_of_name("22-1-開場01.jpg"),
+            Some(PrefixSegmentHint::Exact {
+                code: "22-1".into(),
+                segment: 1
+            })
+        );
+        assert_eq!(
+            segment_hint_of_name("22-敬平-iphone01.jpg"),
+            Some(PrefixSegmentHint::Half {
+                code: "22".into(),
+                first_segment: 1
+            })
+        );
+        assert_eq!(
+            segment_hint_of_name("23-世聰-華為電動車01.jpg"),
+            Some(PrefixSegmentHint::Half {
+                code: "23".into(),
+                first_segment: 4
+            })
+        );
+        assert_eq!(segment_hint_of_name("cuba02.jpg"), None);
+        assert_eq!(segment_hint_of_name("20261230.png"), None);
+
+        let set = StillSet::build(vec![
+            (
+                "23-2-跳傘01.jpg".into(),
+                "/s/23-2-跳傘01.jpg".into(),
+                RgbImage::from_pixel(W, H, image::Rgb([60, 80, 100])),
+            ),
+            (
+                "第5段/23-2-跳傘02.jpg".into(),
+                "/s/第5段/23-2-跳傘02.jpg".into(),
+                RgbImage::from_pixel(W, H, image::Rgb([60, 80, 100])),
+            ),
+        ]);
+        let rep = set.report();
+        assert!(
+            rep.contains("23-2-跳傘01.jpg") && rep.contains("★前綴 23-2→第5段"),
+            "{rep}"
+        );
+        assert!(
+            rep.contains("第5段/23-2-跳傘02.jpg") && rep.contains("只用在第 5 段"),
+            "{rep}"
+        );
     }
 }
 

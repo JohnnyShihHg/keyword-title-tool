@@ -17,6 +17,9 @@ pub const SHOT_LABEL_IOU: f32 = 0.4;
 pub const LABEL_WITH_SIM: f32 = 0.6;
 /// 靜圖有專屬（兩行以上）來源字樣板卻對不到時，純靠畫面相似直接硬遮的門檻（中間灰色地帶交給 AI）
 pub const SIM_NCC_WITH_LABEL: f32 = 0.90;
+/// 放在「每段都比」（未指定段落子資料夾）的小框衍生圖（`from_full`）只比 80×45 左框灰階、不看來源字，
+/// 提高命中門檻避免跨段誤遮（如 23-2 跳傘圖誤遮第 1 段）；放進「第N段」子資料夾後仍維持一般 `SIM_NCC`
+pub const GLOBAL_DERIVED_BOX_SIM_NCC: f32 = 0.90;
 
 /// 真的雙框截圖分數有滿版圖小框版本的這麼多，就用真的截圖蓋（11/20 第 2 段：Still019 對 Still020（小框））
 pub const REAL_STILL_PREFER: f32 = 0.85;
@@ -57,12 +60,15 @@ pub fn sim_hit_still(f: &FrameInfo, set: &StillSet, k: usize) -> bool {
     if sim < SIM_NCC {
         return false;
     }
-    if sim >= SIM_NCC_WITH_LABEL {
-        return true;
-    }
     let Some(st) = set.stills.get(k) else {
         return true;
     };
+    if st.from_full && st.segment.is_none() && sim < GLOBAL_DERIVED_BOX_SIM_NCC {
+        return false;
+    }
+    if sim >= SIM_NCC_WITH_LABEL {
+        return true;
+    }
     let Some(t) = st.template else {
         // 12/28 第 4 段：無來源字靜圖（模糊側邊直式）不可在 0.80–0.89 壓過明確兩行來源字畫面
         return st.derived() || f.label_lines < 2;
@@ -593,5 +599,66 @@ mod tests {
         let m = plan_masks(&frames, &set, (0, frames.len()));
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!((m[0].start, m[0].end), (12 * fps - lim, 28 * fps + lim));
+    }
+
+    /// 重現 23-2 跳傘圖放「每段都比」時小框衍生圖跨段誤遮第 1 段：
+    /// 放在「每段都比」（segment=None）的小框衍生圖需達 GLOBAL_DERIVED_BOX_SIM_NCC (0.90) 才命中；
+    /// 放進「第5段」子資料夾（segment=Some(5)）後，在該段內維持原本 SIM_NCC (0.80) 的命中力。
+    #[test]
+    fn global_derived_box_raises_threshold_while_scoped_keeps_standard() {
+        let img = RgbImage::from_fn(W, H, |x, y| {
+            image::Rgb([(x % 180) as u8 + 20, (y % 160) as u8 + 30, 90])
+        });
+        let set = StillSet::build(vec![
+            (
+                "23-2-root.jpg".into(),
+                "/s/23-2-root.jpg".into(),
+                img.clone(),
+            ),
+            (
+                "第5段/23-2-scoped.jpg".into(),
+                "/s/第5段/23-2-scoped.jpg".into(),
+                img,
+            ),
+        ]);
+        let root_box = set
+            .stills
+            .iter()
+            .position(|s| s.from_full && s.segment.is_none())
+            .unwrap();
+        let scoped_box = set
+            .stills
+            .iter()
+            .position(|s| s.from_full && s.segment == Some(5))
+            .unwrap();
+
+        let mk_frame = |sim: f32| {
+            let mut sims = vec![0.0; set.stills.len()];
+            sims[root_box] = sim;
+            sims[scoped_box] = sim;
+            FrameInfo {
+                program: true,
+                layout: Layout::Dual,
+                luma: 110.0,
+                cut_diff: 0.0,
+                tmpl: -1,
+                iou: 0.0,
+                label_lines: 2,
+                sims,
+            }
+        };
+
+        let mid = mk_frame(0.85);
+        assert!(
+            !sim_hit_still(&mid, &set, root_box),
+            "每段都比的小框衍生圖在 0.85 不應跨段誤遮"
+        );
+        assert!(
+            sim_hit_still(&mid, &set, scoped_box),
+            "已放進第 5 段子資料夾的小框衍生圖在 0.85 仍應正常命中"
+        );
+
+        let strong = mk_frame(GLOBAL_DERIVED_BOX_SIM_NCC);
+        assert!(sim_hit_still(&strong, &set, root_box));
     }
 }

@@ -13,6 +13,7 @@ async function acLoadBars() {
   const saved = await acDayLoad("acBars", {});
   if (date !== acBarsDate) return; // 讀檔途中又換了日期
   acBars = saved;
+  acSyncSegCount();
   acBuildBars();
 }
 
@@ -37,7 +38,7 @@ function acPushBars(n) {
 
 /** 開始監看時一起送的設定 */
 function acBarsConfig() {
-  return Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [n, acBarPayload(n)]).filter(([, b]) => b.length));
+  return Object.fromEntries(acSegNums().map((n) => [n, acBarPayload(n)]).filter(([, b]) => b.length));
 }
 
 function acBuildBars() {
@@ -45,7 +46,7 @@ function acBuildBars() {
   const open = new Set(Object.entries(acBarEls).filter(([, el]) => el.details.open).map(([n]) => Number(n)));
   acBarEls = {};
   root.replaceChildren(
-    ...[1, 2, 3, 4, 5, 6].map((n) => {
+    ...acSegNums().map((n) => {
       const details = document.createElement("details");
       details.className = "ac-bar-seg";
       details.open = open.has(n);
@@ -181,7 +182,7 @@ async function acRefreshBarTitles() {
     document.body.append(lists);
   }
   lists.replaceChildren(
-    ...[1, 2, 3, 4, 5, 6].map((n) => {
+    ...acSegNums().map((n) => {
       const dl = document.createElement("datalist");
       dl.id = `acBarTitles${n}`;
       dl.append(...(acBarTitles[n] || []).map((t) => new Option(t)));
@@ -189,6 +190,15 @@ async function acRefreshBarTitles() {
     }),
   );
 }
+
+window.acSyncBarSegs = () => {
+  const nums = acSegNums();
+  const shown = Object.keys(acBarEls).map(Number);
+  if (shown.length !== nums.length || nums.some((n, i) => shown[i] !== n)) {
+    acBuildBars();
+    acRefreshBarTitles();
+  }
+};
 
 listen("autocut-status", () => acUpdateBarChips());
 

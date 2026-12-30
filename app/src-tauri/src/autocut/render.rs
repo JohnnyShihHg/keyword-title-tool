@@ -515,17 +515,38 @@ fn render_segment(
             None => still_groups.push((still_path, *still_layout, m.layout, vec![m])),
         }
     }
+    let mut next_inp = n_in;
     for (si, (still_path, still_layout, layout, ms)) in still_groups.iter().enumerate() {
+        let en_expr = ms
+            .iter()
+            .map(|m| format!("between(t,{:.4},{:.4})", rel(m.start), rel(m.end)))
+            .collect::<Vec<_>>()
+            .join("+");
+        if *layout == Layout::Overlay || *still_layout == Layout::Overlay {
+            let crop = overlay_crop(Path::new(still_path), W, H);
+            if crop == OverlayCrop::Empty {
+                continue;
+            }
+            args.extend(["-i".into(), (*still_path).clone()]);
+            let inp = next_inp;
+            next_inp += 1;
+            push_overlay_filter(
+                &mut g,
+                &mut cur,
+                inp,
+                crop,
+                &format!("ov{si}"),
+                &format!("m{si}"),
+                Some(&en_expr),
+            );
+            continue;
+        }
         args.extend(["-i".into(), (*still_path).clone()]);
-        let inp = n_in + si;
-        let en = format!(
-            "enable='{}'",
-            ms.iter()
-                .map(|m| format!("between(t,{:.4},{:.4})", rel(m.start), rel(m.end)))
-                .collect::<Vec<_>>()
-                .join("+")
-        );
+        let inp = next_inp;
+        next_inp += 1;
+        let en = format!("enable='{en_expr}'");
         match layout {
+            Layout::Overlay => unreachable!(),
             Layout::Full => {
                 if *still_layout == Layout::Dual {
                     let (bw, bh) = (BOX.2 - BOX.0, BAND.0 - BOX.1);
@@ -582,7 +603,6 @@ fn render_segment(
         }
         cur = format!("m{si}");
     }
-    let mut n_bar = 0;
     for (bi, (img, ranges)) in job.bars.iter().enumerate() {
         if ranges.is_empty() {
             continue;
@@ -595,8 +615,8 @@ fn render_segment(
             continue;
         }
         args.extend(["-i".into(), img.clone()]);
-        let inp = n_in + still_groups.len() + n_bar;
-        n_bar += 1;
+        let inp = next_inp;
+        next_inp += 1;
         let en = ranges
             .iter()
             .map(|&(a, b)| format!("between(t,{:.4},{:.4})", rel(a), rel(b)))
@@ -612,7 +632,6 @@ fn render_segment(
             Some(&en),
         );
     }
-    let mut n_wm = 0;
     for (wi, p) in job.watermarks.iter().enumerate() {
         if !Path::new(p).is_file() {
             return Err(format!("找不到水印：{p}"));
@@ -622,8 +641,8 @@ fn render_segment(
             continue;
         }
         args.extend(["-i".into(), p.clone()]);
-        let inp = n_in + still_groups.len() + n_bar + n_wm;
-        n_wm += 1;
+        let inp = next_inp;
+        next_inp += 1;
         push_overlay_filter(
             &mut g,
             &mut cur,
@@ -818,18 +837,38 @@ fn render_segment_window(
             None => still_groups.push((still_path, *still_layout, m.layout, ranges)),
         }
     }
+    let mut next_inp = n_in;
     for (si, (still_path, still_layout, layout, ranges)) in still_groups.iter().enumerate() {
+        let en_expr = ranges
+            .iter()
+            .map(|&(a, b)| format!("between(t,{a:.4},{b:.4})"))
+            .collect::<Vec<_>>()
+            .join("+");
+        if *layout == Layout::Overlay || *still_layout == Layout::Overlay {
+            let crop = overlay_crop(Path::new(still_path), W, H);
+            if crop == OverlayCrop::Empty {
+                continue;
+            }
+            args.extend(["-i".into(), (*still_path).clone()]);
+            let inp = next_inp;
+            next_inp += 1;
+            push_overlay_filter(
+                &mut g,
+                &mut cur,
+                inp,
+                crop,
+                &format!("ov{si}"),
+                &format!("m{si}"),
+                Some(&en_expr),
+            );
+            continue;
+        }
         args.extend(["-i".into(), (*still_path).clone()]);
-        let inp = n_in + si;
-        let en = format!(
-            "enable='{}'",
-            ranges
-                .iter()
-                .map(|&(a, b)| format!("between(t,{a:.4},{b:.4})"))
-                .collect::<Vec<_>>()
-                .join("+")
-        );
+        let inp = next_inp;
+        next_inp += 1;
+        let en = format!("enable='{en_expr}'");
         match layout {
+            Layout::Overlay => unreachable!(),
             Layout::Full => {
                 if *still_layout == Layout::Dual {
                     let (bw, bh) = (BOX.2 - BOX.0, BAND.0 - BOX.1);
@@ -886,7 +925,6 @@ fn render_segment_window(
         }
         cur = format!("m{si}");
     }
-    let mut n_bar = 0;
     for (bi, (img, ranges)) in job.bars.iter().enumerate() {
         let mut clipped = Vec::new();
         for &(a, b) in ranges {
@@ -903,8 +941,8 @@ fn render_segment_window(
             continue;
         }
         args.extend(["-i".into(), img.clone()]);
-        let inp = n_in + still_groups.len() + n_bar;
-        n_bar += 1;
+        let inp = next_inp;
+        next_inp += 1;
         let en = clipped
             .iter()
             .map(|&(a, b)| format!("between(t,{a:.4},{b:.4})"))
@@ -920,7 +958,6 @@ fn render_segment_window(
             Some(&en),
         );
     }
-    let mut n_wm = 0;
     for (wi, p) in job.watermarks.iter().enumerate() {
         if !Path::new(p).is_file() {
             return Err(format!("找不到水印：{p}"));
@@ -930,8 +967,8 @@ fn render_segment_window(
             continue;
         }
         args.extend(["-i".into(), p.clone()]);
-        let inp = n_in + still_groups.len() + n_bar + n_wm;
-        n_wm += 1;
+        let inp = next_inp;
+        next_inp += 1;
         push_overlay_filter(
             &mut g,
             &mut cur,
